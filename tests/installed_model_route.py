@@ -1232,21 +1232,17 @@ def ubuntu_listener_warnings(owner, identity):
         wildcard.listen()
         proof_until(warned, "Missing IPv6 warning.")
     proof_until(lambda: not warned(), "IPv6 warning did not clear.")
-    from installed_boundary import exercise, proof
+    from installed_boundary import exercise, proof, replacement_listener
     from hcm.managed_service import exposure_targets
     assert exposure_targets(prior) == {"Ubuntu": [port]}
     network = managed_runtime.inspect("network", managed_runtime.CLOUD_NETWORK)
     address = network["IPAM"]["Config"][0]["Gateway"]
     rule = ("INPUT", "-p", "tcp", "-d", address, "--dport", str(port), "-j", "DROP")
-    with socket.socket() as sibling, socket.socket() as specific:
-        sibling.bind(("127.0.0.1", port))
-        sibling.listen()
+    with replacement_listener("127.0.0.1", port):
         proof.run("iptables", "-I", *rule)
         try:
-            specific.bind((address, port))
-            specific.listen()
-            proof_until(warned, "Filtering masked an interface listener.")
-            with socket.socket() as probe:
+            with replacement_listener(address, port), socket.socket() as probe:
+                proof_until(warned, "Filtering masked an interface listener.")
                 probe.settimeout(.5)
                 assert probe.connect_ex((address, port)) != 0
         finally:

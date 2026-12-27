@@ -60,33 +60,45 @@ def reach(container, host, port, token):
 @contextmanager
 def unavailable(*, stall=False, protection=False):
     """Only mask one read in the disposable installed service's private mount namespace."""
+    assert not (protection and stall)
     pid = int(subprocess.check_output(["systemctl", "show", SERVICE, "-p", "MainPID", "--value"]))
     namespace = f"/proc/{pid}/ns/mnt"
     assert pid > 1 and not os.path.samefile(namespace, "/proc/self/ns/mnt")
-    target = cloud_boundary.NFT if protection else f"/proc/{pid}/net/tcp6"
     def inside(*args):
         subprocess.run(["nsenter", "--mount=" + namespace, "--", *args], check=True, timeout=10)
     with tempfile.TemporaryDirectory(dir="/run") as directory:
-        path = Path(directory) / "unavailable"
-        if stall:
-            os.mkfifo(path)
-        else:
-            path.touch()
+        source, target = "/usr/bin/false", cloud_boundary.NFT
+        if not protection:
+            # procfs recreates the table entries on lookup. Bind their stable
+            # parent and forward every other read through the fixture's PID.
+            assert os.path.samefile(f"/proc/{pid}/ns/net", "/proc/self/ns/net")
+            source, target = directory, f"/proc/{pid}/net"
+            for entry in Path(f"/proc/{os.getpid()}/net").iterdir():
+                if entry.name != "tcp6":
+                    (Path(directory) / entry.name).symlink_to(entry)
+            path = Path(directory) / "tcp6"
+            if stall:
+                os.mkfifo(path)
+            else:
+                path.touch()
         # An empty table has no required header. An open FIFO holds the actual reader.
-        with path.open("r+b", buffering=0):
-            inside("mount", "-n", "--bind", "/usr/bin/false" if protection else str(path), target)
+        with path.open("r+b", buffering=0) if stall else nullcontext():
+            inside("mount", "-n", "--bind", source, target)
             try:
                 yield
             finally:
                 inside("umount", "-n", "-l", target)
 
 
+def replacement_listener(address, port):
+    import socket
+    # create_server sets SO_REUSEADDR on Linux. An active listener still wins.
+    return socket.create_server((address, port))
+
+
 def protection_loss(owner, cloud, port, command, activate, status):
     """Lose verification during an advisory condition without opening the firewall."""
-    import socket
-    with socket.socket() as listener:
-        listener.bind(("0.0.0.0", port))
-        listener.listen()
+    with replacement_listener("0.0.0.0", port):
         activate(owner, "cloud")
         row = status(owner)
         assert row["running"] and not row.get("launchFailure") and str(port) in row["exposureNotice"]

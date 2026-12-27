@@ -358,6 +358,33 @@ class PrivateServerTest(BoundaryCase):
         self.model.close()
         self.assertIsNone(self.model.approval)
 
+    def test_writer_pause_does_not_expire_a_completed_check_or_delay_a_fence(self):
+        self.model.role = "local"
+        item = {"authority": {"source": "lmstudio"}, "live": {"pid": 33}}
+        managed_guard.durable_record(self.route, {"revision": "a"*16, "servers": {"one": item}})
+        for stalled in (False, True):
+            entered, release, fenced = threading.Event(), threading.Event(), threading.Event()
+            channel = Mock(assignment=item, revision="a"*16, fenced=False, lease=None)
+            self.model.channels["one"] = channel
+            def probe():
+                entered.set()
+                if stalled:
+                    release.wait(2)
+            channel.target.probe.side_effect = probe
+            channel.interrupt.side_effect = fenced.set
+            # File moves can hold the same lock longer than a whole check.
+            with self.subTest(stalled=stalled), self.guard.lock:
+                self.model.inspect_channel("one", channel, time.monotonic() + .3)
+                thread, timer, _ = self.model.inspections["one"]
+                self.assertTrue(entered.wait(1))
+                self.assertEqual(fenced.wait(.6), stalled)
+                release.set()
+            thread.join(2)
+            timer.join(2)
+            self.assertNotIn("one", self.model.inspections)
+            self.assertEqual(fenced.is_set(), stalled)
+            self.assertEqual("local" in self.model.failures, stalled)
+
     def test_obsolete_worker_refresh_cannot_affect_a_new_assignment(self):
         self.guard.runtime.role.return_value = {"Id": "id", "State": {"Running": True, "Pid": 7, "StartedAt": "now"}}
         item = {"authority": {"source": "windows-ollama"}, "live": {"workers": [[33, "123"]], "coverage": "open"}}

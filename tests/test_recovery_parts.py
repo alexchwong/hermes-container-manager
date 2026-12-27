@@ -2,6 +2,8 @@
 from contextlib import ExitStack, redirect_stdout
 import io
 import json
+import os
+import socket
 import sys
 from types import SimpleNamespace
 from pathlib import Path
@@ -14,6 +16,46 @@ import installed_model_route as driver
 
 
 class RecoveryParts(unittest.TestCase):
+    def test_only_tcp6_is_overridden_in_the_service_network_directory(self):
+        from hcm.model_channel import listeners
+
+        def inside(args, **kwargs):
+            if "mount" in args:
+                source, target = args[-2:]
+                self.assertEqual(target, "/proc/123/net")
+                directory = Path(source)
+                self.assertTrue((directory / "tcp").samefile("/proc/self/net/tcp"))
+                self.assertTrue((directory / "unix").samefile("/proc/self/net/unix"))
+                if stall:
+                    self.assertTrue((directory / "tcp6").is_fifo())
+                else:
+                    with self.assertRaisesRegex(ValueError, "Incomplete TCP"):
+                        list(listeners(directory / "tcp6"))
+
+        temporary = tempfile.TemporaryDirectory
+        with (patch.object(installed_boundary.subprocess, "check_output", return_value=b"123"),
+              patch.object(installed_boundary.subprocess, "run", side_effect=inside) as run,
+              patch.object(os.path, "samefile", side_effect=lambda a, b: str(a).endswith("/net")),
+              patch.object(tempfile, "TemporaryDirectory", side_effect=lambda **kw: temporary())):
+            for stall in (False, True):
+                with installed_boundary.unavailable(stall=stall):
+                    pass
+                self.assertEqual(run.call_args.args[0][-4:], ["umount", "-n", "-l", "/proc/123/net"])
+
+    def test_listener_replacement_after_an_accepted_provider_connection(self):
+        # The provider closes its end first, leaving a real TIME_WAIT connection.
+        with socket.create_server(("127.0.0.1", 0)) as provider:
+            address, port = provider.getsockname()
+            with socket.create_connection((address, port), 2) as client:
+                connection, _ = provider.accept()
+                connection.close()
+                self.assertEqual(client.recv(1), b"")
+        for address in ("0.0.0.0", "127.0.0.1"):
+            with installed_boundary.replacement_listener(address, port) as listener:
+                self.assertEqual(listener.getsockname(), (address, port))
+                with self.assertRaises(OSError):
+                    installed_boundary.replacement_listener(address, port)
+
     def test_review_with_and_without_a_running_gateway(self):
         from hcm.managed_files import FileClient
 

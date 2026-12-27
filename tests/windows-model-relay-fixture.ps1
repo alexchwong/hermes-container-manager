@@ -61,7 +61,10 @@ function Get-ModelConnection([int]$port, [int]$remotePort) {
         if ($found.Count -and $found[0].pid) { break }
         Start-Sleep -Milliseconds 50
     }
-    return $found
+    foreach ($entry in Read-Sockets '0A') {
+        if ($entry.port -eq $port) { $entry + @{ listening = $true } }
+    }
+    foreach ($entry in $found) { $entry + @{ listening = $false } }
 }
 function Get-ModelProcess([int]$id) {
     if (-not $id) { return $null }

@@ -298,12 +298,15 @@ class Inspection:
 
     def cancel(self):
         with self.lock:
+            if self.cancelled:
+                return False
             self.cancelled = True
             if self.sock is not None:
                 try:
                     socket.socket.shutdown(self.sock, socket.SHUT_RDWR)
                 except OSError:
                     pass
+            return True
 
     @classmethod
     @contextmanager

@@ -577,6 +577,19 @@ class AssignmentTest(unittest.TestCase):
                     verify()
                 self.assertEqual(review.call_count, 7)
 
+                # Another startup file can appear just after the offline read.
+                def second_file(_reader):
+                    snapshot = service.managed_runtime.cloud_policy_fingerprint(home)
+                    if not (home / ".env").exists():
+                        (home / ".env").write_text("")
+                    return snapshot, "absent", None
+
+                review.side_effect = second_file
+                config.write_text("{}")
+                with patch.object(service, "check_restored_cloud") as restored:
+                    verify()
+                    self.assertEqual(restored.call_count, 2)
+
     def test_ollama_change_preserves_other_fields_and_refuses_races(self):
         home = self.two.home
         folder = home / ".ollama"

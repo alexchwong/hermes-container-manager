@@ -6353,20 +6353,20 @@ class RunningModel:
 
     @staticmethod
     def checked_cloud_profile(runtime, home, observed):
-        # Cloud can initialise a second file during the offline read. If
-        # the reader already verified the newer snapshot, repeat the whole
-        # review once so restored credentials also cover that snapshot.
+        # Cloud can initialise a second file during or just after the read.
+        # Repeat the whole review once against the latest observed snapshot.
         for _ in range(2):
             check_restored_cloud(runtime)
             fingerprint, verdict, _detail = review_cloud_provider(runtime)
             if verdict not in {"absent", "configured"}:
                 print(f"Cloud provider verification returned {verdict}.", file=sys.stderr, flush=True)
                 raise PermissionError("Cloud cannot verify an allowed provider. Review the provider in Agents.")
-            if managed_runtime.cloud_policy_fingerprint(home) != fingerprint:
-                break
-            if fingerprint == observed:
-                return fingerprint
-            observed = fingerprint
+            current = managed_runtime.cloud_policy_fingerprint(home)
+            if current == observed:
+                if fingerprint == current:
+                    return fingerprint
+                break  # The reader returned stale evidence for unchanged files.
+            observed = current
         raise PermissionError("Cloud settings changed during review. Check the provider in Agents.")
 
     def verify_cloud_provider(self):
@@ -6780,17 +6780,28 @@ class RunningModel:
         approval = self.approval
         check = Inspection(deadline, channel.target.pairing if windows else None)
 
+        def fence():
+            if windows:
+                channel.target.pairing = None
+            channel.interrupt()
+
         def finish(fresh=None):
-            check.cancel()
+            # Exactly one of the reader, deadline or Stop owns completion.
+            # A file move may hold the guard after the read has finished.
+            if not check.cancel():
+                return
+            timer.cancel()
+            if fresh is None or time.monotonic() >= deadline:
+                fresh = None
+                fence()  # Interrupt only this channel, without waiting for the writer.
             with self.guard.lock:
                 if (self.channels.get(key) is not channel or self.approval != approval
                         or self.inspections.get(key) != (worker, timer, check)):
                     return
                 self.inspections.pop(key)
-                timer.cancel()
-                if channel.fenced:
+                if fresh is not None and channel.fenced:
                     return
-                if (fresh is not None and time.monotonic() < deadline and not self.guard.blocked
+                if (fresh is not None and not self.guard.blocked
                         and (not windows or self.helper.code is check.pairing is channel.target.pairing is not None)
                         and channel.assignment is expected and channel.revision == revision):
                     try:
@@ -6800,9 +6811,8 @@ class RunningModel:
                             return
                     except (OSError, ValueError, KeyError, RuntimeError):
                         pass
-                if windows:
-                    channel.target.pairing = None
-                channel.interrupt()
+                if fresh is not None:
+                    fence()
                 if self.role == "local":
                     self.failures[self.role] = "A server stopped or changed. Check provider assignments and pairing."
 

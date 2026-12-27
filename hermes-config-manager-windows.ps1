@@ -52,8 +52,16 @@ function Get-ModelPrincipal {
 }
 
 function Get-ModelConnection([int]$port, [int]$remotePort) {
-    return @(Get-NetTCPConnection -LocalPort $port -RemotePort $remotePort -State Established -ErrorAction SilentlyContinue |
-        ForEach-Object { @{ address = [string]$_.LocalAddress; remote = [string]$_.RemoteAddress; pid = [int]$_.OwningProcess } })
+    # One fresh snapshot of both address families per accepted connection.
+    # MSFT_NetTCPConnection states 2 and 5 are Listen and Established.
+    $rows = Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalPort = $port" -ErrorAction Stop
+    foreach ($row in $rows) {
+        if ($row.LocalPort -ne $port) { throw 'Unexpected socket table.' }
+        if ([int]$row.State -eq 2 -or ([int]$row.State -eq 5 -and $row.RemotePort -eq $remotePort)) {
+            @{ address = [string]$row.LocalAddress; remote = [string]$row.RemoteAddress
+               pid = [int]$row.OwningProcess; listening = [int]$row.State -eq 2 }
+        }
+    }
 }
 
 function Test-ModelApi([int]$port) {
@@ -70,11 +78,6 @@ function Test-ModelApi([int]$port) {
         while ($read -lt 12 -and ($count = $stream.Read($buffer, $read, 12 - $read)) -gt 0) { $read += $count }
         return [Text.Encoding]::ASCII.GetString($buffer, 0, $read) -cmatch '^HTTP/1\.[01] (200|401|403)$'
     } catch { return $false } finally { $client.Dispose() }
-}
-
-function Test-LoopbackOnly($listeners, [int]$port) {
-    $bound = @($listeners | Where-Object { $_.port -eq $port })
-    return $bound.Count -eq 1 -and $bound[0].address -eq '127.0.0.1'
 }
 
 function Find-ModelServers($known) {
@@ -134,11 +137,13 @@ function Connect-ManagedModel($server) {
         # A large system buffer would hide a server that has stopped reading.
         $client.SendBufferSize = 65536
         $client.Connect([Net.IPAddress]::Loopback, $server.port)
-        $binding = @(Get-ModelConnection $server.port $client.Client.LocalEndPoint.Port)
-        $listeners = @(Get-ModelListeners)
+        $sockets = @(Get-ModelConnection $server.port $client.Client.LocalEndPoint.Port)
+        $binding = @($sockets | Where-Object { -not $_.listening })
+        $listeners = @($sockets | Where-Object { $_.listening })
         $process = Get-ModelProcess $server.pid
         if ($binding.Count -ne 1 -or $binding[0].address -ne '127.0.0.1' -or $binding[0].remote -ne '127.0.0.1' -or
-            $binding[0].pid -ne $server.pid -or -not (Test-LoopbackOnly $listeners $server.port) -or -not $process -or
+            $binding[0].pid -ne $server.pid -or $listeners.Count -ne 1 -or $listeners[0].address -ne '127.0.0.1' -or
+            $listeners[0].pid -ne $server.pid -or -not $process -or
             $process.path -cne $server.path -or $process.started -cne $server.started) {
             throw 'The connected socket is outside the confirmed model program.'
         }
