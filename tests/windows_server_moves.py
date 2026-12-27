@@ -12,6 +12,18 @@ from windows_model_route import Helper, TOKEN, Vendor
 from wsl_windows_foundation import DISTRO, SOURCE, link_fixture
 
 
+def stop_parent(process, finished):
+    # A surviving worker can inherit the writer handle even when its own
+    # standard streams are redirected. EOF must wait until after END-WORKER.
+    process.terminate()
+    process.wait(timeout=10)
+    finished.append(process)
+
+
+def deliveries(finished):
+    return [line for process in finished for line in process.communicate(timeout=10)[0].splitlines()]
+
+
 def exercise(root):
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     llama, ollama = root / "llama-server.exe", root / "ollama.exe"
@@ -34,7 +46,7 @@ def exercise(root):
                               [llama, "--port", ports[2], "--offline", "--models-dir", models, "--api-key", TOKEN]],
     }
     marker = root / "worker.pid"
-    deliveries = {port: [] for port in ports}
+    finished = {port: [] for port in ports}
     with ExitStack() as work:
         running = {name: {} for name in programs}
 
@@ -104,12 +116,12 @@ def exercise(root):
             elif command == "STOP":
                 assert running[name]
                 for port, process in running[name].items():
-                    process.terminate()
-                    deliveries[port].extend(process.communicate(timeout=10)[0].splitlines())
+                    stop_parent(process, finished[port])
                 running[name].clear()
                 print("stopped", file=inside.stdin, flush=True)
         assert inside.wait(30) == 0 and not any(running.values())
-    assert list(deliveries.values()) == [["small:7b", "small:7b", "remote"], ["same:7b"], ["same:7b"]], deliveries
+        received = [deliveries(group) for group in finished.values()]
+    assert received == [["small:7b", "small:7b", "remote"], ["same:7b"], ["same:7b"]], received
     print("PASS native Windows Ollama and llama.cpp process replacement and exact deliveries", flush=True)
 
 

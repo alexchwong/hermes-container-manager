@@ -3,7 +3,9 @@ from contextlib import ExitStack, redirect_stdout
 import io
 import json
 import os
+import select
 import socket
+import subprocess
 import sys
 from types import SimpleNamespace
 from pathlib import Path
@@ -16,6 +18,22 @@ import installed_model_route as driver
 
 
 class RecoveryParts(unittest.TestCase):
+    def test_parent_exit_is_independent_of_a_surviving_workers_output_handle(self):
+        from windows_server_moves import deliveries, stop_parent
+
+        read, write = os.pipe()
+        finished = []
+        program = "import time; print('small:7b', flush=True); time.sleep(30)"
+        with (os.fdopen(read) as reader, os.fdopen(write, "w") as held,
+              subprocess.Popen([sys.executable, "-c", program], stdout=held, text=True) as parent):
+            parent.stdout = reader
+            self.assertTrue(select.select([reader], [], [], 5)[0])
+            stop_parent(parent, finished)
+            self.assertIsNotNone(parent.returncode)
+            self.assertFalse(held.closed)
+            held.close()
+            self.assertEqual(deliveries(finished), ["small:7b"])
+
     def test_only_tcp6_is_overridden_in_the_service_network_directory(self):
         from hcm.model_channel import listeners
 
