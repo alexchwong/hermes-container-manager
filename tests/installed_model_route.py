@@ -1531,7 +1531,7 @@ def windows_servers(owner):
     from installed_boundary import proof_until, terminal
 
     wait_for_profiles(owner)
-    code, ollama, single, router = sys.stdin.readline().split()
+    code, ollama, single, router, studio = sys.stdin.readline().split()
     result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code)])
     assert result == 0 and "The Windows helper is connected" in output
     roles = managed_guard.private_record(STATE / "boundary.json")["roles"]
@@ -1563,6 +1563,32 @@ def windows_servers(owner):
     after = managed_guard.private_record(MODEL_ROUTE)
     assert not set(ports).intersection(after.get("withdrawnWindows", []))
     assert not after["servers"] and not after["enabled"]
+    from hcm import cloud_boundary
+    port = int(studio)
+    binding(owner, "windows-lmstudio", port, start=False)
+    withdraw_studio(owner)
+    def recheck():
+        result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code), ("Type recheck", "recheck")])
+        assert result == 0 and "Type recheck" in output
+        record = managed_guard.private_record(MODEL_ROUTE)
+        assert not record["servers"] and not record["enabled"]
+        return record.get("withdrawnWindows", [])
+    assert port in recheck(), "A surviving Studio process lost its reservation."
+    print("REPLACE-STUDIO", cloud_boundary.windows_gateway(), flush=True)
+    assert sys.stdin.readline().strip() == "replaced"
+    activate_role(owner, "cloud")
+    def exposed():
+        status = role_status(owner)
+        assert status["running"] and not status.get("launchFailure")
+        notice = status.get("exposureNotice") or ""
+        return str(port) in notice and "public address" in notice
+    proof_until(exposed, "Missing Windows warning for the replacement listener.")
+    activate_role(owner, "cloud", endpoint="stop")
+    assert port not in recheck()
+    activate_role(owner, "cloud")
+    assert not role_status(owner)["exposureNotice"]
+    activate_role(owner, "cloud", endpoint="stop")
+    print("PASS Studio survivor, replacement exposure and settlement without a new approval", flush=True)
     assert not (STATE / "incident.json").exists()
 
 

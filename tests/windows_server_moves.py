@@ -1,5 +1,6 @@
 """Disposable Windows hosts only. Keep the fixture programs separate from the real helper."""
 from contextlib import ExitStack
+import ipaddress
 import os
 from pathlib import Path
 import shutil
@@ -7,8 +8,8 @@ import socket
 import subprocess
 import tempfile
 
-from windows_model_route import Helper, TOKEN
-from wsl_windows_foundation import DISTRO, SOURCE
+from windows_model_route import Helper, TOKEN, Vendor
+from wsl_windows_foundation import DISTRO, SOURCE, link_fixture
 
 
 def exercise(root):
@@ -48,7 +49,12 @@ def exercise(root):
                 assert process.stdout.readline().strip() == "ready"
                 group[port] = process
 
-        # The owner confirms all three programs at the initial console prompt.
+        studio = root / "windows-lmstudio"
+        studio.mkdir()
+        vendor = Vendor("windows-lmstudio", studio)
+        work.callback(vendor.stop)
+        link_fixture(root, vendor.port)
+        # The owner confirms all four programs at the initial console prompt.
         # Subsequent starts reuse the same program, digest and port.
         for name in programs:
             start(name)
@@ -59,10 +65,20 @@ def exercise(root):
              "tests/installed_model_route.py", "--windows-servers", "hcm-browser-owner"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, errors="replace"))
         work.callback(inside.kill)
-        print(helper.code, *ports, file=inside.stdin, flush=True)
+        print(helper.code, *ports, vendor.port, file=inside.stdin, flush=True)
         for line in inside.stdout:
             print(line, end="", flush=True)
             command, _, name = line.strip().partition(" ")
+            if command == "REPLACE-STUDIO":
+                vendor.stop()
+                address = ipaddress.IPv4Address(name)
+                assert address.is_private and not address.is_loopback and not address.is_unspecified
+                # Only on the disposable host's private WSL adapter. No accept or application data.
+                replacement = work.enter_context(socket.socket())
+                replacement.bind((str(address), vendor.port))
+                replacement.listen()
+                print("replaced", file=inside.stdin, flush=True)
+                continue
             if name not in programs:
                 continue
             if command == "START":
