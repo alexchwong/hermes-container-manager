@@ -32,7 +32,7 @@ from hcm import managed_profiles, managed_inference, managed_backup, managed_fil
 from hcm import cloud_boundary, managed_folders, model_channel
 from hcm.publication import descriptor, exchange, mount_identity
 from hcm.store_files import CloudImports, DIRECTORY
-from hcm.vendor_model import HelperClient, HelperClosed, HelperControl, ModelTokenRefused, TOKEN_REFUSED_EXIT, WindowsHelper
+from hcm.vendor_model import HelperClient, HelperClosed, HelperControl, ModelTokenRefused, TOKEN_REFUSED_EXIT, WindowsHelper, Inspection, valid_boot
 
 
 SERVICE = "hermes-config-manager.service"
@@ -88,10 +88,11 @@ REVISION_7 = REVISION_6.replace("service revision 6", "service revision 7")
 REVISION_8 = REVISION_7.replace("service revision 7", "service revision 8")
 # Let the main process finish verifying its children on SIGTERM. systemd
 # still kills the entire control group if the service fails to stop.
-UNIT = REVISION_8.replace("service revision 8", "service revision 9").replace(
+REVISION_9 = REVISION_8.replace("service revision 8", "service revision 9").replace(
     "Type=notify\n", "Type=notify\nKillMode=mixed\n")
+UNIT = REVISION_9.replace("service revision 9", "service revision 10")
 REVISION_3 = "# HCM service revision 3\n" + UNIT_WITH_LOOPBACK
-SUPPORTED_UNITS = (UNIT.encode(), REVISION_8.encode(), REVISION_7.encode(), REVISION_6.encode(), REVISION_5.encode(), REVISION_4.encode(), REVISION_3.encode(), UNIT_WITH_LOOPBACK.encode(), PREVIOUS_UNIT.encode())
+SUPPORTED_UNITS = (UNIT.encode(), REVISION_9.encode(), REVISION_8.encode(), REVISION_7.encode(), REVISION_6.encode(), REVISION_5.encode(), REVISION_4.encode(), REVISION_3.encode(), UNIT_WITH_LOOPBACK.encode(), PREVIOUS_UNIT.encode())
 MODEL_ROUTE = STATE / "model-route.json"
 CLOUD_TABLE = "cloud-boundary.json"
 CLOUD_SETUP = "cloud-setup.json"
@@ -451,28 +452,51 @@ def worker_history(record, retaining=()):
             for (role, host), workers in sorted(grouped.items())]
 
 
+def windows_gaps(record):
+    """Unproved Cloud use and older move histories have no Local port reservation."""
+    gaps = dict(record.get("windowsGaps", {}))
+    if not record.get("workerProof") and any(host == "windows" for _, host, _ in record.get("priorWorkers", ())):
+        gaps.setdefault("legacy", {})
+    return gaps
+
+
 def used_ports(record, retaining=()):
     """Which server ports each environment has used. A server that has not restarted may still hold its text."""
     found = {name: record[name] for name in ("cloudPorts",) if record.get(name)}
     history = worker_history(record, retaining)
     if history:
         found["priorWorkers"] = history
+    gaps = windows_gaps(record)
+    if any(host == "windows" for _, host, _ in history):
+        found["workerProof"] = True
     windows = set(record.get("withdrawnWindows", []))
     proof = dict(record.get("windowsHistory", {}))
     ubuntu = [item for item in record.get("withdrawnUbuntu", []) if reserved_ports({"withdrawnUbuntu": [item]})]
     if record.get("version") == 2:
         for key, item in record["servers"].items():
-            if key in retaining or item["authority"]["role"] != "local":
+            if key in retaining:
                 continue
-            if item["authority"]["source"].startswith("windows-"):
-                auth, live = item["authority"], item["live"]
+            auth, live = item["authority"], item["live"]
+            native = auth["source"].startswith("windows-")
+            if auth["role"] != "local":
+                if native and live.get("coverage") != "complete":
+                    gaps[auth["principal"]] = {}
+                continue
+            if native:
                 port = auth["port"]
-                entry = {"principal": auth["principal"], "workers": live.get("workers", [])}
+                entry = {"principal": auth["principal"], "workers": live.get("workers", []),
+                         "complete": live.get("coverage") == "complete"}
                 if port not in windows:
                     proof[str(port)] = entry
                 elif proof.get(str(port)) != entry:
                     # Never replace older unknown use with a newer, narrower worker list.
-                    proof[str(port)] = {"principal": proof.get(str(port), {}).get("principal"), "workers": []}
+                    earlier = proof.get(str(port), {})
+                    saved = list(earlier.get("workers", ()))
+                    saved.extend(pair for pair in entry["workers"] if pair not in saved)
+                    principal = earlier.get("principal") or auth["principal"]
+                    proof[str(port)] = {"principal": principal, "workers": saved, "complete": False}
+                    if principal != auth["principal"]:
+                        gaps[auth["principal"]] = {}
                 windows.add(port)
                 continue
             live = item["live"]
@@ -483,6 +507,8 @@ def used_ports(record, retaining=()):
             windows.add(evidence.get("nativePort", 1234))
         elif evidence.keys() >= {"port", "boot", "pid", "start"}:
             ubuntu.append([evidence[name] for name in ("port", "boot", "pid", "start")])
+    if gaps:
+        found["windowsGaps"] = gaps
     if proof:
         found["windowsHistory"] = proof
     if windows:
@@ -567,7 +593,7 @@ def verified_table(runtime):
 def release_cloud_boundary(runtime):
     """Let systemd drop the kept table once no managed container can run."""
     remove_setup(runtime)
-    if UNIT_PATH.exists() and UNIT_PATH.read_bytes() in (REVISION_5.encode(), REVISION_6.encode(), REVISION_7.encode(), REVISION_8.encode(), UNIT.encode()):
+    if UNIT_PATH.exists() and UNIT_PATH.read_bytes() in (REVISION_5.encode(), REVISION_6.encode(), REVISION_7.encode(), REVISION_8.encode(), REVISION_9.encode(), UNIT.encode()):
         # Cleaning needs a stopped unit without a recorded failure.
         subprocess.run([SYSTEMD, "reset-failed", SERVICE], check=False, timeout=30)
         subprocess.run([SYSTEMD, "clean", "--what=fdstore", SERVICE], check=True, timeout=30)
@@ -4428,7 +4454,7 @@ def review_cloud_provider(runtime):
 
 def checked_assignments(record, owner):
     required = {"version", "role", "enabled", "servers", "revision"}
-    optional = {"priorWorkers", "pendingServers", "cloudServers", "cloudPorts", "withdrawnWindows", "withdrawnUbuntu", "windowsHistory"}
+    optional = {"priorWorkers", "pendingServers", "cloudServers", "cloudPorts", "withdrawnWindows", "withdrawnUbuntu", "windowsHistory", "workerProof", "windowsGaps"}
     if (not required <= record.keys() <= required | optional or type(record["version"]) is not int
             or record["version"] != 2 or record["role"] != "local"):
         raise PermissionError("Review the current server assignments before launching.")
@@ -4436,15 +4462,24 @@ def checked_assignments(record, owner):
     if (not isinstance(servers, dict) or record["enabled"] is not bool(servers)
             or not re.fullmatch("[0-9a-f]{16}", record["revision"])):
         raise PermissionError("Review the saved server assignments in recovery.")
+    if record.get("workerProof", True) is not True:
+        raise PermissionError("Review the saved Windows history.")
+    for principal, entry in record.get("windowsGaps", {}).items():
+        if (not principal or not principal.isprintable() or not isinstance(entry, dict)
+                or entry and (set(entry) != {"principal", "boot"} or not valid_boot(entry["boot"])
+                              or not entry["principal"] or principal not in ("legacy", entry["principal"]))):
+            raise PermissionError("Review the incomplete Windows worker history.")
     for port, entry in record.get("windowsHistory", {}).items():
         workers = entry.get("workers")
         if (not port.isdecimal() or str(int(port)) != port or int(port) not in record.get("withdrawnWindows", ())
-                or not 0 < int(port) < 65536 or set(entry) - {"principal", "workers", "boot"}
-                or not isinstance(workers, list) or len(workers) > 64
+                or not 0 < int(port) < 65536 or set(entry) - {"principal", "workers", "boot", "complete"}
+                or type(entry.get("complete", False)) is not bool
+                or entry.get("complete") and (not workers or "boot" in entry)
+                or not isinstance(workers, list) or entry.get("complete") and len(workers) > 64
                 or any(type(pid) is not int or pid < 2 or not re.fullmatch("[0-9]{1,20}", start)
                        for pid, start in workers)
                 or (workers or "boot" in entry) and not entry.get("principal")
-                or "boot" in entry and (workers or not re.fullmatch("[1-9][0-9]{16,18}", entry["boot"]))):
+                or "boot" in entry and not (valid_boot(entry["boot"]) or re.fullmatch("[1-9][0-9]{16,18}", entry["boot"]))):
             raise PermissionError("Review the protected Windows withdrawal record before continuing.")
     ports = set()
     for key, item in servers.items():
@@ -4457,8 +4492,11 @@ def checked_assignments(record, owner):
             fields.add("launch")
             if not re.fullmatch("[0-9a-f]{64}", authority["launch"]):
                 raise PermissionError("Review the Windows launch settings.")
+        if windows and "coverage" in live:
+            if live["coverage"] not in ("complete", "open", "unknown") or "workers" not in live:
+                raise PermissionError("Review the Windows worker coverage.")
         if (set(item) != {"authority", "authenticated", "secret", "live"} or set(authority) != fields
-                or set(live) != ({"pid", "start"} if windows else {"boot", "pid", "start"}) | (
+                or set(live) != (({"pid", "start"} | ({"coverage"} & live.keys())) if windows else {"boot", "pid", "start"}) | (
                     set() if (not windows and source in STUDIOS) or "workers" not in live else {"workers"})
                 or type(live["pid"]) is not int or live["pid"] < 2 or not re.fullmatch("[0-9]+", live["start"])):
             raise PermissionError("The saved assignment is incomplete. Review recovery.")
@@ -4738,10 +4776,17 @@ def assignment_history(old, servers, pending, changes, candidates):
             continue
         candidate = candidates[key]
         step = old.get("pendingServers", {}).get(key)
+        if "server" in candidate:
+            incomplete = any(not history.get("windowsHistory", {}).get(str(port), {}).get("complete")
+                             for port in history.get("withdrawnWindows", ()))
+            gaps = history.get("windowsGaps", {})
+            if "legacy" in gaps or (role == "cloud" and incomplete) or (role == "local" and gaps):
+                raise PermissionError("Windows worker history is incomplete. Withdraw the pending move, stop both "
+                                      "environments and pair the updated helper to recheck before and after Restart.")
         if step and "principal" in step and role == step["role"]:
             # assignment_steps already verified every worker in this exact move.
             prior = history.get("windowsHistory", {}).get(str(step["port"]))
-            if (prior and prior["principal"] == step["principal"] and prior["workers"]
+            if (prior and prior.get("complete") and prior["principal"] == step["principal"] and prior["workers"]
                     and all(pair in step["processes"] for pair in prior["workers"])):
                 release_windows_port(history, step["port"])
         retained = []
@@ -4759,6 +4804,8 @@ def assignment_history(old, servers, pending, changes, candidates):
             history["priorWorkers"] = retained
         else:
             history.pop("priorWorkers", None)
+        if not any(host == "windows" for _, host, _ in retained):
+            history.pop("workerProof", None)
     return history
 
 
@@ -4795,6 +4842,25 @@ def assignment_steps(changes, candidates, servers, pending):
     if waiting and any(key not in waiting and role != "neither" for key, role in changes.items()):
         raise PermissionError("Review the required server restarts separately before granting access.")
     return waiting
+
+
+def after_drain(prior):
+    """Accept only final worker observations for the very same approved instances."""
+    current = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None
+    if current == prior:
+        return prior
+    if not prior or prior.get("version") != 2 or not current:
+        raise PermissionError("The server grants changed during shutdown. Review recovery.")
+    expected = dict(prior["servers"])
+    for key, item in prior["servers"].items():
+        live = item["live"]
+        if live.get("coverage") == "open":
+            final = current.get("servers", {}).get(key, {}).get("live", {})
+            if final.get("coverage") == "complete":
+                expected[key] = {**item, "live": {**live, "coverage": "complete", "workers": final["workers"]}}
+    if current != {**prior, "servers": expected}:
+        raise PermissionError("The server review changed during shutdown. Review recovery.")
+    return current
 
 
 def review_assignments(reference, changes, deadline):
@@ -4894,6 +4960,9 @@ def review_assignments(reference, changes, deadline):
                     row["owner"], row["source"], row["port"], row["digest"], role, ask_token=ask_token)
             try:
                 item = target.server_record()
+                if row["source"].startswith("windows-"):
+                    # There has been no managed traffic on this new grant yet.
+                    item["live"]["coverage"] = "complete"
                 if item["live"]["pid"] != row["pid"] or item["live"]["start"] != row["start"]:
                     raise PermissionError("The server changed during review. Rescan before approving.")
                 servers[key] = item
@@ -4922,8 +4991,12 @@ def review_assignments(reference, changes, deadline):
         dispatch = json.loads(path.read_bytes())["kanban"]["dispatch_profiles"]
         policy = assignment_policy(servers, profiles, dispatch)
         granting = any(role == "local" and key in servers for key, role in changes.items())
-        closed = {**record, "enabled": False, "servers": {}, **used_ports(record)}
-        closed.pop("pendingServers", None)
+        def closed_assignments():
+            snapshot = {**record, "enabled": False, "servers": {}, **used_ports(record)}
+            snapshot.pop("pendingServers", None)
+            return snapshot
+
+        closed = closed_assignments()
         journal = STATE / "pending-policy.json"
         intent = {"operation": "assign-servers", "before": guard.expected, "closed": closed, "dispatch": dispatch}
         if any(len(json.dumps(value).encode()) > 512 * 1024 for value in (record, intent, policy)):
@@ -4948,9 +5021,37 @@ def review_assignments(reference, changes, deadline):
         quiesce(guard)
         guard.approved_running = lambda item: False
         guard.check()
-        if (os.path.lexists(STATE / SESSION_RECORD) or os.path.lexists(STATE / "incident.json")
-                or prior != (managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None)):
+        if os.path.lexists(STATE / SESSION_RECORD) or os.path.lexists(STATE / "incident.json"):
             raise PermissionError("Could not verify the stopped session and grants. Review recovery.")
+        drained = after_drain(prior)
+        if drained != prior:
+            # The pre-stop journal is deliberately conservative. Never issue
+            # a grant against evidence changed while draining the previous role.
+            granting_access = any(key in servers for key in changes)
+            checked_assignments(drained, owner)
+            for key, item in drained["servers"].items():
+                before = prior["servers"][key]["live"]
+                if granting_access and (item["live"].get("workers") != before.get("workers")
+                                        or key not in servers and before.get("coverage") == "open"):
+                    raise PermissionError("Worker evidence changed. Complete recovery and review the grant again.")
+                if key in servers:
+                    servers[key] = item
+                if key in waiting and "principal" in waiting[key]:
+                    step = waiting[key]
+                    for pair in item["live"]["workers"]:
+                        if pair not in step["processes"]:
+                            step["processes"].append(pair)
+            if not granting_access:
+                for field in history:
+                    record.pop(field, None)
+                record.update(assignment_history(drained, servers, pending, changes, candidates))
+            checked_assignments(record, owner)
+            yield_to_local(record)
+            # Recovery must keep workers first observed during the drain, too.
+            closed = intent["closed"] = closed_assignments()
+            if any(len(json.dumps(value).encode()) > 512 * 1024 for value in (record, intent)):
+                raise PermissionError("Worker history exceeds the storage limit. Review recovery.")
+            managed_guard.durable_record(journal, intent)
         managed_guard.durable_record(MODEL_ROUTE, closed)
         if write:
             disable_ollama(*write, record["revision"])
@@ -5416,16 +5517,28 @@ def pair_helper(operation):
     if state != "connected":
         protected_engine.refuse("helper-timeout")
     print("The Windows helper is connected.", flush=True)
-    if MODEL_ROUTE.exists() and managed_guard.private_record(MODEL_ROUTE).get("withdrawnWindows"):
-        print("Recheck withdrawn Windows ports while both environments are stopped. "
-              "Incomplete history requires a full Windows restart after recording this boot.")
-        if input("Type recheck to record this PC and check prior use: ").strip() == "recheck":
-            remaining = helper.simple("settle")
-            if remaining:
-                print("Still reserved:", *remaining, "Stop prior workers or restart Windows, then reopen and pair "
-                      "the updated helper on this PC to recheck. Otherwise use another port.")
-            else:
-                print("Prior Windows use ended. No access was granted.")
+    record = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else {}
+    if record.get("withdrawnWindows") or windows_gaps(record):
+        reason = helper.simple("settle-ready")
+        if reason == "ready":
+            print("Incomplete history requires a full Windows restart after recording this boot.")
+            if input("Type recheck to record this PC and check prior use: ").strip() == "recheck":
+                reason = helper.simple("settle")
+                if isinstance(reason, list):
+                    if reason:
+                        print("Still reserved:", *reason, "Stop prior workers. For incomplete history, withdraw "
+                              "pending moves, recheck, choose Restart in Windows, then reopen and pair the updated "
+                              "helper on this PC to recheck. Otherwise use another port.")
+                    else:
+                        print("Prior Windows use ended. No access was granted.")
+        if reason == "busy":
+            print("Keep the reservation. Withdraw the pending move or assignment before rechecking this port.")
+        elif reason == "running":
+            print("Ports were not rechecked. Stop both environments and pair again to recheck.")
+        elif reason == "recovery":
+            print("Ports were not rechecked. Complete recovery in Agents, then pair again.")
+        elif reason == "changed":
+            print("The session or pairing changed. Keep reservations, stop both environments and pair again.")
     for server in helper.report()["servers"]:
         print(f"  {server['source'].removeprefix('windows-')} · 127.0.0.1:{server['port']} · {server['path']}")
 
@@ -5595,6 +5708,7 @@ class RunningModel:
         self.attempts = {}
         self.approval = None
         self.channels = {}
+        self.inspections = {}
         self.desktop = None
         self.gateway_token = None
         self.cloud_fingerprint = None
@@ -5620,7 +5734,7 @@ class RunningModel:
             return
         try:
             saved = managed_guard.private_record(path)
-            if saved.get("protocol") != 4:
+            if saved.get("protocol") != 5:
                 self.forget_helper()
                 return
             code = saved["code"]
@@ -5633,7 +5747,7 @@ class RunningModel:
         code = self.helper.code
         if code and self.helper_saved != ".".join(code):
             self.helper_saved = ".".join(code)
-            managed_guard.durable_record(STATE / HELPER_CODE, {"code": self.helper_saved, "protocol": 4})
+            managed_guard.durable_record(STATE / HELPER_CODE, {"code": self.helper_saved, "protocol": 5})
 
     def forget_helper(self):
         self.helper.release()
@@ -5676,43 +5790,97 @@ class RunningModel:
         # One lost reply does not cut a working stream. It ends by itself if the next replies are missing too.
         self.boundary.permit(opened, keep={server for server, (_, verdict) in current.items() if verdict in {"silent", "unknown"}})
 
-    def settle_windows(self):
+    def settle_windows(self, *, preview=False):
         """Only the owner's paired terminal may request a stopped-state recheck."""
+        try:
+            return self.recheck_windows(preview)
+        except protected_engine.EngineRefused as error:
+            if error.code == "setup-busy":
+                return "changed"
+            raise
+        except managed_runtime.RuntimeRefused:
+            if self.guard.blocked:
+                return "recovery"
+            raise
+
+    def recheck_windows(self, preview):
         with state_lock(), self.guard.lock:
+            if self.guard.blocked or pending_maintenance():
+                return "recovery"
             self.guard.check()
-            if self.role or self.guard.blocked or pending_maintenance() or (STATE / SESSION_RECORD).exists():
-                raise PermissionError("Stop both environments and complete recovery before rechecking Windows ports.")
+            if self.role or (STATE / SESSION_RECORD).exists():
+                return "running"
             old = managed_guard.private_record(MODEL_ROUTE)
             pairing = self.helper.code
         if old.get("version") == 2:
             checked_assignments(old, self.guard.runtime.owner)
-        if not old.get("withdrawnWindows"):
-            return []
+        gaps = windows_gaps(old)
+        if not old.get("withdrawnWindows") and not gaps:
+            return "changed" if preview else []
         record = {**old, "withdrawnWindows": list(old.get("withdrawnWindows", ())),
                   "windowsHistory": dict(old.get("windowsHistory", {}))}
         busy = {row["authority"]["port"] for row in old.get("servers", {}).values()}
         busy.update(row["port"] for row in old.get("pendingServers", {}).values())
+        if preview:
+            return "ready" if gaps or set(record["withdrawnWindows"]) - busy else "busy"
+        limit = time.monotonic() + 30
+
+        def proved(prior, principal=None):
+            if time.monotonic() >= limit or self.helper.code is not pairing:
+                return False
+            workers = prior.get("workers", [])
+            try:
+                # Large overlapping histories always need the restart route.
+                answer = self.helper.compare_workers(workers if len(workers) <= 64 else [])
+            except (OSError, ValueError, RuntimeError):
+                return False
+            if (not pairing or prior.get("principal") not in (None, answer["principal"])
+                    or principal not in (None, "legacy", answer["principal"])):
+                return False
+            if workers and prior.get("complete"):
+                return answer["survivor"] is False
+            boot = answer.get("boot")
+            if not valid_boot(boot):
+                return False
+            if not valid_boot(prior.get("boot")):
+                prior.update(principal=answer["principal"], boot=boot)
+                return False
+            host, earlier, before, _ = prior["boot"].split("/")
+            current, now, event, kind = boot.split("/")
+            return (not answer["survivor"] and current == host and earlier != now
+                    and int(event) > int(before) and kind == "0")
+
         for port in old.get("withdrawnWindows", ()):
             if port in busy:
                 continue
-            prior = record.get("windowsHistory", {}).get(str(port), {})
-            workers = prior.get("workers", [])
-            try:
-                answer = self.helper.compare_workers(workers)
-            except (OSError, ValueError, RuntimeError):
-                continue
-            if not pairing or prior.get("principal") not in (None, answer["principal"]) or answer["survivor"]:
-                continue
-            if workers or ("boot" in prior and int(answer["boot"]) > int(prior["boot"])):
+            prior = dict(record["windowsHistory"].get(str(port), {"workers": []}))
+            if proved(prior):
                 release_windows_port(record, port)
-            elif "boot" not in prior:
-                record["windowsHistory"][str(port)] = {"principal": answer["principal"],
-                                                       "boot": answer["boot"], "workers": []}
+                record.setdefault("windowsHistory", {})
+                record.setdefault("withdrawnWindows", [])
+            elif prior.get("principal"):
+                record["windowsHistory"][str(port)] = prior
+        remaining = {}
+        for principal, baseline in gaps.items():
+            prior = dict(baseline)
+            if not proved(prior, principal):
+                remaining[principal] = prior
+        if remaining:
+            record["windowsGaps"] = remaining
+        else:
+            record.pop("windowsGaps", None)
+        if gaps and any(host == "windows" for _, host, _ in old.get("priorWorkers", ())):
+            record["workerProof"] = True
+        for field in ("windowsHistory", "withdrawnWindows"):
+            if not record[field]:
+                del record[field]
         with state_lock(), self.guard.lock, self.helper.lock:
+            if self.guard.blocked or pending_maintenance():
+                return "recovery"
             self.guard.check()
-            if (self.role or self.guard.blocked or pending_maintenance() or (STATE / SESSION_RECORD).exists()
+            if (self.role or (STATE / SESSION_RECORD).exists()
                     or self.helper.code is not pairing or managed_guard.private_record(MODEL_ROUTE) != old):
-                raise PermissionError("The session, pairing or assignments changed. Recheck Windows ports.")
+                return "changed"
             if record != old:
                 if len(json.dumps(record).encode()) > 512 * 1024:
                     raise PermissionError("The Windows history exceeds the protected record limit. Keep reservations.")
@@ -5722,7 +5890,7 @@ class RunningModel:
                 managed_guard.durable_record(MODEL_ROUTE, record)
                 if managed_guard.private_record(MODEL_ROUTE) != record:
                     raise PermissionError("Keep both environments stopped and review recovery.")
-        return record.get("withdrawnWindows", [])
+        return record.get("withdrawnWindows", []) + (["prior Windows use"] if remaining else [])
 
     def windows_targets(self):
         record = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else {}
@@ -5976,11 +6144,66 @@ class RunningModel:
         finally:
             self.close_gateway()
 
+    def seal_windows(self, eligible, record):
+        """After channel drain and verified gateway shutdown, finish the open use interval."""
+        sealed = {}
+        deadline = time.monotonic() + 4
+        for key, channel in eligible.items():
+            pairing = channel.target.pairing
+            if (not pairing or self.helper.code is not pairing or record.get("revision") != channel.revision
+                    or record["servers"].get(key) != channel.assignment):
+                continue
+            try:
+                with Inspection(deadline, pairing) as check:
+                    alarm = threading.Timer(check.remaining(), check.cancel)
+                    alarm.daemon = True
+                    alarm.start()
+                    try:
+                        fresh = self.worker_sample(channel)
+                    finally:
+                        alarm.cancel()
+                if time.monotonic() < deadline and self.helper.code is pairing:
+                    fresh["live"]["coverage"] = "complete"
+                    sealed[key] = fresh
+            except (OSError, ValueError, RuntimeError, KeyError):
+                pass  # The durable open interval requires a restart before any transfer.
+        if not sealed:
+            return
+        updated = {**record, "servers": {**record["servers"], **sealed}}
+        with self.helper.lock:
+            if (any(self.helper.code is not eligible[key].target.pairing for key in sealed)
+                    or managed_guard.private_record(MODEL_ROUTE) != record
+                    or len(json.dumps(updated).encode()) > 512 * 1024):
+                return
+            checked_assignments(updated, self.guard.runtime.owner)
+            managed_guard.durable_record(MODEL_ROUTE, updated)
+            if managed_guard.private_record(MODEL_ROUTE) != updated:
+                raise PermissionError("Keep both roles stopped and review the Windows worker record.")
+
     def close_gateway(self):
+        for _, timer, check in tuple(self.inspections.values()):
+            timer.cancel()
+            check.cancel()
+        self.inspections.clear()
         try:
             if self.desktop is not None:
                 self.desktop.close()
+            eligible = {key: ch for key, ch in self.channels.items()
+                        if ch.target is not None and isinstance(ch.assignment, dict)
+                        and ch.assignment["live"].get("coverage") == "open"}
+            record = None
+            if eligible and self.approval and not self.guard.blocked:
+                try:
+                    receipt = session_evidence(self.guard, self.role, self.approval)
+                    current = managed_guard.private_record(MODEL_ROUTE)
+                    if (receipt == managed_guard.private_record(STATE / SESSION_RECORD)
+                            and receipt["grants"] == managed_guard.reference(current)):
+                        record = current
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    pass  # Never delay Stop for absent or stale evidence.
             self.work.close()
+            if record and not self.guard.blocked:
+                self.seal_windows(eligible, record)
         finally:
             self.desktop = None
             self.gateway_token = None
@@ -6184,6 +6407,7 @@ class RunningModel:
         for key, item in servers.items():
             if item["authority"]["role"] != role:
                 continue
+            pairing = self.helper.code
             try:
                 target = assigned_target(runtime.owner, item, self.helper)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
@@ -6192,6 +6416,14 @@ class RunningModel:
                 continue
             work.callback(target.close)
             fresh = target.server_record()
+            if item["authority"]["source"].startswith("windows-"):
+                # Commit uncertainty before exposing any channel. An interrupted
+                # session can never promote its own periodic samples to final.
+                if not pairing or self.helper.code is not pairing:
+                    raise PermissionError("The paired Windows window changed. Review the server again.")
+                target.pairing = pairing
+                covered = item["live"].get("coverage") == "complete"
+                fresh["live"]["coverage"] = "open" if covered else "unknown"
             if fresh != item:
                 check_departed_workers(item, fresh, target)
                 renewed[key] = fresh
@@ -6256,18 +6488,28 @@ class RunningModel:
             channel.revision = record["revision"]
             self.channels[key] = channel
 
-    def remember_workers(self, key, channel):
-        """Under the service guard, keep worker evidence current without renewing a changed grant."""
+    @staticmethod
+    def worker_sample(channel):
+        """All provider and departed-process I/O happens before publication."""
         expected = channel.assignment
-        if "workers" not in expected["live"]:
-            return
         fresh = channel.target.server_record()
-        if fresh == expected:
-            return
+        if "coverage" in expected["live"]:
+            fresh["live"]["coverage"] = expected["live"]["coverage"]
         if ({**expected, "live": fresh["live"]} != fresh or
                 {**expected["live"], "workers": fresh["live"]["workers"]} != fresh["live"]):
             raise PermissionError("The server changed during use. Reopen Hermes to check it.")
         check_departed_workers(expected, fresh, channel.target)
+        return fresh
+
+    def remember_workers(self, key, channel, fresh=None):
+        """Under the service guard, commit a sample only to its original session."""
+        expected = channel.assignment
+        if "workers" not in expected["live"]:
+            return
+        if fresh is None:
+            fresh = self.worker_sample(channel)
+        if fresh == expected:
+            return
         record = managed_guard.private_record(MODEL_ROUTE)
         if record.get("revision") != channel.revision or record.get("servers", {}).get(key) != expected:
             raise PermissionError("The assignment changed. Review the server in Models.")
@@ -6389,6 +6631,9 @@ class RunningModel:
                         for host in tuple(self.observation_limits):
                             self.observation_limits.pop(host).cancel()
                             self.observations[host] = (set(), True, False)
+                    if switch and record and record.get("version") == 2:
+                        # Stopping the previous role may have sealed its worker evidence.
+                        record = after_drain(record)
                     self.start(role, record, fingerprint)
                 try:
                     if self.gateway_token is None:
@@ -6527,6 +6772,56 @@ class RunningModel:
                 if temporary:
                     self.close()
 
+    def inspect_channel(self, key, channel, deadline):
+        if key in self.inspections:
+            return
+        expected, revision = channel.assignment, channel.revision
+        windows = expected["authority"]["source"].startswith("windows-")
+        approval = self.approval
+        check = Inspection(deadline, channel.target.pairing if windows else None)
+
+        def finish(fresh=None):
+            check.cancel()
+            with self.guard.lock:
+                if (self.channels.get(key) is not channel or self.approval != approval
+                        or self.inspections.get(key) != (worker, timer, check)):
+                    return
+                self.inspections.pop(key)
+                timer.cancel()
+                if channel.fenced:
+                    return
+                if (fresh is not None and time.monotonic() < deadline and not self.guard.blocked
+                        and (not windows or self.helper.code is check.pairing is channel.target.pairing is not None)
+                        and channel.assignment is expected and channel.revision == revision):
+                    try:
+                        record = managed_guard.private_record(MODEL_ROUTE)
+                        if record.get("revision") == revision and record["servers"].get(key) == expected:
+                            self.remember_workers(key, channel, fresh)
+                            return
+                    except (OSError, ValueError, KeyError, RuntimeError):
+                        pass
+                if windows:
+                    channel.target.pairing = None
+                channel.interrupt()
+                if self.role == "local":
+                    self.failures[self.role] = "A server stopped or changed. Check provider assignments and pairing."
+
+        def inspect():
+            try:
+                with check:
+                    channel.target.probe()
+                    fresh = self.worker_sample(channel) if "workers" in expected["live"] else expected
+            except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+                fresh = None
+            finish(fresh)
+
+        worker = threading.Thread(target=inspect, daemon=True)
+        timer = threading.Timer(max(0, deadline - time.monotonic()), finish)
+        timer.daemon = True
+        self.inspections[key] = worker, timer, check
+        timer.start()
+        worker.start()
+
     def check(self):
         self.check_boundary()
         if self.role == "cloud" and self.cloud_fingerprint is not None:
@@ -6546,20 +6841,17 @@ class RunningModel:
                 self.close()
                 self.failures[role] = "The runtime changed. Review the affected environment in Checks."
                 return
+            deadline = time.monotonic() + 4
             for key, channel in self.channels.items():
                 if channel.target is None:
                     continue
                 if channel.lease:
                     channel.lease.tick()
                 if channel.fenced:
-                    self.failures[role] = managed_inference.LINK_REFUSAL
+                    if channel.lease:
+                        self.failures[role] = managed_inference.LINK_REFUSAL
                     continue
-                try:
-                    channel.target.probe()
-                    self.remember_workers(key, channel)
-                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                    channel.interrupt()
-                    self.failures[role] = "A server stopped or changed. Check Local provider assignments."
+                self.inspect_channel(key, channel, deadline)
 
 
 @contextmanager

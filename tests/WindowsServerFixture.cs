@@ -1,6 +1,7 @@
 // Disposable native loopback process. Real command lines, accepted sockets and restarts.
 using System;
 using System.IO;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -52,6 +53,17 @@ public class WindowsServerFixture {
                     if (allowed && request[0] == "POST" && request[1] == "/v1/embeddings") {
                         string model = ollama ? (new String(input).Contains("\"remote\"") ? "remote" : "small:7b") : "same:7b";
                         if (!new String(input).Contains("\"" + model + "\"")) return;
+                        string marker = Environment.GetEnvironmentVariable("HCM_TEST_WORKER");
+                        if (ollama && marker != null && !File.Exists(marker)) {
+                            var start = new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName, "worker");
+                            start.UseShellExecute = false;
+                            start.RedirectStandardOutput = true;
+                            start.RedirectStandardInput = true;
+                            start.RedirectStandardError = true;
+                            using (var worker = Process.Start(start)) {
+                                File.WriteAllText(marker, worker.Id.ToString());
+                            }
+                        }
                         Console.WriteLine(model);
                         body = @"{""data"":[{""embedding"":[0.5]}]}";
                     }
@@ -67,6 +79,11 @@ public class WindowsServerFixture {
     }
 
     public static void Main(string[] args) {
+        if (args[0] == "worker") {
+            string done = Environment.GetEnvironmentVariable("HCM_TEST_WORKER") + ".done";
+            for (int i = 0; i < 3000 && !File.Exists(done); ++i) Thread.Sleep(100);
+            return;
+        }
         ollama = args[0] == "serve";
         authenticated = Array.IndexOf(args, "--api-key") >= 0;
         int directory = Array.IndexOf(args, "--models-dir");

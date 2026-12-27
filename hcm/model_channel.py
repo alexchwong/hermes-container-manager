@@ -11,7 +11,7 @@ import sys
 import time
 
 from hcm.managed_files import body_size
-from hcm.vendor_model import DISCOVERY_LIMIT, ApprovalChanged, ModelRefused
+from hcm.vendor_model import DISCOVERY_LIMIT, ApprovalChanged, Inspection, ModelRefused
 
 
 REQUEST_LIMIT = 2 * 1024**2
@@ -403,8 +403,12 @@ class VerifiedLoopback:
                 self.verify_binding()
             else:
                 self.verify()
+            check = getattr(Inspection.current, "check", None)
+            if check:
+                client.timeout = check.remaining()
             client.connect()
-            self.verify_connection(client.sock)
-            yield client
+            with Inspection.watch(client.sock):
+                self.verify_connection(client.sock)
+                yield client
         finally:
             client.close()

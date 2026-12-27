@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
+import socket
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -253,23 +255,151 @@ class PrivateServerTest(BoundaryCase):
         self.model.helper = Mock(code=object(), lock=threading.RLock())
         compare = self.model.helper.compare_workers
         principal = "pc/S-1-5-21-1001"
-        initial = {"principal": principal, "survivor": False, "boot": "638600000000000000"}
-        record = {"role": "local", "enabled": False, "withdrawnWindows": [8080, 11434],
-                  "windowsHistory": {"11434": {"principal": principal, "workers": [[33, "123"]]}}}
+        legacy = 638600000000000000
+        host = "a"*32
+        baseline, following = host + "/" + "b"*32 + "/16/0", host + "/" + "c"*32 + "/17/0"
+        initial = {"principal": principal, "survivor": False, "boot": baseline}
+        record = {"role": "local", "enabled": False, "version": 2, "servers": {}, "revision": "a"*16,
+                  "withdrawnWindows": [8080, 11434], "windowsHistory": {
+                      "8080": {"principal": principal, "workers": [], "boot": str(legacy)},
+                      "11434": {"principal": principal, "workers": [[33, "123"]], "complete": True}}}
         managed_guard.durable_record(self.route, record)
         for failure in (ValueError(), OSError()):
             compare.side_effect = failure
             self.assertEqual(self.model.settle_windows(), [8080, 11434])
-        for answer in (initial, initial, dict(initial, principal="foreign", boot="638700000000000000")):
+        for answer in (*(dict(initial, boot=str(legacy + offset)) for offset in (0, -10, 1, 10, 10000000)),
+                       dict(initial, boot=None), initial, initial, dict(initial, principal="foreign", boot=following),
+                       dict(initial, boot=following.replace(host, "e"*32)), dict(initial, boot=following[:-1] + "1"),
+                       dict(initial, boot=following[:-1] + "2"), dict(initial, boot=following.replace("/17/", "/16/")),
+                       dict(initial, boot=baseline.replace("/16/", "/17/"))):
             compare.side_effect = [answer, dict(initial, survivor=True)]
             self.assertEqual(self.model.settle_windows(), [8080, 11434])
             self.assertEqual(service.assess_servers({self.SERVER})[self.SERVER][1], "clash")
-        compare.side_effect = [dict(initial, boot="638700000000000000"), dict(initial, survivor=True)]
+            self.assertEqual(self.model.windows_targets(), [8080, 11434])
+            self.kernel.return_value = "direct"
+            self.assertEqual(service.assess_servers({self.SERVER})[self.SERVER][1], "ollama")
+            self.kernel.return_value = "windows"
+        saved = self.route.read_bytes()
+        def stale(workers):
+            self.model.helper.code = object()
+            return dict(initial, boot=following, survivor=bool(workers))
+        compare.side_effect = stale
+        self.assertEqual(self.model.settle_windows(), "changed")
+        self.assertEqual(saved, self.route.read_bytes())
+        compare.side_effect = [dict(initial, boot=following), dict(initial, survivor=True)] * 2
+        with patch.object(managed_guard, "durable_record", side_effect=OSError()), self.assertRaises(OSError):
+            self.model.settle_windows()
+        self.assertEqual(saved, self.route.read_bytes())
         self.assertEqual(self.model.settle_windows(), [11434])
         self.assertEqual(service.assess_servers({self.SERVER})[self.SERVER][1], "ollama")
         self.assertEqual(self.model.windows_targets(), [11434])
         self.assertFalse(service.approved_servers())
         self.assertFalse(managed_guard.private_record(self.route)["enabled"])
+
+    def test_assigned_windows_checks_share_a_deadline_and_do_not_hold_up_other_routes(self):
+        service.save_servers({self.SERVER})
+        self.guard.runtime.role.return_value = {"Id": "id", "State": {"Running": True, "Pid": 7, "StartedAt": "now"}}
+        helper = self.model.helper
+        helper.code = object()
+        entered = []
+        for count in range(3):
+            if count:
+                key = str(count)
+                server = {"source": "windows-ollama", "id": "windows-ollama/1234", "pid": 33, "started": "123"}
+                item = {"authority": server, "live": {"workers": [[33, "123"]], "coverage": "open"}}
+                channel = Mock(assignment=item, revision="a"*16, fenced=False, lease=None)
+                channel.target.pairing = helper.code
+                channel.interrupt.side_effect = lambda ch=channel: setattr(ch, "fenced", True)
+                self.model.channels[key] = channel
+                ours, theirs = socket.socketpair()
+                self.addCleanup(ours.close)
+                self.addCleanup(theirs.close)
+                helper.idle.append(ours)
+                entered.append(threading.Event())
+                def probe(peer=theirs, event=entered[-1], slow=count == 2):
+                    def reply():
+                        if peer.recv(4096):
+                            event.set()
+                        if slow:
+                            try:
+                                while True:
+                                    peer.sendall(b" ")
+                                    time.sleep(.05)
+                            except OSError:
+                                pass
+                    threading.Thread(target=reply, daemon=True).start()
+                    helper.evidence(server)
+                channel.target.probe.side_effect = probe
+            before = time.monotonic()
+            with self.guard.lock:
+                self.model.check()
+                self.model.server_status()
+            self.assertLess(time.monotonic() - before, 1)
+            self.assertEqual(len(self.model.inspections), count)
+            if count:
+                self.assertTrue(entered[-1].wait(1))
+        self.assertEqual(len(helper.active), 2)
+        for _ in range(3):
+            self.assertEqual(self.renewed().args[0], {self.SERVER})
+            with self.guard.lock:
+                self.model.check()
+            self.assertEqual(len(self.model.inspections), 2)
+        for thread, _, _ in tuple(self.model.inspections.values()):
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        for channel in self.model.channels.values():
+            channel.target.probe.assert_called_once()
+            self.assertTrue(channel.fenced)
+            self.assertIsNone(channel.target.pairing)
+        self.assertFalse(self.model.inspections)
+        self.assertFalse(helper.active)
+        self.assertTrue(self.model.approval)
+        self.guard.trip.assert_not_called()
+        self.model.close()
+        self.assertIsNone(self.model.approval)
+
+    def test_obsolete_worker_refresh_cannot_affect_a_new_assignment(self):
+        self.guard.runtime.role.return_value = {"Id": "id", "State": {"Running": True, "Pid": 7, "StartedAt": "now"}}
+        item = {"authority": {"source": "windows-ollama"}, "live": {"workers": [[33, "123"]], "coverage": "open"}}
+        managed_guard.durable_record(self.route, {"revision": "a"*16, "servers": {"one": item}})
+        channel = Mock(assignment=item, revision="a"*16, fenced=False, lease=None)
+        channel.target.pairing = self.model.helper.code = object()
+        self.model.channels["one"] = channel
+        entered, resume = threading.Event(), threading.Event()
+        def refresh():
+            entered.set()
+            resume.wait(4)
+            return item
+        channel.target.server_record.side_effect = refresh
+        with self.guard.lock:
+            self.model.check()
+            pending = self.model.inspections["one"][0]
+        self.assertTrue(entered.wait(1))
+        before = time.monotonic()
+        with self.guard.lock:
+            self.model.helper.code = None
+            self.model.close()
+            self.model.channels["one"] = replacement = Mock()
+        self.assertLess(time.monotonic() - before, 1)
+        resume.set()
+        pending.join(2)
+        self.assertFalse(pending.is_alive())
+        replacement.interrupt.assert_not_called()
+        self.assertEqual(managed_guard.private_record(self.route)["servers"]["one"], item)
+
+    def test_boundary_loss_overrides_each_warning_state(self):
+        for result in ((set(), False, False), ({8080}, False, False), (set(), True, False), ({8080}, True, False)):
+            self.model.observations["Ubuntu"] = result
+            self.model.role, self.model.approval = "cloud", ("id", 7, "now")
+            self.model.protect()
+            self.guard.trip.reset_mock()
+            self.table.check.side_effect = boundary.BoundaryRefused("lost")
+            with self.assertRaises(managed_runtime.RuntimeRefused):
+                self.model.check_boundary()
+            self.guard.trip.assert_called_once()
+            self.assertIsNone(self.model.approval)
+            os.close(self.model.stored[self.table.table][0])
+            self.model.stored = {}
 
     def test_stalled_report_does_not_delay_renewal_or_boundary_loss(self):
         service.save_servers({self.SERVER})

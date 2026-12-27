@@ -20,6 +20,10 @@ DISCOVERY_LIMIT = 512 * 1024
 TOKEN_REFUSED_EXIT = 5
 
 
+def valid_boot(value):
+    return (isinstance(value, str) and re.fullmatch(r"(?!0{32})[0-9a-f]{32}/(?!0{32})[0-9a-f]{32}/[1-9][0-9]{0,18}/[012]", value) is not None)
+
+
 class ModelRefused(ValueError):
     """A request or model service is outside the approved connection."""
 
@@ -269,6 +273,55 @@ def link_disabled(data):
             and status.get("peers") == [] and status.get("status") in ("offline", "disabled")
             and status.get("enabled", False) is False)
 
+class Inspection:
+    """One deadline across all sockets of an assigned-server observation."""
+    current = threading.local()
+
+    def __init__(self, deadline, pairing=None):
+        self.deadline, self.pairing = deadline, pairing
+        self.lock = threading.Lock()
+        self.sock = None
+        self.cancelled = False
+
+    def __enter__(self):
+        self.current.check = self
+        return self
+
+    def __exit__(self, *exc):
+        del self.current.check
+
+    def remaining(self):
+        left = self.deadline - time.monotonic()
+        if self.cancelled or left <= 0:
+            raise TimeoutError("The server inspection ended.")
+        return left
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled = True
+            if self.sock is not None:
+                try:
+                    socket.socket.shutdown(self.sock, socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    @classmethod
+    @contextmanager
+    def watch(cls, sock):
+        check = getattr(cls.current, "check", None)
+        if check is None:
+            yield
+            return
+        with check.lock:
+            check.remaining()
+            check.sock = sock
+        try:
+            yield
+        finally:
+            with check.lock:
+                check.sock = None
+
+
 class WindowsHelper:
     """Ubuntu's side of the connection that the Windows helper opens. Held by the protected service."""
 
@@ -357,7 +410,7 @@ class WindowsHelper:
             found = hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
             if not hmac.compare_digest(found, code[0]):
                 raise ModelRefused("Unknown certificate.")
-            sock.sendall(f"HCM Windows Helper 4 {code[1]}\n".encode("ascii"))
+            sock.sendall(f"HCM Windows Helper 5 {code[1]}\n".encode("ascii"))
             if read_line(sock, 5) != b"ready":
                 raise ModelRefused("Unexpected answer.")
             with self.lock:
@@ -402,8 +455,13 @@ class WindowsHelper:
     def session(self, seconds=4):
         """Take one authenticated connection. Each carries exactly one operation."""
         limit = time.monotonic() + seconds
+        inspection = getattr(Inspection.current, "check", None)
+        if inspection:
+            limit = min(limit, inspection.deadline)
         with self.lock:
             while True:
+                if inspection and (self.code is not inspection.pairing or inspection.cancelled or time.monotonic() >= limit):
+                    raise HelperClosed("The Windows inspection expired. Check the paired helper.")
                 self.prune()
                 if self.code is None:
                     raise HelperClosed("The Windows helper is not connected. Open it, then pair it in HCM.")
@@ -416,7 +474,8 @@ class WindowsHelper:
                 if not self.lock.wait(max(0, min(.25, limit - time.monotonic()))) and time.monotonic() >= limit:
                     raise HelperClosed("The Windows helper did not answer. Check its window, then try again.")
         try:
-            yield sock
+            with Inspection.watch(sock):
+                yield sock
         except UploadStalled:
             self.problem = "upload"
             raise
@@ -538,7 +597,7 @@ class WindowsHelper:
                 or type(reply["survivor"]) is not bool or type(reply["count"]) is not int
                 or reply["count"] != len(workers) or not isinstance(reply["principal"], str)
                 or not re.fullmatch(r"[^/\\]{1,64}/S-[0-9-]{3,180}", reply["principal"])
-                or not isinstance(reply["boot"], str) or not re.fullmatch("[1-9][0-9]{16,18}", reply["boot"])
+                or reply["boot"] is not None and not valid_boot(reply["boot"])
                 or time.monotonic() >= deadline):
             raise ModelRefused("Reopen and pair the updated Windows helper to check prior use.")
         return reply
@@ -750,8 +809,9 @@ class HelperControl:
                     result = self.helper.disable_cloud(request["server"], request["deadline"])
                     client.sendall(json.dumps({"result": result}).encode() + b"\n")
                     return
-                elif operation == "settle" and self.settle and not request:
-                    client.sendall(json.dumps({"result": self.settle()}).encode() + b"\n")
+                elif operation in ("settle", "settle-ready") and self.settle and not request:
+                    result = self.settle(preview=True) if operation == "settle-ready" else self.settle()
+                    client.sendall(json.dumps({"result": result}).encode() + b"\n")
                     return
                 elif operation == "evidence":
                     result = self.helper.evidence(request["server"], request["previous"])

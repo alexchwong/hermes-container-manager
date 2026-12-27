@@ -1,5 +1,7 @@
 # Development
 
+- Windows server moves check final workers. Pairing explains when to recheck, and slow checks leave other routes available.
+
 - Cloud warns about exposed Local servers and incomplete listener checks while keeping private network protection active.
 - Recheck withdrawn Windows ports with the updated helper after stopping the server and its workers.
 - Local checks Ollama’s running cloud setting across compatible versions. Cloud leaves that setting alone.

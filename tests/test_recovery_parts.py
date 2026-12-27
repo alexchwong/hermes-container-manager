@@ -26,7 +26,7 @@ class RecoveryParts(unittest.TestCase):
 
         owner = SimpleNamespace(pw_name="owner", pw_dir="/home/owner")
         for stop in (None, {"role": "local", "workers": 1}):
-            status = {"serverReview": "a"*64}
+            status = {"serverReview": "a"*64, "localServers": [{"windows": True, "role": "cloud", "active": True}]}
             if stop:
                 status["serverStop"] = stop
             response = io.StringIO(json.dumps(status))
@@ -34,6 +34,10 @@ class RecoveryParts(unittest.TestCase):
             with (patch.object(FileClient, "request", return_value=response),
                   patch.object(driver.subprocess, "check_output", side_effect=query)):
                 self.assertEqual(driver.role_status(owner, "server-review"), ["a"*64, stop])
+                response = io.StringIO(json.dumps(status))
+                response.status = 200
+                with patch.object(FileClient, "request", return_value=response):
+                    self.assertEqual(driver.role_status(owner, "assignments"), status["localServers"])
 
     def test_disconnected_reboot_is_hosted_only_and_restores_configuration_on_failure(self):
         import wsl_windows_foundation as relay
@@ -62,7 +66,7 @@ class RecoveryParts(unittest.TestCase):
 
     def test_combined_and_parallel_coverage_match(self):
         writer = ["exercise", "inspect_as_owner", "check_detection_only", "stop_during_transfer"]
-        cloud = ["review_paused_cloud_writer", "verify_cloud_provider_terminal", "boundary", "interrupt_paused_writer"]
+        cloud = ["review_paused_cloud_writer", "verify_cloud_provider_terminal", "boundary", "warned_boundary_loss", "interrupt_paused_writer"]
         routing = ["same_name_servers"]
         moves = ["move_ollama", "llama_servers"]
         cloud_routing = ["ubuntu_listener_warnings", "cloud_routing"]

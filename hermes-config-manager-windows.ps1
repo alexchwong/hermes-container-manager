@@ -657,6 +657,20 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class HcmServerOptions {
+    // SYSTEM_BOOT_ENVIRONMENT_INFORMATION starts with the kernel's BootIdentifier.
+    [DllImport("ntdll.dll")] private static extern int NtQuerySystemInformation(
+        int infoClass, [Out] byte[] buffer, int size, out int written);
+    public static string BootIdentifier() {
+        byte[] info = new byte[32];
+        int written;
+        if (NtQuerySystemInformation(90, info, info.Length, out written) != 0 || written < 16)
+            throw new InvalidOperationException();
+        byte[] identifier = new byte[16];
+        Array.Copy(info, identifier, identifier.Length);
+        Guid boot = new Guid(identifier);
+        if (boot == Guid.Empty) throw new InvalidOperationException();
+        return boot.ToString("N");
+    }
     [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
     private static extern IntPtr CommandLineToArgvW(string text, out int count);
     [DllImport("kernel32.dll")]
@@ -772,6 +786,7 @@ function Get-ServerLaunch($server) {
         throw 'Server changed.'
     }
     $all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CreationDate -ErrorAction Stop)
+    if (@($all | Where-Object { $_.ProcessId -eq $server.pid }).Count -ne 1) { throw 'Incomplete worker snapshot.' }
     Initialize-ServerOptions
     $launches = @{}
     $members = @{}
@@ -785,9 +800,9 @@ function Get-ServerLaunch($server) {
         if ($server.source -eq 'windows-llama-cpp') { $launches[$number] = Get-LlamaArguments $number $worker }
         $members[$number] = $worker.started
         foreach ($child in $all) {
-            if ($child.ParentProcessId -eq $number -and $child.CreationDate.ToUniversalTime().Ticks -ge [long]$worker.started) {
-                $pending.Enqueue([int]$child.ProcessId)
-            }
+            if ($child.ParentProcessId -ne $number) { continue }
+            # Never discard a possible child based on wall-clock ordering.
+            $pending.Enqueue([int]$child.ProcessId)
         }
     }
     $rows = @($members.Keys | Sort-Object | ForEach-Object { @{ pid = $_; started = $members[$_] } })
@@ -804,6 +819,21 @@ function Get-ServerLaunch($server) {
         return @{ options = $launches[$server.pid]; children = $children; members = $rows }
     }
     throw 'Unsupported server launch.'
+}
+
+function Get-WindowsBoot {
+    # A resume or hybrid boot must not count as a subsequent full boot.
+    # Never infer boot identity from wall time. An unavailable event means unknown.
+    try {
+        Initialize-ServerOptions
+        $computer = [guid](Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Cryptography' MachineGuid -ErrorAction Stop)
+        if ($computer -eq [guid]::Empty) { return $null }
+        $id = [HcmServerOptions]::BootIdentifier()
+        $event = Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27 } -MaxEvents 1 -ErrorAction Stop
+        $kind = @(([xml]$event.ToXml()).Event.EventData.Data | Where-Object { $_.Name -ceq 'BootType' })
+        if ($kind.Count -ne 1 -or $event.RecordId -le 0 -or $kind[0].InnerText -notmatch '^[012]$') { return $null }
+        return "$($computer.ToString('N'))/$id/$($event.RecordId)/$($kind[0].InnerText)"
+    } catch { return $null }
 }
 
 function Test-WorkerSurvival($previous) {
@@ -878,7 +908,7 @@ function Step-Helper($session, $state) {
         }
         'secure' { Read-HelperLine $session 'key' }
         'key' {
-            if ((Get-HelperLine $session) -cne "HCM Windows Helper 4 $($state.key)") { throw 'Pairing refused.' }
+            if ((Get-HelperLine $session) -cne "HCM Windows Helper 5 $($state.key)") { throw 'Pairing refused.' }
             Write-HelperLine $session 'ready' 'ready'
         }
         'ready' {
@@ -901,8 +931,7 @@ function Step-Helper($session, $state) {
                 return
             }
             if ($request.operation -ceq 'compare-workers') {
-                $boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
-                $answer = @{ principal = Get-ModelPrincipal; boot = [string]$boot.ToUniversalTime().Ticks
+                $answer = @{ principal = Get-ModelPrincipal; boot = Get-WindowsBoot
                              survivor = Test-WorkerSurvival $request.previous; count = $request.previous.Count }
                 Write-HelperLine $session ($answer | ConvertTo-Json -Compress) 'finish'
                 return

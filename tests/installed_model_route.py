@@ -380,7 +380,9 @@ from hcm.managed_files import FileClient
 with FileClient(Path(sys.argv[1])).request('GET', '/status?store=library&path=', secrets.token_urlsafe(32)) as response:
     assert response.status == 200, response.status
     status = json.load(response)
-    if sys.argv[2] == 'server-review':
+    if sys.argv[2] == 'assignments':
+        print(json.dumps(status["localServers"]))
+    elif sys.argv[2] == 'server-review':
         print(json.dumps([status['serverReview'], status.get('serverStop')]))
     else:
         print(json.dumps(next(row for row in status['environments'] if row['environment'] == sys.argv[2])))
@@ -868,7 +870,28 @@ def exercise(owner, identity, source, part, reboot=None):
                     activate_role(owner, "cloud", rejected=True)
                     assert managed_runtime.inspect("container", identity)["State"]["Running"]
                     assert not managed_runtime.inspect("container", cloud)["State"]["Running"]
-                    activate_role(owner, "cloud", switch=True)
+                    from installed_boundary import unavailable, proof_until
+                    def notice():
+                        row = role_status(owner)
+                        assert row["running"] and not row.get("launchFailure")
+                        return row.get("exposureNotice") or ""
+                    def visible(kind):
+                        subprocess.run([os.environ.get("HCM_BROWSER_PYTHON", "python3"),
+                                        str(Path(__file__).with_name("browser_files_installed.py")),
+                                        "--session-file", "/var/tmp/hcm-installed-browser/session", "--notice", kind],
+                                       check=True, timeout=70)
+                    failed = "could not check all Local servers on Ubuntu"
+                    with unavailable():
+                        activate_role(owner, "cloud", switch=True)
+                        assert failed in notice()
+                        visible("failed")
+                        activate_role(owner, "cloud", restart=True)
+                        assert failed in notice()
+                        activate_role(owner, "cloud", endpoint="stop")
+                        activate_role(owner, "cloud")
+                        assert failed in notice()
+                    proof_until(lambda: not notice(), "Inspection did not recover.")
+                    visible("clear")
                     assert not managed_runtime.inspect("container", identity)["State"]["Running"]
                     assert managed_runtime.inspect("container", cloud)["State"]["Running"]
                     print("PASS a dispatched Local Kanban worker reached the model, survived cancellation "
@@ -876,19 +899,26 @@ def exercise(owner, identity, source, part, reboot=None):
                     # A second binding on the same port appears after the reviewed switch.
                     # Use only the private Docker bridge. Never accept or send data.
                     import socket
-                    from installed_boundary import proof_until
                     network = managed_runtime.inspect("network", managed_runtime.CLOUD_NETWORK)
                     started = managed_runtime.inspect("container", cloud)["State"]["StartedAt"]
                     prior = managed_guard.private_record(MODEL_ROUTE)
                     with socket.socket() as competing:
                         competing.bind((network["IPAM"]["Config"][0]["Gateway"], port))
                         competing.listen()
-                        proof_until(lambda: str(port) in (role_status(owner)["exposureNotice"] or ""),
-                                    "No warning for the competing Ubuntu listener.")
-                    proof_until(lambda: not role_status(owner)["exposureNotice"], "Repaired warning remained.")
+                        proof_until(lambda: str(port) in notice(), "No warning for the competing Ubuntu listener.")
+                        visible("exposed")
+                    with unavailable():
+                        proof_until(lambda: failed in notice(), "Inspection failure was hidden.")
+                        visible("failed")
+                    proof_until(lambda: not notice(), "Repaired warning remained.")
+                    visible("clear")
                     assert managed_runtime.inspect("container", cloud)["State"]["StartedAt"] == started
                     assert managed_guard.private_record(MODEL_ROUTE) == prior
                     verify_closed_publication(owner, cloud)
+                    from installed_boundary import exercise as stream
+                    activate_role(owner, "cloud", endpoint="stop")
+                    stream(owner, cloud, command, activate_role, role_status, managed_runtime.IMAGE, routing=True)
+                    activate_role(owner, "cloud")
                     if os.environ.get("HCM_TEST_OFFICIAL_DESKTOP"):
                         from managed_desktop_e2e import exercise_official_cloud
                         launcher = Path(os.environ.get("HCM_TEST_DESKTOP_LAUNCHER", str(candidate_source() / "hermes-config-manager")))
@@ -966,7 +996,7 @@ for cfg in (read_raw_config(), load_config()):
     return desktop_error
 
 
-def installed_assign(owner, requested, answers=(), *, running=None):
+def installed_assign(owner, requested, answers=(), *, running=None, refused=False):
     from installed_boundary import terminal
     from hcm.managed_service import assignment_reference, server_candidates
     prior = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None
@@ -987,6 +1017,10 @@ def installed_assign(owner, requested, answers=(), *, running=None):
         assert observed["Running"] and observed["StartedAt"] == started
         assert managed_guard.private_record(MODEL_ROUTE) == prior
     status, output = terminal(args, [("Type approve to continue: ", "approve"), *answers])
+    if refused:
+        assert status and TOKEN not in output and managed_guard.private_record(MODEL_ROUTE) == prior
+        assert not prior["servers"] and not prior["enabled"]
+        return
     assert TOKEN not in output and status == 0, f"Server review failed ({status})."
     for identity in managed_guard.private_record(STATE / "boundary.json")["roles"].values():
         assert not managed_runtime.inspect("container", identity)["State"]["Running"]
@@ -1115,7 +1149,7 @@ def move_ollama(owner, roles):
     assert (root / "delivery").read_text().splitlines() == ["small:7b", "small:7b", "remote"]
 
 
-def exercise_ollama(owner, roles, port, serving, timeout=8, verify_worker=None):
+def exercise_ollama(owner, roles, port, serving, timeout=8, verify_worker=None, survivor=None):
     with serving() as instances:
         key, = instances
         installed_assign(owner, {key: "local"})
@@ -1123,6 +1157,8 @@ def exercise_ollama(owner, roles, port, serving, timeout=8, verify_worker=None):
     for role, next_role in (("local", "cloud"), ("cloud", "neither")):
         with serving() as restarted:
             assert list(restarted) == [key]
+            if role == "cloud" and survivor:
+                survivor(key)
             installed_assign(owner, {key: role})
             if role == "cloud":
                 assert port not in managed_guard.private_record(MODEL_ROUTE).get("withdrawnWindows", [])
@@ -1160,6 +1196,15 @@ assert (call("remote")[0] == 200) == (sys.argv[2] == "cloud")
     print("PASS installed Ollama restart, Local alias refusal, Cloud delivery and withdrawal", flush=True)
 
 
+def warned_boundary_loss(owner, cloud):
+    from installed_boundary import protection_loss
+    key, port, _, serving = ollama_fixture(owner, "recovery-warning")
+    with serving():
+        installed_assign(owner, {key: "local"})
+    protection_loss(owner, cloud, port, command, activate_role, role_status)
+    installed_assign(owner, {key: "neither"})
+
+
 def ubuntu_listener_warnings(owner, identity):
     """Reserve a real Local port, then replace the stopped listener without granting it."""
     import socket
@@ -1187,9 +1232,31 @@ def ubuntu_listener_warnings(owner, identity):
         wildcard.listen()
         proof_until(warned, "Missing IPv6 warning.")
     proof_until(lambda: not warned(), "IPv6 warning did not clear.")
+    from installed_boundary import exercise, proof
+    from hcm.managed_service import exposure_targets
+    assert exposure_targets(prior) == {"Ubuntu": [port]}
+    network = managed_runtime.inspect("network", managed_runtime.CLOUD_NETWORK)
+    address = network["IPAM"]["Config"][0]["Gateway"]
+    rule = ("INPUT", "-p", "tcp", "-d", address, "--dport", str(port), "-j", "DROP")
+    with socket.socket() as sibling, socket.socket() as specific:
+        sibling.bind(("127.0.0.1", port))
+        sibling.listen()
+        proof.run("iptables", "-I", *rule)
+        try:
+            specific.bind((address, port))
+            specific.listen()
+            proof_until(warned, "Filtering masked an interface listener.")
+            with socket.socket() as probe:
+                probe.settimeout(.5)
+                assert probe.connect_ex((address, port)) != 0
+        finally:
+            proof.run("iptables", "-D", *rule)
+    proof_until(lambda: not warned(), "Specific listener warning remained after repair.")
     assert started == managed_runtime.inspect("container", identity)["State"]["StartedAt"]
     assert managed_guard.private_record(MODEL_ROUTE) == prior
     activate_role(owner, "cloud", endpoint="stop")
+    exercise(owner, identity, command, activate_role, role_status, managed_runtime.IMAGE, routing=True)
+    assert managed_guard.private_record(MODEL_ROUTE)["pendingServers"] == prior["pendingServers"]
     installed_assign(owner, {key: "neither"})
     print("PASS installed Ubuntu exposure and repair without stopping Cloud or changing grants", flush=True)
 
@@ -1501,6 +1568,7 @@ def main():
         verify_cloud_provider_terminal(owner, roles["cloud"])
         import installed_boundary
         installed_boundary.exercise(owner, roles["cloud"], command, activate_role, role_status, managed_runtime.IMAGE)
+        warned_boundary_loss(owner, roles["cloud"])
         interrupt_paused_writer(owner, roles["cloud"])
     if part in ("--model-routing", "--windows-relay"):
         studio_fixture(owner)
@@ -1568,7 +1636,16 @@ def windows_servers(owner):
         proof_until(lambda: not current(), "Windows process still reported after exit.", 60)
 
     port = int(ollama)
-    exercise_ollama(owner, roles, port, lambda: serving("windows-ollama", [port]), timeout=30)
+    def survivor(key):
+        before = managed_guard.private_record(MODEL_ROUTE)
+        prior = before["windowsHistory"][str(port)]
+        assert prior["complete"] and len(prior["workers"]) == 2
+        assert prior["workers"] == before["pendingServers"][key]["processes"]
+        installed_assign(owner, {key: "cloud"}, refused=True)
+        print("END-WORKER", flush=True)
+        assert int(sys.stdin.readline()) in [pid for pid, _ in prior["workers"]]
+        print("PASS surviving native child kept the withdrawn port and refused Cloud", flush=True)
+    exercise_ollama(owner, roles, port, lambda: serving("windows-ollama", [port]), timeout=30, survivor=survivor)
     ports = [int(single), int(router)]
     exercise_llama(owner, roles["local"], ports, lambda **_: serving("windows-llama-cpp", ports), timeout=30)
     before = managed_guard.private_record(MODEL_ROUTE)
@@ -1598,6 +1675,9 @@ def windows_servers(owner):
         notice = status.get("exposureNotice") or ""
         return str(port) in notice and "public address" in notice
     proof_until(exposed, "Missing Windows warning for the replacement listener.")
+    result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code)])
+    assert result == 0 and "The Windows helper is connected" in output and "Type recheck" not in output
+    assert "Stop both environments and pair again" in output and port in managed_guard.private_record(MODEL_ROUTE)["withdrawnWindows"]
     activate_role(owner, "cloud", endpoint="stop")
     assert port not in recheck()
     activate_role(owner, "cloud")

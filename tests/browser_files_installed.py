@@ -270,6 +270,7 @@ if __name__ == "__main__":
     parser.add_argument("--session-file", required=True, type=Path,
                         help="File containing the disposable launcher's loopback session URL")
     data = parser.add_mutually_exclusive_group()
+    data.add_argument("--notice", choices=("clear", "failed", "exposed"))
     data.add_argument("--resume", action="store_true")
     data.add_argument("--fresh-review", action="store_true")
     data.add_argument("--queue", action="store_true")
@@ -289,6 +290,27 @@ if __name__ == "__main__":
         with playwright.chromium.launch(executable_path=shutil.which("chromium")) as browser:
             with browser.new_context(accept_downloads=True) as context:
                 page = context.new_page()
+                if args.notice:
+                    failed = "could not check all Local servers on Ubuntu"
+                    exposed = "listening on the network on Ubuntu"
+                    for attempt in range(2):
+                        page.goto("about:blank")
+                        page.goto(address)
+                        stop = page.get_by_role("button", name="Stop Cloud Hermes", exact=True)
+                        expect(stop).to_be_enabled(timeout=20000)
+                        page.evaluate("window.dispatchEvent(new Event('focus'))")
+                        for kind, text in (("failed", failed), ("exposed", exposed)):
+                            message = page.get_by_text(text, exact=False)
+                            if kind == args.notice:
+                                expect(message.first).to_be_visible(timeout=10000)
+                            else:
+                                expect(message).to_have_count(0)
+                    report = page.request.get(address.split("/#")[0] + "/api/report",
+                                              headers={"X-HCM-Token": urlsplit(address).fragment})
+                    assert report.ok and all(term not in report.text() for term in
+                                             (failed, exposed, "exposureNotice", "synthetic:test-token"))
+                    print("PASS installed Cloud warning on refresh and reopen", args.notice, flush=True)
+                    raise SystemExit(0)
                 page.set_default_timeout(30000)
                 if args.fresh_review:
                     page.goto(address)

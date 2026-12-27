@@ -338,6 +338,137 @@ class AssignmentTest(unittest.TestCase):
             self.assertEqual(managed_guard.private_record(self.route)["servers"][key]["authority"]["role"], "cloud")
             self.assertNotIn(11434, service.reserved_ports())
 
+    def test_final_worker_observation_covers_both_moves_and_via_neither(self):
+        self.guard.lock = service.threading.RLock()
+        helper = Mock(lock=service.threading.RLock(), code=object())
+        helper.state.return_value = "connected"
+        server = dict(source="windows-ollama", path=r"C:\Apps\ollama.exe", sha256="a"*64,
+                      started="100", pid=555, port=11434, principal="host/S-1-5-21-1001",
+                      listeners=["127.0.0.1"], linkDigest=None)
+        key = service.server_key(self.owner, 11434, server["sha256"], server["source"])
+        helper.report.return_value = {"servers": [server]}
+        state = {"late": False, "alive": False}
+        def sample(instance, previous=()):
+            rows = [{"pid": server["pid"], "started": server["started"]}]
+            if state["late"]:
+                rows.append({"pid": 777, "started": "222"})
+            return dict(observed=str(int(server["started"]) + 1), survivor=state["alive"] and [777, "222"] in previous,
+                        launch={"mode": "serve", "members": rows})
+        helper.evidence.side_effect = sample
+        def restart():
+            server.update(pid=server["pid"] + 1, started=str(int(server["started"]) + 100))
+            state["late"] = False
+        with (patch.object(service.cloud_boundary, "network_mode", return_value="nat"),
+              patch.object(service, "HelperClient", return_value=helper),
+              patch.object(service.managed_inference.WindowsNative, "ollama_disabled", return_value=True),
+              patch.object(service.managed_inference.WindowsNative, "listing", return_value={"models": []})):
+            self.apply({key: "local"})
+            restart()
+            self.apply({key: "local"})
+            for role, destination in (("local", "cloud"), ("cloud", "local")):
+                session = service.RunningModel(self.guard)
+                session.helper, session.role = helper, role
+                record = managed_guard.private_record(self.route)
+                target = session.server_routes(role, record, record["servers"], session.work, True)[key][0]
+                active = managed_guard.private_record(self.route)
+                self.assertEqual(active["servers"][key]["live"]["coverage"], "open")
+                channel = Mock(assignment=active["servers"][key], revision=active["revision"], target=target)
+                session.channels[key] = channel
+                def drain(_):
+                    state.update(late=True, alive=True)
+                    session.approval = ("gateway", 77, "now")
+                    receipt = {"grants": managed_guard.reference(active)}
+                    managed_guard.durable_record(service.STATE / service.SESSION_RECORD, receipt)
+                    session.work.callback(service.retire_session)
+                    with patch.object(service, "session_evidence", return_value=receipt):
+                        session.close()
+                self.stop.side_effect = drain
+                write = managed_guard.durable_record
+                recovery = []
+                def observe(path, value, *args):
+                    if path == self.route and not value["enabled"] and self.journal.exists():
+                        recovery.append(managed_guard.private_record(self.journal)["closed"])
+                    write(path, value, *args)
+                with patch.object(managed_guard, "durable_record", side_effect=observe):
+                    self.apply({key: destination if role == "local" else "neither"})
+                self.assertTrue(recovery)
+                for closed in recovery:
+                    self.assertFalse(closed["enabled"])
+                    self.assertIn([777, "222"], closed["priorWorkers"][0][2])
+                self.stop.side_effect = None
+                withdrawn = managed_guard.private_record(self.route)
+                self.assertFalse(withdrawn["enabled"])
+                self.assertIn([777, "222"], withdrawn["priorWorkers"][0][2])
+                if role == "local":
+                    self.assertIn([777, "222"], withdrawn["pendingServers"][key]["processes"])
+                    self.assertIn([777, "222"], withdrawn["windowsHistory"]["11434"]["workers"])
+                    self.assertTrue(withdrawn["windowsHistory"]["11434"]["complete"])
+                else:
+                    self.assertFalse(withdrawn.get("windowsGaps"))
+                    restart()
+                    self.apply({key: destination})
+                restart()
+                with self.assertRaises(PermissionError):
+                    self.apply({key: destination})
+                self.assertFalse(managed_guard.private_record(self.route)["enabled"])
+                state["alive"] = False
+                self.apply({key: destination})
+                approved = managed_guard.private_record(self.route)["servers"][key]
+                self.assertEqual(approved["authority"]["role"], destination)
+                self.assertEqual(approved["live"]["coverage"], "complete")
+
+    def test_incomplete_windows_use_cannot_be_repaired_by_a_lone_replacement(self):
+        principal = "host/S-1-5-21-1001"
+        helper = Mock(lock=service.threading.RLock(), code=object())
+        self.guard.lock = service.threading.RLock()
+        helper.evidence.return_value = {"survivor": False}
+        for role, destination in (("local", "cloud"), ("cloud", "local")):
+            auth = dict(principal=principal, role=role, source="windows-ollama", port=11434)
+            for failure in ("legacy", "lost", "interrupt", "replaced"):
+                item = {"authority": auth, "live": {"pid": 55, "start": "123", "workers": [[55, "123"]]}}
+                if failure != "legacy":
+                    item["live"]["coverage"] = "open"
+                record = {"version": 2, "revision": "a"*16, "role": "local", "enabled": True, "servers": {"old": item}}
+                managed_guard.durable_record(self.route, record)
+                model = service.RunningModel(self.guard)
+                model.helper, model.role = helper, role
+                channel = Mock(assignment=item, revision=record["revision"])
+                channel.target.pairing = helper.code
+                model.channels["old"] = channel
+                if failure == "interrupt":
+                    model.work.callback(Mock(side_effect=InterruptedError()))
+                    with self.assertRaises(InterruptedError):
+                        model.close()
+                else:
+                    def final():
+                        if failure == "replaced":
+                            helper.code = object()
+                            return {**item, "live": dict(item["live"])}
+                        raise OSError("offline")
+                    channel.target.server_record.side_effect = final
+                    model.approval = ("gateway", 77, "now")
+                    receipt = {"grants": managed_guard.reference(record)}
+                    managed_guard.durable_record(service.STATE / service.SESSION_RECORD, receipt)
+                    model.work.callback(service.retire_session)
+                    with patch.object(service, "session_evidence", return_value=receipt):
+                        model.close()
+                    self.assertEqual(channel.target.server_record.called, failure != "legacy")
+                self.assertEqual(managed_guard.private_record(self.route), record)
+                service.disable_route()
+                withdrawn = managed_guard.private_record(self.route)
+                self.assertEqual(withdrawn["priorWorkers"], [[role, "windows", [[55, "123"]]]])
+                args = ({"new": item}, {}, {"new": destination}, {"new": {"server": {}}})
+                with patch.object(service, "HelperClient", return_value=helper):
+                    with self.assertRaisesRegex(PermissionError, "incomplete"):
+                        service.assignment_history(withdrawn, *args)
+                    for i in (1, 1, 2):
+                        helper.compare_workers.return_value = dict(principal=principal, survivor=False,
+                            boot="a"*32 + "/" + str(i)*32 + f"/{i}/0")
+                        self.assertEqual(bool(model.settle_windows()), i == 1)
+                    cleared = managed_guard.private_record(self.route)
+                    self.assertFalse(cleared["enabled"])
+                    self.assertEqual(service.assignment_history(cleared, *args), {})
+
     def test_batch_preserves_dispatch_and_withdraws_offline(self):
         ref = self.reference()
         self.apply(self.changes, ref)
@@ -496,7 +627,13 @@ class AssignmentTest(unittest.TestCase):
         with patch.object(session, "check_boundary"), patch.object(
                 service.managed_inference, "process_start", return_value="555"):
             managed_guard.durable_record(receipt, service.session_evidence(self.guard, "cloud", session.approval))
-            session.check()
+            self.guard.lock = service.threading.RLock()
+            with self.guard.lock:
+                session.check()
+                thread = session.inspections["key"][0]
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+            channel.interrupt.assert_not_called()
             self.assertEqual(managed_guard.private_record(receipt),
                              service.session_evidence(self.guard, "cloud", session.approval))
         updated = managed_guard.private_record(self.route)

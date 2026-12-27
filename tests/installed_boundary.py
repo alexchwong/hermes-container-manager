@@ -1,4 +1,6 @@
 """Cloud's network block through the installed service, its real terminal and the pinned image. Called by installed_model_route.py."""
+from contextlib import contextmanager, nullcontext
+import tempfile
 import json
 import os
 from pathlib import Path
@@ -55,7 +57,51 @@ def reach(container, host, port, token):
     return managed_runtime.run_engine("exec", container, PYTHON, "-I", "-c", CONNECT, host, str(port), token, timeout=20).decode().strip()
 
 
-def exercise(owner, cloud, command, activate, status, image, *, paired=False):
+@contextmanager
+def unavailable(*, stall=False, protection=False):
+    """Only mask one read in the disposable installed service's private mount namespace."""
+    pid = int(subprocess.check_output(["systemctl", "show", SERVICE, "-p", "MainPID", "--value"]))
+    namespace = f"/proc/{pid}/ns/mnt"
+    assert pid > 1 and not os.path.samefile(namespace, "/proc/self/ns/mnt")
+    target = cloud_boundary.NFT if protection else f"/proc/{pid}/net/tcp6"
+    def inside(*args):
+        subprocess.run(["nsenter", "--mount=" + namespace, "--", *args], check=True, timeout=10)
+    with tempfile.TemporaryDirectory(dir="/run") as directory:
+        path = Path(directory) / "unavailable"
+        if stall:
+            os.mkfifo(path)
+        else:
+            path.touch()
+        # An empty table has no required header. An open FIFO holds the actual reader.
+        with path.open("r+b", buffering=0):
+            inside("mount", "-n", "--bind", "/usr/bin/false" if protection else str(path), target)
+            try:
+                yield
+            finally:
+                inside("umount", "-n", "-l", target)
+
+
+def protection_loss(owner, cloud, port, command, activate, status):
+    """Lose verification during an advisory condition without opening the firewall."""
+    import socket
+    with socket.socket() as listener:
+        listener.bind(("0.0.0.0", port))
+        listener.listen()
+        activate(owner, "cloud")
+        row = status(owner)
+        assert row["running"] and not row.get("launchFailure") and str(port) in row["exposureNotice"]
+        with unavailable(protection=True):
+            proof_until(lambda: managed_guard.private_record(STATE / "incident.json")["stopVerified"],
+                        "No verified stop after loss of boundary verification.", 90)
+            assert not managed_runtime.inspect("container", cloud)["State"]["Running"]
+    incident = managed_guard.private_record(STATE / "incident.json")
+    reference = managed_guard.reference([managed_guard.private_record(STATE / "boundary.json"), incident])
+    subprocess.run(command(owner, "recheck", reference), check=True, timeout=240)
+    assert not status(owner)["running"] and not (STATE / "incident.json").exists()
+    print("PASS protection loss during exposure required verified stop and reviewed recovery", flush=True)
+
+
+def exercise(owner, cloud, command, activate, status, image, *, paired=False, routing=False):
     """Block, approval, use, withdrawal, service loss and a killed setup terminal."""
     operation = lambda name: command(owner, name, status(owner)["providerReference"])
     assert len(tables()) == 1, "The installed service holds no single Cloud table."
@@ -78,7 +124,7 @@ def exercise(owner, cloud, command, activate, status, image, *, paired=False):
         remote, host = proof.Receiver(("ip", "netns", "exec", "hcmboundary")), proof.Receiver()
 
         activate(owner, "cloud")
-        if not paired:
+        if not (paired or routing):
             for name, address, receiver in (("this computer", gateway, host), ("another computer", proof.SERVER, remote)):
                 control = managed_runtime.run_engine("run", "--rm", "--network", "bridge", "--entrypoint", PYTHON, managed_runtime.IMAGE, "-I", "-c",
                                                      CONNECT, address, str(proof.PORT), "control", timeout=60).decode().strip()
@@ -98,6 +144,8 @@ def exercise(owner, cloud, command, activate, status, image, *, paired=False):
         code, text = terminal(operation("cloud-approve-servers"), [("Type approve", "approve")])
         assert code == 0 and f"{proof.SERVER}:{proof.PORT} is approved. It answered as llama.cpp" in text, (code, text[-600:])
         assert not managed_runtime.inspect("container", cloud)["State"]["Running"], "Approval started Cloud."
+        if paired:
+            proof_until(lambda: status(owner, "local")["actionReference"], "Helper did not return after approval.", 90)
         activate(owner, "cloud")
         assert reach(cloud, proof.SERVER, proof.PORT, "approved") == "connected" and reach(cloud, proof.SERVER, proof.CLOSED, "other") != "connected"
         activate(owner, "cloud", endpoint="reachable")
@@ -105,11 +153,16 @@ def exercise(owner, cloud, command, activate, status, image, *, paired=False):
         rule = ("INPUT", "-p", "tcp", "-d", "127.0.0.1", "--dport", "12431", "-j", "DROP")
         if paired:
             assert not status(owner)["exposureNotice"]
+            def active_assignment():
+                return any(row["windows"] and row["role"] == "cloud" and row["active"]
+                           for row in status(owner, "assignments"))
+            proof_until(active_assignment, "Windows Cloud route was not active before the stall.")
             print("Pausing the paired helper during the approved stream", flush=True)
             proof.run("iptables", "-I", *rule)
         try:
-            # Hold the same bidirectional connection well past the kernel expiry.
-            managed_runtime.run_engine("exec", cloud, PYTHON, "-I", "-c", """
+            with unavailable(stall=True) if routing else nullcontext():
+                # Hold the same bidirectional connection well past the kernel expiry.
+                managed_runtime.run_engine("exec", cloud, PYTHON, "-I", "-c", """
 import socket, sys, time
 with socket.create_connection((sys.argv[1], int(sys.argv[2])), 5) as stream:
     stream.sendall(b"renew")
@@ -118,14 +171,19 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), 5) as stream:
         time.sleep(.9)
         stream.sendall(b"+")
 """, proof.SERVER, str(proof.PORT), timeout=35)
-            assert reach(cloud, proof.SERVER, proof.PORT, "renewed") == "connected", "The approved server was not renewed."
-            if paired:
-                print("PASS stream and fresh request across three renewals", flush=True)
-                row = status(owner)
-                assert row["running"] and not row.get("launchFailure") and row["exposureNotice"]
-                activate(owner, "cloud", endpoint="stop")
-                assert not status(owner)["running"]
-                print("PASS Stop during the stalled report", flush=True)
+                assert reach(cloud, proof.SERVER, proof.PORT, "renewed") == "connected", "The approved server was not renewed."
+                if paired or routing:
+                    print("PASS stream and fresh request across three renewals", flush=True)
+                    started = time.monotonic()
+                    row = status(owner)
+                    assert row["running"] and not row.get("launchFailure") and row["exposureNotice"]
+                    assert time.monotonic() - started < 10
+                    assert not routing or "could not check all Local servers on Ubuntu" in row["exposureNotice"]
+                    started = time.monotonic()
+                    activate(owner, "cloud", endpoint="stop")
+                    assert time.monotonic() - started < 30
+                    assert not status(owner)["running"]
+                    print("PASS Stop during the stalled report", flush=True)
         finally:
             if paired:
                 proof.run("iptables", "-D", *rule)
@@ -141,7 +199,7 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), 5) as stream:
         activate(owner, "cloud", endpoint="stop")
         print("PASS one approval opens one server, renews it and closes on withdrawal", flush=True)
 
-        if paired:
+        if paired or routing:
             print("PASS an approved stream survived stalled reports and Stop remained available", flush=True)
             return
 
@@ -207,7 +265,7 @@ def proof_until(condition, message, seconds=40):
 def windows_helper(owner, command, bind, confirm, activate, status, roles, server_review):
     """Pair the real helper across WSL's own NAT connection. The Windows side answers on stdin and stdout."""
     import sys
-    code, port = sys.stdin.readline().split()
+    code, port, ollama = sys.stdin.readline().split()
     result, text = terminal(command(owner, "helper-pair"), [("pairing code: ", code)])
     assert result == 0 and "The Windows helper is connected" in text, (result, text[-600:])
     assert code not in json.dumps(status(owner)) and (STATE / HELPER_CODE).stat().st_mode & 0o777 == 0o600
@@ -221,7 +279,19 @@ def windows_helper(owner, command, bind, confirm, activate, status, roles, serve
     activate(owner, "local", endpoint="stop")
     print("PASS the installed service reached LM Studio on Windows 127.0.0.1 through WSL NAT, also after a restart", flush=True)
     server_review(owner, int(port), roles["local"])
+    from installed_model_route import installed_assign, confirmed_windows_keys
+    def current():
+        return [key for key, row in managed_service.windows_candidates(owner.pw_uid, None).items()
+                if row["source"] == "windows-ollama" and row["port"] == int(ollama) and row["pid"] == pid]
+    for stage in ("CURRENT", "RESTART"):
+        print(stage + "-OLLAMA", flush=True)
+        pid = int(sys.stdin.readline())
+        key, = confirmed_windows_keys(current, 1, "windows-ollama")
+        installed_assign(owner, {key: "cloud"})
+    assert managed_guard.private_record(managed_service.MODEL_ROUTE)["servers"][key]["authority"]["role"] == "cloud"
     exercise(owner, roles["cloud"], command, activate, status, managed_runtime.IMAGE, paired=True)
+    installed_assign(owner, {key: "neither"})
+    proof_until(lambda: status(owner, "local")["actionReference"], "Helper did not return after withdrawal.", 90)
     activate(owner, "cloud")
     assert not status(owner)["exposureNotice"], "A paired helper should leave no exposure notice."
     print("CLOSE-HELPER", flush=True)

@@ -1,5 +1,6 @@
 """How the service, terminal and app use the Windows helper connection. The wire itself is in windows_model_route.py."""
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -42,6 +43,67 @@ class ExposureEvidenceTest(unittest.TestCase):
 
     def reserve(self, record):
         managed_guard.durable_record(self.route, record)
+
+    def test_pairing_and_optional_recheck_have_distinct_terminal_results(self):
+        helper, guard = self.helper, self.model.guard
+        helper.code, helper.lock = object(), threading.RLock()
+        helper.state.return_value = "connected"
+        helper.report.return_value = {"servers": []}
+        guard.blocked, guard.lock = False, threading.RLock()
+        path = self.state / "helper.sock"
+        forget = Mock()
+        control = HelperControl(path, helper, Mock(), forget, self.model.settle_windows)
+        self.addCleanup(control.close)
+        self.enterContext(patch.object(service, "HELPER_SOCKET", path))
+        self.enterContext(patch.object(service, "CODE", Path(service.__file__).resolve().parents[1]))
+        self.enterContext(patch.object(service, "owner_configuration", return_value={"owner": os.getuid()}))
+        self.enterContext(patch.dict(os.environ, SUDO_UID=str(os.getuid())))
+        self.enterContext(patch.object(service.sys.stdin, "isatty", return_value=True))
+        self.enterContext(patch.object(service, "getpass", return_value=CODE))
+        self.enterContext(patch.object(cloud_boundary, "network_mode", return_value="nat"))
+        self.reserve({"role": "local", "enabled": False, "withdrawnWindows": [1235],
+                      "windowsHistory": {"1235": {"principal": SERVER["principal"], "complete": True,
+                                                  "workers": [[9, "638"]]}}})
+        saved = self.route.read_bytes()
+        def pair(expected, answer=None):
+            output = StringIO()
+            with redirect_stdout(output), patch("builtins.input", side_effect=answer) as prompt:
+                service.pair_helper("helper-pair")
+            self.assertEqual(prompt.called, answer is not None)
+            self.assertIn("Windows helper is connected", output.getvalue())
+            self.assertIn(expected, output.getvalue())
+            self.assertNotIn(CODE, output.getvalue())
+            self.assertNotIn("connection failed", output.getvalue())
+            forget.assert_not_called()
+        for role in ("local", "cloud"):
+            self.model.role = role
+            pair("Stop both environments")
+        self.model.role = None
+        with patch.object(service, "pending_maintenance", return_value=True):
+            pair("Complete recovery")
+        pair("connected", ["cancel"])
+        def launched(prompt):
+            self.model.role = "cloud"
+            return "recheck"
+        pair("Stop both environments", launched)
+        self.model.role = None
+        helper.compare_workers.assert_not_called()
+        helper.compare_workers.return_value = {"principal": SERVER["principal"], "survivor": True}
+        pair("Still reserved", ["recheck"])
+        def race(workers):
+            self.model.role = "local"
+            return {"principal": SERVER["principal"], "survivor": False}
+        helper.compare_workers.side_effect = race
+        pair("session or pairing changed", ["recheck"])
+        self.model.role = None
+        self.assertEqual(saved, self.route.read_bytes())
+        helper.compare_workers.side_effect = None
+        helper.compare_workers.return_value["survivor"] = False
+        pair("No access was granted", ["recheck"])
+        self.assertEqual(managed_guard.private_record(self.route), {"role": "local", "enabled": False})
+        helper.report.side_effect = HelperClosed("Window closed.")
+        with self.assertRaisesRegex(HelperClosed, "Window closed"):
+            pair("connected")
 
     def test_installed_windows_review_uses_the_same_server_identity_as_the_service(self):
         import pwd

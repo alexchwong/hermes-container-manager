@@ -33,6 +33,7 @@ def exercise(root):
         "windows-llama-cpp": [[llama, "--port", ports[1], "--model", cold],
                               [llama, "--port", ports[2], "--offline", "--models-dir", models, "--api-key", TOKEN]],
     }
+    marker = root / "worker.pid"
     deliveries = {port: [] for port in ports}
     with ExitStack() as work:
         running = {name: {} for name in programs}
@@ -44,7 +45,7 @@ def exercise(root):
                 port = ports[0] if args[0] == ollama else args[2]
                 process = work.enter_context(subprocess.Popen(
                     args, cwd=root, stdout=subprocess.PIPE, text=True,
-                    env={**os.environ, "OLLAMA_HOST": "127.0.0.1:" + ports[0]}))
+                    env={**os.environ, "HCM_TEST_WORKER": str(marker), "OLLAMA_HOST": "127.0.0.1:" + ports[0]}))
                 work.callback(process.kill)
                 assert process.stdout.readline().strip() == "ready"
                 group[port] = process
@@ -69,6 +70,21 @@ def exercise(root):
         for line in inside.stdout:
             print(line, end="", flush=True)
             command, _, name = line.strip().partition(" ")
+            if command == "END-WORKER":
+                pid = int(marker.read_text())
+                import ctypes
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel.OpenProcess.restype = ctypes.c_void_p
+                handle = ctypes.c_void_p(kernel.OpenProcess(0x100000, False, pid))
+                assert handle.value
+                try:
+                    assert kernel.WaitForSingleObject(handle, 0) == 258
+                    Path(str(marker) + ".done").touch()
+                    assert kernel.WaitForSingleObject(handle, 5000) == 0
+                finally:
+                    kernel.CloseHandle(handle)
+                print(pid, file=inside.stdin, flush=True)
+                continue
             if command == "REPLACE-STUDIO":
                 vendor.stop()
                 address = ipaddress.IPv4Address(name)

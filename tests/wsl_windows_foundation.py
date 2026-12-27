@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -137,6 +138,20 @@ class Status {
 def installed(directory, reboot=False):
     folder = directory / "windows-lmstudio"
     folder.mkdir()
+    compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    program = directory / "ollama.exe"
+    subprocess.run([compiler, "/nologo", "/out:" + str(program), Path(__file__).with_name("WindowsServerFixture.cs")],
+                   timeout=30, check=True)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+    def start():
+        child = subprocess.Popen([program, "serve"], cwd=directory, stdout=subprocess.PIPE, text=True,
+                                 env={**os.environ, "OLLAMA_HOST": f"127.0.0.1:{port}"})
+        assert child.stdout.readline().strip() == "ready"
+        return child
+    ollama = start()
     vendor, helper = Vendor("windows-lmstudio", folder), None
     try:
         link_fixture(directory, vendor.port)
@@ -146,10 +161,16 @@ def installed(directory, reboot=False):
                                "--prepare-disconnected-wsl" if reboot else "--disposable-windows",
                                "hcm-browser-owner", "windows-lmstudio"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, errors="replace") as inside:
-            inside.stdin.write(f"{helper.code} {vendor.port}\n")
+            inside.stdin.write(f"{helper.code} {vendor.port} {port}\n")
             inside.stdin.flush()
             for line in inside.stdout:
                 print(line, end="", flush=True)
+                if line.strip() in ("CURRENT-OLLAMA", "RESTART-OLLAMA"):
+                    if line.strip() == "RESTART-OLLAMA":
+                        ollama.terminate()
+                        ollama.wait(10)
+                        ollama = start()
+                    print(ollama.pid, file=inside.stdin, flush=True)
                 if line.strip() == "CLOSE-HELPER":
                     # Close between checks to distinguish a known closure from a stalled report.
                     helper.report_sent.clear()
@@ -168,6 +189,8 @@ def installed(directory, reboot=False):
         if helper:
             helper.stop()
         vendor.stop()
+        ollama.terminate()
+        ollama.wait(10)
 
 
 def installed_and_reboot(directory):
@@ -178,12 +201,26 @@ def installed_and_reboot(directory):
     config = Path.home() / ".wslconfig"
     previous = config.read_bytes() if config.exists() else None
     boot = ("cat", "/proc/sys/kernel/random/boot_id")
+    def native_boot():
+        # Execute the same read-only helper functions without opening another pairing.
+        return powershell(r"""
+$ErrorActionPreference = "Stop"
+$file = (Resolve-Path "hermes-config-manager-windows.ps1").Path
+$tree = [Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$null)
+foreach ($node in $tree.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -in "Initialize-ServerOptions","Get-WindowsBoot" }, $true)) {
+    . ([scriptblock]::Create($node.Extent.Text))
+}
+Get-WindowsBoot
+""")
+    windows = native_boot()
     before = wsl(*boot, capture_output=True, timeout=30, check=True).stdout.strip()
     subprocess.run(["wsl.exe", "--shutdown"], timeout=90, check=True)
     try:
         config.write_bytes(b"[wsl2]\r\nnetworkingMode=none\r\n")
         after = wsl(*boot, capture_output=True, timeout=90, check=True).stdout.strip()
         assert before and after and before != after, "WSL did not reboot."
+        assert windows and windows == native_boot(), "WSL restart changed the Windows boot evidence."
         wsl("python3", "tests/installed_model_route.py", "--disconnected-wsl", "hcm-browser-owner",
             timeout=420, check=True)
     finally:

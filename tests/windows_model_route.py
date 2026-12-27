@@ -329,6 +329,8 @@ cat "$0.status"
             native = next(s for s in hub.report()["servers"] if s["id"] == ollama.id)
             workers = [[native["pid"], native["started"]]]
             current = hub.compare_workers(workers)
+            from hcm.vendor_model import valid_boot
+            assert valid_boot(current["boot"]), "The kernel boot identifier and boot event were unavailable."
             assert current["survivor"] and current["principal"] == native["principal"]
         ollama.stop()
         if os.name == "nt":
@@ -368,6 +370,9 @@ cat "$0.status"
         hub.hold(helper.code, seconds=30)
         until(lambda: hub.state() == "connected")
         assert ask(hub, llama, b"after")["size"] == 5
+        if os.name == "nt":
+            assert hub.compare_workers([])["boot"] == current["boot"]
+            print("PASS same Windows boot after native helper replacement", flush=True)
         print("PASS a closed window ends its replies, and a new window needs its own code", flush=True)
     except BaseException:
         if helper:
