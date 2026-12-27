@@ -20,6 +20,27 @@ CODE = "a" * 64 + "." + "b" * 43
 SERVER = {"principal": "pc/S-1-5-21-1001", "source": "windows-lmstudio", "path": r"C:\Apps\LM Studio.exe", "sha256": "c" * 64, "port": 1234, "pid": 9, "started": "638"}
 
 
+class SettlementTraceTest(unittest.TestCase):
+    def test_distinguishes_incomplete_history_from_changed_pairing_without_private_data(self):
+        from installed_model_route import settlement_trace
+        before = dict(servers={}, enabled=False, withdrawnWindows=[10101, 10102], revision="private",
+                      windowsHistory={"10101": dict(complete=True, workers=[[777, "private"]]),
+                                      "10102": dict(complete=False, workers=[], principal="private")})
+        after = dict(before, withdrawnWindows=[10102], revision="updated")
+        trace = settlement_trace([10101, 10102], before, after, "Type recheck\nStill reserved: 10102 private")
+        self.assertEqual(trace["outcome"], "reserved")
+        self.assertTrue(trace["revisionChanged"])
+        self.assertEqual(trace["before"]["single"]["workers"], 1)
+        self.assertFalse(trace["after"]["single"]["reserved"])
+        self.assertTrue(trace["after"]["router"]["reserved"])
+        self.assertFalse(trace["after"]["router"]["complete"])
+        for value in ("private", "777", "10101", "10102", "updated"):
+            self.assertNotIn(value, json.dumps(trace))
+        changed = settlement_trace([10101, 10102], before, before, "The session or pairing changed.")
+        self.assertEqual(changed["outcome"], "changed")
+        self.assertFalse(changed["revisionChanged"])
+
+
 class ExposureEvidenceTest(unittest.TestCase):
     def test_process_report_must_stay_complete_on_the_second_read(self):
         from installed_model_route import confirmed_windows_keys

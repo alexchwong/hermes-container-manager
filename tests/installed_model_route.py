@@ -1747,6 +1747,33 @@ def windows_concurrency(owner, identity, serving, ports, studio):
         print("PASS combined running review preserved the sibling and final Windows coverage", flush=True)
 
 
+def settlement_trace(ports, before, after, output):
+    """Summarise existing observations without logging private records or terminal text."""
+    outcomes = {
+        "Still reserved:": "reserved",
+        "Prior Windows use ended": "released",
+        "The session or pairing changed": "changed",
+        "Keep the reservation. Withdraw": "busy",
+        "Ports were not rechecked. Stop": "running",
+        "Ports were not rechecked. Complete recovery": "recovery",
+    }
+
+    def snapshot(record):
+        rows = {}
+        for name, port in zip(("single", "router"), ports, strict=True):
+            history = record.get("windowsHistory", {}).get(str(port), {})
+            rows[name] = dict(reserved=port in record.get("withdrawnWindows", ()),
+                              complete=history.get("complete") is True, workers=len(history.get("workers", ())),
+                              boot=bool(history.get("boot")),
+                              pending=any(row["port"] == port for row in record.get("pendingServers", {}).values()))
+        return dict(rows, gaps=len(record.get("windowsGaps", {})), servers=len(record["servers"]),
+                    enabled=bool(record["enabled"]))
+
+    return dict(outcome=next((label for phrase, label in outcomes.items() if phrase in output), "unknown"),
+                prompted="Type recheck" in output, revisionChanged=before.get("revision") != after.get("revision"),
+                before=snapshot(before), after=snapshot(after))
+
+
 def windows_servers(owner):
     """Only the disposable test driver controls fixture lifetimes, never the helper."""
     from contextlib import contextmanager
@@ -1758,6 +1785,8 @@ def windows_servers(owner):
     result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code)])
     assert result == 0 and "The Windows helper is connected" in output
     roles = managed_guard.private_record(STATE / "boundary.json")["roles"]
+
+    exits = {}
 
     @contextmanager
     def serving(source, ports):
@@ -1771,9 +1800,12 @@ def windows_servers(owner):
         keys = confirmed_windows_keys(current, len(ports), source)
         assert len(keys) == len(ports)
         yield keys
+        started = time.monotonic()
         print("STOP " + source, flush=True)
         assert sys.stdin.readline().strip() == "stopped"
         proof_until(lambda: not current(), "Windows process still reported after exit.", 60)
+        exited = time.monotonic()
+        exits[source] = (exited, round(exited - started, 3))
 
     port = int(ollama)
     def survivor(key):
@@ -1790,9 +1822,16 @@ def windows_servers(owner):
     exercise_llama(owner, roles["local"], ports, lambda **_: serving("windows-llama-cpp", ports), timeout=30)
     before = managed_guard.private_record(MODEL_ROUTE)
     assert set(ports) <= set(before["withdrawnWindows"])
+    started = time.monotonic()
     result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code), ("Type recheck", "recheck")])
-    assert result == 0 and "Type recheck" in output
+    elapsed = time.monotonic() - started
     after = managed_guard.private_record(MODEL_ROUTE)
+    exited, wait = exits["windows-llama-cpp"]
+    trace = settlement_trace(ports, before, after, output)
+    trace.update(exit=result, terminalSeconds=round(elapsed, 3), fixtureStopSeconds=wait,
+                 exitObservedToPairSeconds=round(started - exited, 3))
+    print("Windows llama.cpp settlement", json.dumps(trace), flush=True)
+    assert result == 0 and "Type recheck" in output
     assert not set(ports).intersection(after.get("withdrawnWindows", []))
     assert not after["servers"] and not after["enabled"]
     from hcm import cloud_boundary
