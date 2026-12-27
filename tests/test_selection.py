@@ -120,6 +120,7 @@ class Selection(unittest.TestCase):
             invoke.assert_not_called()
 
     def test_responsive_studio_refusal_on_both_hosts(self):
+        from hcm import cloud_boundary  # Load native ctypes before simulating another OS.
         from provider_studio import check_cloud_refusal
         from subprocess import CompletedProcess, TimeoutExpired
         for host in ("windows", "linux"):
