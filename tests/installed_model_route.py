@@ -1180,6 +1180,15 @@ assert "small:7b" in names and ("remote" in names) == (sys.argv[2] == "cloud")
 assert call("small:7b")[0] == 200
 assert (call("remote")[0] == 200) == (sys.argv[2] == "cloud")
 """, str(port), role, str(timeout), timeout=max(30, timeout * 3 + 6))
+            if role == "local" and survivor:
+                # A status read spanning publication of the child must return
+                # a stale review. Require supervision to see it before Stop.
+                from installed_boundary import proof_until
+                def recorded():
+                    live = managed_guard.private_record(MODEL_ROUTE)["servers"][key]["live"]
+                    return len(live["workers"]) == 2 and any(pid != live["pid"] for pid, _ in live["workers"])
+                proof_until(recorded, "Windows did not record the native child before Stop.", 45)
+                print("PASS native worker published before Stop review", flush=True)
             if verify_worker:
                 verify_worker()
                 before = managed_guard.private_record(MODEL_ROUTE)

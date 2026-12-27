@@ -18,6 +18,51 @@ import installed_model_route as driver
 
 
 class RecoveryParts(unittest.TestCase):
+    @unittest.skipIf(os.getuid() == 0, "The file broker requires an ordinary owner account.")
+    def test_stop_review_follows_publication_of_the_native_child(self):
+        from contextlib import nullcontext
+        from test_managed_files import FilesFixture
+
+        # Let publication happen on the next observation after delivery. A
+        # status read spanning that write must refuse its stale Stop review.
+        parent = {"pid": 10, "workers": [[10, "111"]]}
+        both = {**parent, "workers": [*parent["workers"], [11, "222"]]}
+        live = [parent]
+        def observe(*args):
+            if len(live) > 1:
+                live.pop(0)
+            return {"enabled": False, "pendingServers": ["key"], "servers": {"key": {"live": live[0]}}}
+
+        def status():
+            before = live[0]
+            if before != observe()["servers"]["key"]["live"]:
+                raise PermissionError("Server assignments or pairing changed.")
+            return {}
+
+        def deliver(*args, **kwargs):
+            if args[1] == "local":
+                live.append(both)
+
+        def activate(owner, role, endpoint=None):
+            if endpoint == "stop":
+                with fixture.server.file_client.request("GET", "/status?store=library&path=", "a"*43) as response:
+                    self.assertEqual(response.status, 200)
+
+        with (tempfile.TemporaryDirectory() as directory, ExitStack() as stack,
+              patch.object(driver, "installed_assign"), patch.object(driver, "activate_role", activate),
+              patch.object(driver.managed_guard, "private_record", observe),
+              patch.object(driver.managed_runtime, "run_engine", deliver)):
+            fixture = FilesFixture(Path(directory))
+            stack.callback(fixture.close)
+            fixture.broker.status = status
+            live.append(both)
+            with fixture.server.file_client.request("GET", "/status?store=library&path=", "a"*43) as response:
+                self.assertEqual(response.status, 409)
+            live[:] = [parent]
+            driver.exercise_ollama(None, {"local": "local", "cloud": "cloud"}, 11434,
+                                   lambda: nullcontext(["key"]), survivor=lambda key: None)
+            self.assertEqual(live, [both])
+
     def test_parent_exit_is_independent_of_a_surviving_workers_output_handle(self):
         from windows_server_moves import deliveries, stop_parent
 
