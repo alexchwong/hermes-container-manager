@@ -2,6 +2,7 @@
 
 - A clean Windows shutdown preserves unrelated approvals when you withdraw one server and approve another together.
 - Cloud and Local identify closed server connections and explain how to reconnect.
+- The preserved File Browser keeps your upload selection when an older service finishes reporting its status.
 
 - Windows server moves check final workers. Pairing explains when to recheck, and slow checks leave other routes available.
 

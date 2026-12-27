@@ -3710,14 +3710,18 @@
       (root?.entries && !fileOperation && uploadFolder !== null && !(limited && uploadFolder) ? '<label class="hc-btn hc-primary hc-root-upload" title="' + esc(uploadLabel) + '">' + icon("up") +
         'Upload here<input name="hcmFile" type="file" multiple data-destination="' + esc(uploadFolder) + '" aria-label="' + esc(uploadLabel) + '"></label>' :
         fileButton("Upload here", "upload-disabled", "up", "disabled", "hc-primary")) : "") +
-      (folderError && !fileOperation ? fileButton("Backups", "backups", "shield") : "") +
-      ((limited || waitForDownload || needsUpdate) && !fileOperation && !serviceUpdateDecision(detailCache[managedStatusRoute]) ? fileButton("Go to Managed Hermes", "service-update", "shield") : "");
+      (folderError && !fileOperation ? fileButton("Backups", "backups", "shield") : "");
     // Keep the file input while its chooser is open. A replaced input loses the selection.
     const toolbarElement = explorer.querySelector(".hc-explorer-actions");
     if (toolbarElement.dataset.content !== toolbar) {
       toolbarElement.innerHTML = toolbar;
       toolbarElement.dataset.content = toolbar;
     }
+    // A late service status must not detach an open file chooser.
+    const update = toolbarElement.querySelector('[data-fs="service-update"]');
+    if ((limited || waitForDownload || needsUpdate) && !fileOperation && !serviceUpdateDecision(detailCache[managedStatusRoute])) {
+      if (!update) toolbarElement.insertAdjacentHTML("beforeend", fileButton("Go to Managed Hermes", "service-update", "shield"));
+    } else update?.remove();
     const role = currentStore === "safe" ? "local" : "cloud";
     const evidence = detailCache[managedStatusRoute];
     const profile = (selected[0]?.path || state.active || "").split("/")[0];

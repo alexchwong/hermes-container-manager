@@ -343,6 +343,37 @@ def queue(browser, fixture, width):
 
 
 
+def older_service_chooser(browser, fixture):
+    """An eligibility reply can arrive after the Safe listing, with the picker still open."""
+    page = browser.new_page()
+    status = dict(checkedAt=1, reference="a"*64, environments=[])
+    def overview(route):
+        data = route.fetch().json()
+        data.update(managedInstallation="Installed", managedServiceInstalled=True, serviceVersion="different")
+        route.fulfill(json=data)
+    page.route("**/api/overview", overview)
+    page.route("**/api/files/list?*", lambda route: route.fulfill(json={"entries": []}))
+    page.route("**/api/files/status?*", lambda route: route.fulfill(json=status))
+    page.goto("http://" + fixture.server.authority + "/#" + fixture.server.token)
+    button = lambda name: page.get_by_role("button", name=name, exact=True)
+    button("File Browser").wait_for()
+    pending = []
+    page.route("**/api/files/status?*", lambda route: pending.append(route))
+    button("File Browser").click()
+    button("Local Safe").click()
+    with page.expect_file_chooser() as choosing:
+        page.locator("label.hc-root-upload").click()
+    assert pending
+    for request in pending:
+        request.fulfill(json=status)
+    expect(button("Go to Managed Hermes")).to_be_visible()
+    choosing.value.set_files({"name": "hcm-mixed-safe.md", "mimeType": "text/markdown", "buffer": b"fixture"})
+    expect(button("Confirm upload")).to_be_enabled()
+    button("Cancel").click()
+    assert not (fixture.directory / "safe/hcm-mixed-safe.md").exists()
+    page.close()
+
+
 def stale_upload(browser, fixture, width):
     root = fixture.directory / "safe"
     (root / "duplicate.txt").write_bytes(b"existing")
@@ -764,6 +795,8 @@ if __name__ == "__main__":
     os.environ["HCM_UI"] = "preserved"
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=shutil.which("chromium"), headless=True)
+        with tempfile.TemporaryDirectory() as directory, closing(FilesFixture(Path(directory))) as fixture:
+            older_service_chooser(browser, fixture)
         for width in (1340, 420):
             for check in (folder_lifecycle, exercise, direct_upload, queue, queued_download, interrupted_move, selection_actions):
                 with tempfile.TemporaryDirectory() as directory, closing(FilesFixture(Path(directory))) as fixture:
