@@ -128,7 +128,8 @@ jobs:
       - id: wsl-relay
         uses: ./.github/actions/wsl-relay
         if: matrix.part == 'windows-relay'
-        timeout-minutes: 9
+        # Same paired account and assignment must survive the stall and WSL restart.
+        timeout-minutes: 22
       - *diagnostics
       - *evidence
 

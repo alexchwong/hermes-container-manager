@@ -105,6 +105,7 @@ def exercise(owner, cloud, command, activate, status, image, *, paired=False):
         rule = ("INPUT", "-p", "tcp", "-d", "127.0.0.1", "--dport", "12431", "-j", "DROP")
         if paired:
             assert not status(owner)["exposureNotice"]
+            print("Pausing the paired helper during the approved stream", flush=True)
             proof.run("iptables", "-I", *rule)
         try:
             # Hold the same bidirectional connection well past the kernel expiry.
@@ -119,15 +120,18 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), 5) as stream:
 """, proof.SERVER, str(proof.PORT), timeout=35)
             assert reach(cloud, proof.SERVER, proof.PORT, "renewed") == "connected", "The approved server was not renewed."
             if paired:
+                print("PASS stream and fresh request across three renewals", flush=True)
                 row = status(owner)
                 assert row["running"] and not row.get("launchFailure") and row["exposureNotice"]
                 activate(owner, "cloud", endpoint="stop")
                 assert not status(owner)["running"]
+                print("PASS Stop during the stalled report", flush=True)
         finally:
             if paired:
                 proof.run("iptables", "-D", *rule)
         if paired:
             proof_until(lambda: status(owner, "local")["actionReference"], "Helper did not reconnect.", 90)
+            print("PASS paired helper reconnected after the stall", flush=True)
             activate(owner, "cloud")
             proof_until(lambda: not status(owner)["exposureNotice"], "Reconnected report did not clear.")
         code, text = terminal(operation("cloud-withdraw-servers"), [("Type withdraw", "withdraw")])
