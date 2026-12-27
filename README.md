@@ -122,7 +122,11 @@ Cloud Hermes can use the Cloud Library. Local Hermes uses the read-only independ
 
 After restarting Linux or WSL, open **Configure Local Providers** and rescan. Check any changed or unavailable server before launching Hermes. For a different model on an approved server, make the selection in Hermes. Applying an assignment stops active managed work. Review the affected gateway and Kanban tasks first, then relaunch manually. You can withdraw one server and approve another together.
 
-Cancelling the review leaves assignments unchanged. If the review is stale, rescan and review again. If workers changed during shutdown or the change was interrupted, complete recovery in **Managed Hermes** first. Check which servers still have access before approving again. **Activity and diagnostics** records the review outcome. For incomplete Windows history, follow the recheck steps below.
+Cancelling before changes, including declining the Ollama account prompt, leaves assignments unchanged. A server worker change during Stop can require fresh review before granting access. Keep both environments stopped until recovery completes. When moving a server, stop its previous process and all workers, then restart and rescan. A new listener alone cannot prove that the previous workers exited.
+
+If HCM says changes were saved but the service could not be confirmed, check service recovery in Agents. Rescan **Configure Local Providers** before another review. Check for pending restarts and confirm the effective Ollama setting separately. Do not repeat an assignment just because the service did not start.
+
+If the review is stale, rescan and review again. If workers changed during shutdown or the change was interrupted, complete recovery in **Managed Hermes** first. Check which servers still have access before approving again. **Activity and diagnostics** records the review outcome. For incomplete Windows history, follow the recheck steps below.
 
 If HCM cannot verify a connection, **Configure Local Providers** shows which connection closed. Other verified connections can keep working. Check the server and Windows pairing if applicable. For LM Studio, check that LM Link is disabled and the CLI is available. Relaunch Hermes to reconnect. Rescanning alone only refreshes the list.
 

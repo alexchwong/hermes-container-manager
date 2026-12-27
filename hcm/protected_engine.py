@@ -29,6 +29,8 @@ ASSIGNMENT_EXITS = {
     "assignment-workers": 53, "assignment-recovery": 54, "assignment-restart": 55,
     "setup-busy": 56, "storage-full": 57, "docker-operation": 58, "protected-service": 59,
     "docker-socket": 60, "docker-policy": 61, "docker-tcp": 62, "cloud-boundary": 63,
+    "assignment-docker-operation": 64, "assignment-storage-full": 65,
+    "assignment-cloud-boundary": 66, "assignment-saved": 67,
 }
 ASSIGNMENT_FAILURES = {status: code for code, status in ASSIGNMENT_EXITS.items()}
 
@@ -40,7 +42,13 @@ def assignment_failure(status):
 
 
 # Only these fixed descriptions may travel from the protected process to Activity.
+RECOVERY_FIRST = "Keep both environments stopped. Review recovery in Agents before retrying. "
 FAILURES = {
+    "assignment-docker-operation": RECOVERY_FIRST + "Docker could not complete the operation. Check Docker and available space.",
+    "assignment-storage-full": RECOVERY_FIRST + "Storage is full. Check available space in Ubuntu.",
+    "assignment-cloud-boundary": RECOVERY_FIRST + "Cloud network protection could not be verified. Check nftables.",
+    "assignment-saved": ("Assignment changes were saved. Service startup could not be confirmed. "
+                         "Check service recovery in Agents, then rescan assignments before another review."),
     "assignment-cancelled": "Cancelled. No server assignments changed.",
     "assignment-stale": "The session, workers or server selection changed. Rescan in Configure Local Providers and review again.",
     "assignment-history": ("Windows worker history is incomplete. Withdraw any pending move and stop both environments. "

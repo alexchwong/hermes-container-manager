@@ -726,7 +726,7 @@
       const outcome = Object.hasOwn(outcomes, row.status) ? outcomes[row.status] : "Unknown";
       const environment = ["Local Hermes", "Cloud Hermes"].includes(row.environment) ? row.environment : "Environment unspecified";
       const target = row.operation === "Kanban dispatch" ? "dispatch" :
-        row.operation === "Model server assignments" ? "local" : "recovery";
+        row.operation === "Model server assignments" && !row.recovery ? "local" : "recovery";
       const details = [["exitCode", "Exit code"], ["completed", "Completed steps"], ["remaining", "Remaining steps"]]
         .map(([key, label]) => Number.isSafeInteger(row[key]) ? line(label, row[key]) : "").join("");
       html += "<article>" + line(row.operation || categories[row.category], outcome) +

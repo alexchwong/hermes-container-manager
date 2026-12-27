@@ -1376,7 +1376,12 @@ def phase3d(t):
     assert "canary" not in save.value.path().read_text()
     dialog.get_by_text("Review server status").first.click()
     assert t.calls == before
+    t.values["report"]["operations"][-1].update(
+        reason=protected_engine.FAILURES["assignment-storage-full"], recovery=True)
     t.click("Activity and diagnostics")
+    row = t.page.locator("dialog[open] article").nth(2)
+    expect(row).to_contain_text("Storage is full")
+    expect(row.get_by_text("Go to recovery")).to_be_visible()
     t.click("Open File System")
     expect(t.button("Understand agent folders")).to_be_visible()
 

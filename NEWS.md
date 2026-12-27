@@ -1,5 +1,8 @@
 # Development
 
+- Server withdrawals preserve independent approvals when workers change during Stop.
+- Server reviews distinguish cancelled prompts, interrupted operations and saved changes awaiting service checks.
+
 - A gap in Windows worker history during shutdown now preserves unrelated approvals.
 - Server reviews explain when to rescan, recover or recheck Windows history before moving a server.
 

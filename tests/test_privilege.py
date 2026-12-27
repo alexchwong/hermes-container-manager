@@ -189,6 +189,8 @@ class PrivilegeTest(unittest.TestCase):
 
         for code, status in (("assignment-cancelled", "cancelled"), ("assignment-stale", "refused"),
                              ("assignment-history", "refused"), ("assignment-workers", "failed"),
+                             ("assignment-docker-operation", "failed"), ("assignment-storage-full", "failed"),
+                             ("assignment-cloud-boundary", "failed"), ("assignment-saved", "failed"),
                              ("assignment-recovery", "failed"), ("assignment-restart", "refused"),
                              ("setup-busy", "failed"), ("docker-operation", "failed"),
                              ("storage-full", "failed"), ("model-token", "failed"),
@@ -238,6 +240,9 @@ class PrivilegeTest(unittest.TestCase):
                 self.assertEqual(row["status"], status)
                 if code:
                     self.assertEqual(row["reason"], discovery.REPORT_REASONS[code])
+                    if code in ("assignment-saved", "assignment-storage-full", "assignment-cloud-boundary",
+                                "assignment-docker-operation", "assignment-recovery"):
+                        self.assertTrue(row["recovery"])
                     self.assertEqual(row["exitCode"], rc)
                 else:
                     self.assertNotIn("reason", row)

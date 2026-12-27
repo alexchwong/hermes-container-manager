@@ -1151,7 +1151,24 @@ def move_ollama(owner, roles):
         proof_until(worker_seen, "The worker started during use was not recorded.", 45)
         print("PASS supervised worker recorded before withdrawal", flush=True)
 
-    exercise_ollama(owner, roles, port, serving, verify_worker=verify_worker)
+    from hcm.managed_inference import process_start
+    hold = root / "hold-worker"
+    hold.touch()
+
+    def survivor(key):
+        pid = int((root / "worker-pid").read_text())
+        start = process_start(pid)
+        assert start and [pid, start] in managed_guard.private_record(MODEL_ROUTE)["pendingServers"][key]["processes"]
+        installed_assign(owner, {key: "cloud"}, refused=True)
+        assert process_start(pid) == start
+        hold.unlink()
+        proof_until(lambda: process_start(pid) != start, "Linux worker still running", 15)
+        print("PASS surviving Linux worker blocked transfer until exit", flush=True)
+
+    try:
+        exercise_ollama(owner, roles, port, serving, verify_worker=verify_worker, survivor=survivor)
+    finally:
+        hold.unlink(missing_ok=True)
     assert (root / "delivery").read_text().splitlines() == ["small:7b", "small:7b", "remote"]
 
 
@@ -1186,7 +1203,7 @@ assert "small:7b" in names and ("remote" in names) == (sys.argv[2] == "cloud")
 assert call("small:7b")[0] == 200
 assert (call("remote")[0] == 200) == (sys.argv[2] == "cloud")
 """, str(port), role, str(timeout), timeout=max(30, timeout * 3 + 6))
-            if role == "local" and survivor:
+            if role == "local" and survivor and not verify_worker:
                 # A status read spanning publication of the child must return
                 # a stale review. Require supervision to see it before Stop.
                 from installed_boundary import proof_until

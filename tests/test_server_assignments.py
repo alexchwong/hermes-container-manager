@@ -83,6 +83,44 @@ class AssignmentTest(unittest.TestCase):
             self.assertEqual(err.getvalue(), "")
             self.assertEqual(set(managed_guard.private_record(self.route)["servers"]), set(self.keys))
 
+    def test_assignment_outcomes_before_during_and_after_commit(self):
+        import errno
+        import subprocess
+        from contextlib import redirect_stderr
+        from types import SimpleNamespace
+
+        def terminal(changes, reason):
+            args = ["hcm", "assign-servers", self.reference(), "--assignments", json.dumps(changes),
+                    "--review-until", str(int(time.monotonic()) + 600)]
+            with (patch.object(service, "os", SimpleNamespace(**{**vars(os), "geteuid": lambda: 0})),
+                  patch.object(service.sys, "argv", args), redirect_stderr(io.StringIO()) as err,
+                  patch("builtins.input", side_effect=["approve", "b"*64, "b"*64]),
+                  self.assertRaises(SystemExit) as end):
+                service.main()
+            self.assertIn("HCM-FAILURE:" + reason, err.getvalue())
+            self.assertNotIn("private-canary", err.getvalue())
+            self.assertEqual(service.protected_engine.ASSIGNMENT_EXITS[reason], end.exception.code)
+
+        for reason, error in (("docker-operation", service.managed_runtime.RuntimeRefused("private-canary")),
+                              ("storage-full", OSError(errno.ENOSPC, "private-canary")),
+                              ("cloud-boundary", service.cloud_boundary.BoundaryRefused("private-canary"))):
+            with patch.object(self.guard, "check", side_effect=error):
+                terminal(self.changes, reason)
+            self.assertFalse(self.journal.exists())
+            self.stop.side_effect = error
+            terminal(self.changes, "assignment-" + reason)
+            self.stop.side_effect = None
+            service.recover_servers(self.guard, service.interrupted_change())
+            self.assertFalse(managed_guard.private_record(self.route)["servers"])
+        self.start.side_effect = subprocess.CalledProcessError(1, "private-canary")
+        terminal(self.changes, "assignment-saved")
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(set(managed_guard.private_record(self.route)["servers"]), set(self.keys))
+        self.start.side_effect = subprocess.TimeoutExpired("private-canary", 1)
+        terminal(dict.fromkeys(self.keys, "neither"), "assignment-saved")
+        self.assertFalse(self.journal.exists())
+        self.assertFalse(json.loads(self.policy.read_text())["providers"])
+
     def test_paused_writer_recovery_keeps_server_approvals_and_checks_stopped_identity(self):
         self.apply(self.changes)
         before = self.route.read_bytes(), self.policy.read_bytes()
@@ -362,6 +400,52 @@ class AssignmentTest(unittest.TestCase):
             self.assertEqual(managed_guard.private_record(self.route)["servers"][key]["authority"]["role"], "cloud")
             self.assertNotIn(11434, service.reserved_ports())
 
+    def test_linux_worker_published_during_stop_survives_recovery(self):
+        from copy import deepcopy
+        self.apply(self.changes)
+        original = managed_guard.private_record(self.route)
+        policy = json.loads(self.policy.read_bytes())
+        key = service.server_key(self.owner, 11434, "a"*64, "ollama")
+        boot = service.managed_inference.BOOT_ID
+        child = [os.getpid(), service.managed_inference.process_start(os.getpid())]
+        for role, destination in (("cloud", "local"), ("local", "cloud")):
+            for action in ("withdraw", "interrupt", "other"):
+                with self.subTest(role=role, action=action):
+                    record = deepcopy(original)
+                    authority = dict(owner=self.owner, source="ollama", role=role, port=11434,
+                                     executable="/tmp/ollama", sha256="a"*64, launch="b"*64, linkDigest=None)
+                    live = dict(boot=boot, pid=22222222, start="123", workers=[[22222222, "123"]])
+                    item = dict(authority=authority, authenticated=False, secret=None, live=live)
+                    record["servers"][key] = item
+                    managed_guard.durable_record(self.route, record)
+                    managed_guard.durable_record(self.policy, policy, 0o644)
+                    def drain(guard):
+                        self.assertTrue(self.journal.exists())
+                        live["workers"].append(child)
+                        managed_guard.durable_record(self.route, record)
+                        if action == "interrupt":
+                            raise InterruptedError
+                    self.stop.side_effect = drain
+                    if action == "interrupt":
+                        with self.assertRaises(InterruptedError):
+                            self.apply({key: "neither"})
+                        self.stop.side_effect = None
+                        service.recover_servers(self.guard, service.interrupted_change())
+                    else:
+                        self.apply({self.keys[0] if action == "other" else key: "neither"})
+                    saved = managed_guard.private_record(self.route)
+                    self.assertFalse(self.journal.exists())
+                    self.assertEqual(self.keys[1] in saved["servers"], action != "interrupt")
+                    if action == "other":
+                        self.assertIn(child, saved["servers"][key]["live"]["workers"])
+                        continue
+                    self.assertIn([role, boot, [child]], saved.get("priorWorkers", []))
+                    args = (saved, {key: item}, {}, {key: destination}, {key: {"port": 11434}})
+                    with self.assertRaisesRegex(PermissionError, "retain context"):
+                        service.assignment_history(*args)
+                    with patch.object(service.managed_inference, "process_start", return_value=None):
+                        self.assertNotIn("priorWorkers", service.assignment_history(*args))
+
     def test_active_windows_batch_preserves_independent_approvals(self):
         self.guard.lock = service.threading.RLock()
         helper = Mock(lock=service.threading.RLock(), code=object())
@@ -380,13 +464,20 @@ class AssignmentTest(unittest.TestCase):
         self.enterContext(patch.object(service.managed_inference.WindowsNative, "ollama_disabled", return_value=True))
         self.enterContext(patch.object(service.managed_inference.WindowsNative, "listing", return_value={"models": []}))
         keep, new = self.keys
+        with (patch.object(service.managed_inference.WindowsNative, "ollama_disabled", return_value=False),
+              self.assertRaises(service.AssignmentRefused) as refusal):
+            self.apply({key: "local"})
+        self.assertEqual(refusal.exception.code, "assignment-cancelled")
+        self.stop.assert_not_called()
+        helper.disable_cloud.assert_not_called()
+        self.assertFalse(self.journal.exists() or self.route.exists())
         self.apply({key: "local"})
         server.update(pid=556, started="200")
         self.apply({key: "local", keep: "local"})
         initial = managed_guard.private_record(self.route)
         policy = json.loads(self.policy.read_bytes())
         for case in ("combined", "withdraw", "add", "stopped", "missing", "unpaired", "detached", "earlier",
-                     "gap", "gap-withdraw", "gap-other", "extra", "extra-withdraw", "extra-gap",
+                     "replace-withdraw", "unknown-withdraw", "gap", "gap-withdraw", "gap-other", "extra", "extra-withdraw", "extra-gap",
                      "changed", "interrupt", "revision", "identity", "lost-worker", "duplicate"):
             with self.subTest(case=case):
                 managed_guard.durable_record(self.route, initial)
@@ -398,8 +489,11 @@ class AssignmentTest(unittest.TestCase):
                 record = managed_guard.private_record(self.route)
                 target = model.server_routes("local", record, record["servers"], model.work, True)[key][0]
                 model.channels[key] = Mock(assignment=record["servers"][key], revision=record["revision"], target=target)
-                if case == "lost-worker":
+                if case in ("lost-worker", "replace-withdraw"):
                     record["servers"][key]["live"]["workers"].append([777, "222"])
+                    managed_guard.durable_record(self.route, record)
+                if case == "unknown-withdraw":
+                    record["servers"][key]["live"]["coverage"] = "unknown"
                     managed_guard.durable_record(self.route, record)
                 if case == "earlier":
                     # The ambiguous worker disappears before the last sample.
@@ -428,14 +522,16 @@ class AssignmentTest(unittest.TestCase):
                     managed_guard.durable_record(service.STATE / service.SESSION_RECORD, receipt)
                     model.work.callback(service.retire_session)
                     with patch.object(service, "session_evidence", return_value=receipt):
-                        if case.startswith(("gap", "extra")):
+                        if case.startswith(("gap", "extra", "replace", "unknown")):
                             # A scheduled sample publishes after intent, before Stop cancels inspections.
                             self.assertTrue(self.journal.exists())
                             late = sample(server)
                             if case.startswith("extra"):
                                 late["launch"]["members"].append({"pid": 777, "started": "222"})
+                            if case.startswith(("replace", "unknown")):
+                                late["launch"]["members"].extend(dict(pid=n, started=str(n)) for n in (888, 999))
                             late["launch"]["treeComplete"] = "gap" not in case
-                            helper.evidence.side_effect = [late]
+                            helper.evidence.side_effect = [late, {"survivor": False}]
                             model.remember_workers(key, model.channels[key])
                             receipt["grants"] = managed_guard.reference(managed_guard.private_record(self.route))
                             helper.evidence.side_effect = OSError("final sample missed")
@@ -502,8 +598,12 @@ class AssignmentTest(unittest.TestCase):
                         proof = saved["windowsHistory"]["11434"]
                         self.assertEqual(proof["complete"], case in ("combined", "withdraw", "stopped"))
                         workers = [[556, "200"]] + ([[777, "222"]] if case == "extra-withdraw" else [])
-                        self.assertEqual(proof["workers"], workers)
-                        self.assertIn(["local", "windows", proof["workers"]], saved["priorWorkers"])
+                        if case.startswith(("replace", "unknown")):
+                            workers.extend([[888,"888"], [999,"999"]])
+                            if case.startswith("replace"):
+                                workers.append([777,"222"])
+                        self.assertCountEqual(proof["workers"], workers)
+                        self.assertIn(["local", "windows", sorted(proof["workers"])], saved["priorWorkers"])
                     current = json.loads(self.policy.read_bytes())
                     self.assertEqual(current["kanban"], policy["kanban"])
                     self.assertEqual(set(current["providers"]), set(saved["servers"]))
@@ -944,7 +1044,21 @@ class AssignmentTest(unittest.TestCase):
 
         process = start()
         key, = [key for key, item in service.server_candidates(self.owner).items() if item["pid"] == process.pid]
-        self.apply({key: "local"})
+        from types import SimpleNamespace
+        (home / ".ollama").mkdir(mode=0o700)
+        (home / "enabled").touch()
+        with (patch.object(service.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home), pw_name="fixture")),
+              self.assertRaises(service.AssignmentRefused) as refusal):
+            self.apply({key: "local"})
+        self.assertEqual(refusal.exception.code, "assignment-cancelled")
+        self.stop.assert_not_called()
+        self.assertFalse(self.journal.exists() or self.route.exists() or (home / ".ollama/server.json").exists())
+        (home / "enabled").unlink()
+        self.start.side_effect = OSError("private-canary")
+        with self.assertRaises(service.AssignmentRefused) as refusal:
+            self.apply({key: "local"})
+        self.assertEqual(refusal.exception.code, "assignment-saved")
+        self.start.side_effect = None
         record = managed_guard.private_record(self.route)
         self.assertFalse(record["enabled"])
         self.assertIn(key, record["pendingServers"])

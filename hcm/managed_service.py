@@ -4717,7 +4717,7 @@ def ollama_change(owner, row):
         print("Only disable_ollama_cloud in ~/.ollama/server.json changes. Restart Ollama yourself.")
         print("The setting stays after withdrawal or cancellation. You can change it in Ollama after withdrawing Local.")
         if input("Type disable to approve the account change: ").strip() != "disable":
-            raise PermissionError("Cancelled before changing Ollama. No access granted.")
+            raise AssignmentRefused("assignment-cancelled")
         return user, original
     finally:
         target.close()
@@ -4853,29 +4853,44 @@ def assignment_steps(changes, candidates, servers, pending):
     return waiting
 
 
+def departed_history(record, item, missing):
+    # Preserve a verified departure during maintenance separately from the
+    # actual sample. A removal alone must still invalidate a granting review.
+    history = [*record.get("priorWorkers", []), [item["authority"]["role"], "windows", missing]]
+    return worker_history({"priorWorkers": history})
+
+
 def after_drain(prior):
-    """Reconcile Windows worker observations only for the same approved instances."""
+    """Accept worker evidence only for the same reviewed server instances."""
     current = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None
     if current == prior:
         return prior
     if not prior or prior.get("version") != 2 or not current:
         raise AssignmentRefused("assignment-recovery")
-    expected = dict(prior["servers"])
+    expected = {**prior, "servers": dict(prior["servers"])}
     for key, item in prior["servers"].items():
         live = item["live"]
-        if live.get("coverage") == "open" and item["authority"]["source"] in WINDOWS_PROGRAMS:
-            final = current.get("servers", {}).get(key, {}).get("live", {})
+        final = current.get("servers", {}).get(key, {}).get("live", {})
+        if live == final or "workers" not in live:
+            continue
+        workers = final.get("workers", [])
+        if (not isinstance(workers, list) or not 1 <= len(workers) <= 1024
+                or any(workers.count(pair) != 1 for pair in workers)):
+            raise AssignmentRefused("assignment-recovery")
+        missing = [pair for pair in live["workers"] if pair not in workers]
+        updated = {**live, "workers": workers}
+        if item["authority"]["source"] in WINDOWS_PROGRAMS:
             coverage = final.get("coverage")
-            workers = final.get("workers", [])
-            # An in-flight inspection can publish before Stop. Without a sealed
-            # interval keep every known worker and never infer an exit.
-            if coverage == "complete" or (
-                    coverage in ("open", "unknown") and isinstance(workers, list) and len(workers) <= 64
-                    and all(workers.count(pair) == 1 for pair in workers)
-                    and all(pair in workers for pair in live["workers"])
-                    and (len(workers) > len(live["workers"]) or workers == live["workers"])):
-                expected[key] = {**item, "live": {**live, "coverage": coverage, "workers": workers}}
-    if current != {**prior, "servers": expected}:
+            if not (live.get("coverage") == "open" and coverage in ("open", "unknown", "complete")
+                    or live.get("coverage") == coverage == "unknown"):
+                raise AssignmentRefused("assignment-recovery")
+            updated["coverage"] = coverage
+            if missing and (coverage != "complete" or current.get("priorWorkers") != prior.get("priorWorkers")):
+                expected["priorWorkers"] = departed_history(expected, item, missing)
+        elif any(managed_inference.process_start(pid) == start for pid, start in missing):
+            raise AssignmentRefused("assignment-recovery")
+        expected["servers"][key] = {**item, "live": updated}
+    if current != expected:
         raise AssignmentRefused("assignment-recovery")
     return current
 
@@ -5053,6 +5068,15 @@ def review_assignments(reference, changes, deadline):
             granting_access = any(key in servers for key in changes)
             changed = any(item["live"].get("workers") != prior["servers"][key]["live"].get("workers")
                           for key, item in drained["servers"].items())
+            # Compare before retaining earlier identities. Never let a union
+            # hide a departure in a batch which would grant new authority.
+            for key, item in drained["servers"].items():
+                live = item["live"]
+                if live.get("coverage") in ("unknown", "open"):
+                    for pair in prior["servers"][key]["live"]["workers"]:
+                        if pair not in live["workers"]:
+                            live["workers"].append(pair)
+            checked_assignments(drained, owner)
             if granting_access and changed:
                 # No new authority. Keep even workers first seen at shutdown for recovery.
                 closed = closed_assignments(drained)
@@ -5108,7 +5132,10 @@ def review_assignments(reference, changes, deadline):
         if managed_guard.private_record(MODEL_ROUTE) != record:
             raise AssignmentRefused("assignment-recovery")
         publish_server_boundary(guard, journal, guard.expected)
-        start_after_review()
+        try:
+            start_after_review()
+        except (OSError, subprocess.SubprocessError):
+            raise AssignmentRefused("assignment-saved") from None
         if windows_write:
             print("Access is closed. Confirm the account change in the same Windows helper window.")
             client = HelperClient(HELPER_SOCKET)
@@ -5144,7 +5171,23 @@ def recover_servers(guard, record):
     checked_assignments(record["closed"], guard.runtime.owner)
     if record["closed"]["enabled"]:
         raise PermissionError("An interrupted change cannot restore access. Review recovery.")
-    managed_guard.durable_record(MODEL_ROUTE, record["closed"])
+    closed = record["closed"]
+    # Stop may have published workers before the terminal could refresh
+    # its journal. Recover only restrictive evidence, never live grants.
+    if MODEL_ROUTE.exists():
+        current = managed_guard.private_record(MODEL_ROUTE)
+        if current.get("version") == 2 and current.get("revision") != closed.get("revision"):
+            checked_assignments(current, guard.runtime.owner)
+            combined = dict(current)
+            for name in ("withdrawnWindows", "windowsHistory", "windowsGaps", "withdrawnUbuntu"):
+                if name in closed:
+                    combined[name] = closed[name]
+            combined["priorWorkers"] = [*current.get("priorWorkers", []), *closed.get("priorWorkers", [])]
+            closed = {**closed, **used_ports(combined)}
+            checked_assignments(closed, guard.runtime.owner)
+            if len(json.dumps(closed).encode()) > 512 * 1024:
+                raise AssignmentRefused("assignment-recovery")
+    managed_guard.durable_record(MODEL_ROUTE, closed)
     profiles = guard.runtime.profiles(managed_runtime.verify_daemon(guard.runtime.owner), "local")
     managed_guard.durable_record(path, assignment_policy({}, profiles, record["dispatch"]), 0o644)
     journal = STATE / "pending-policy.json"
@@ -6559,6 +6602,10 @@ class RunningModel:
         receipt = session_evidence(self.guard, self.role, self.approval)
         if managed_guard.private_record(STATE / SESSION_RECORD) != receipt:
             raise PermissionError("Could not verify the session before recording server workers.")
+        if "coverage" in expected["live"] and pending_maintenance():
+            missing = [pair for pair in expected["live"]["workers"] if pair not in fresh["live"]["workers"]]
+            if missing:
+                record["priorWorkers"] = departed_history(record, expected, missing)
         record["servers"][key] = fresh
         if len(json.dumps(record).encode()) > 512 * 1024:
             raise PermissionError("The worker evidence is too large. Stop unused servers and rescan.")
@@ -7445,6 +7492,9 @@ def main():
             code = "docker-operation"
         elif args.operation == "assign-servers" and pending_maintenance():
             code = "assignment-recovery"
+        if (args.operation == "assign-servers" and code in ("docker-operation", "storage-full", "cloud-boundary")
+                and pending_maintenance()):
+            code = "assignment-" + code
         # Never send arbitrary exception text, subprocess output or paths to the caller.
         print(f"HCM-FAILURE:{code}", file=sys.stderr)
         if args.operation == "assign-servers" and code in protected_engine.ASSIGNMENT_EXITS:

@@ -254,6 +254,9 @@ def diagnostic_report(state, platform, status_evidence=None):
         failure = entry.get("failure")
         if kind == "privilege" and status in ("failed", "cancelled", "refused") and isinstance(failure, str) and failure in FAILURES:
             row["reason"] = REPORT_REASONS[failure]
+            if failure in ("assignment-recovery", "assignment-docker-operation", "assignment-storage-full",
+                           "assignment-cloud-boundary", "assignment-saved"):
+                row["recovery"] = True
             if type(entry.get("exitCode")) is int and -255 <= entry["exitCode"] <= 255:
                 row["exitCode"] = entry["exitCode"]
         operations.append(row)
