@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 
 from windows_model_route import Helper, TOKEN, Vendor
@@ -24,7 +25,23 @@ def deliveries(finished):
     return [line for process in finished for line in process.communicate(timeout=10)[0].splitlines()]
 
 
-def exercise(root):
+def end_worker(marker):
+    pid = int(marker.read_text())
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = ctypes.c_void_p(kernel.OpenProcess(0x100000, False, pid))
+    assert handle.value
+    try:
+        assert kernel.WaitForSingleObject(handle, 0) == 258
+        Path(str(marker) + ".done").touch()
+        assert kernel.WaitForSingleObject(handle, 5000) == 0
+    finally:
+        kernel.CloseHandle(handle)
+    return pid
+
+
+def exercise(root, check_worker=False):
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     llama, ollama = root / "llama-server.exe", root / "ollama.exe"
     subprocess.run([compiler, "/nologo", "/platform:x64", "/out:" + str(llama),
@@ -62,6 +79,25 @@ def exercise(root):
                 assert process.stdout.readline().strip() == "ready"
                 group[port] = process
 
+        if check_worker:
+            from http.client import HTTPConnection
+            start("windows-ollama")
+            client = HTTPConnection("127.0.0.1", int(ports[0]), timeout=10)
+            try:
+                client.request("POST", "/v1/embeddings", b'{"model":"small:7b"}')
+                response = client.getresponse()
+                assert response.status == 200 and response.read()
+            finally:
+                client.close()
+            stop_parent(running["windows-ollama"].pop(ports[0]), finished[ports[0]])
+            try:
+                start("windows-ollama")
+            finally:
+                end_worker(marker)
+            assert deliveries(finished[ports[0]]) == ["small:7b"]
+            print("PASS replacement bound the same port while the native worker survived")
+            return
+
         studio = root / "windows-lmstudio"
         studio.mkdir()
         vendor = Vendor("windows-lmstudio", studio)
@@ -83,18 +119,7 @@ def exercise(root):
             print(line, end="", flush=True)
             command, _, name = line.strip().partition(" ")
             if command == "END-WORKER":
-                pid = int(marker.read_text())
-                import ctypes
-                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-                kernel.OpenProcess.restype = ctypes.c_void_p
-                handle = ctypes.c_void_p(kernel.OpenProcess(0x100000, False, pid))
-                assert handle.value
-                try:
-                    assert kernel.WaitForSingleObject(handle, 0) == 258
-                    Path(str(marker) + ".done").touch()
-                    assert kernel.WaitForSingleObject(handle, 5000) == 0
-                finally:
-                    kernel.CloseHandle(handle)
+                pid = end_worker(marker)
                 print(pid, file=inside.stdin, flush=True)
                 continue
             if command == "REPLACE-STUDIO":
@@ -127,4 +152,4 @@ def exercise(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
-        exercise(Path(directory).resolve())
+        exercise(Path(directory).resolve(), check_worker=sys.argv[1:] == ['--check-worker'])

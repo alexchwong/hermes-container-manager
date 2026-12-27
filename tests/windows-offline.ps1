@@ -229,6 +229,8 @@ foreach ($item in $ast.FindAll({ param($node)
 }, $true)) { . ([scriptblock]::Create($item.Extent.Text)) }
 Initialize-ServerOptions
 if ($env:OS -eq 'Windows_NT') {
+    python (Join-Path $PSScriptRoot 'windows_server_moves.py') --check-worker
+    if ($LASTEXITCODE -ne 0) { throw 'Windows worker retained the parent port.' }
     & {
         $modelProducts = @{ 'llama-server.exe' = 'windows-llama-cpp'; 'ollama.exe' = 'windows-ollama' }
         $folder = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))))

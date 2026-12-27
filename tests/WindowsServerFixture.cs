@@ -4,12 +4,23 @@ using System.IO;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
 public class WindowsServerFixture {
     static bool ollama, authenticated;
     static string modelPath;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+
+    // The worker survives the parent but must not keep its port open.
+    static void ParentOnly(Socket socket) {
+        const uint HANDLE_FLAG_INHERIT = 1;
+        if (!SetHandleInformation(socket.Handle, HANDLE_FLAG_INHERIT, 0))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
 
     static string Get(string path) {
         if (ollama) {
@@ -91,8 +102,13 @@ public class WindowsServerFixture {
         int port = Int32.Parse(ollama ? Environment.GetEnvironmentVariable("OLLAMA_HOST").Split(':')[1] :
                                args[Array.IndexOf(args, "--port") + 1]);
         TcpListener listener = new TcpListener(IPAddress.Loopback, port);
+        ParentOnly(listener.Server);
         listener.Start();
         Console.WriteLine("ready");
-        while (true) ThreadPool.QueueUserWorkItem(Serve, listener.AcceptTcpClient());
+        while (true) {
+            TcpClient client = listener.AcceptTcpClient();
+            ParentOnly(client.Client);
+            ThreadPool.QueueUserWorkItem(Serve, client);
+        }
     }
 }
