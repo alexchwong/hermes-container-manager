@@ -191,6 +191,9 @@ class ModelHandler(BaseHTTPRequestHandler):
             self.fixed_error(code, message)
 
     def dispatch(self):
+        if getattr(self.server, "fenced", False) is True:
+            self.close_connection = True
+            return self.fixed_error(503, self.server.closed_reason())
         try:
             # BaseHTTPRequestHandler normalises leading double slashes.
             if self.requestline.split()[1] != self.path:

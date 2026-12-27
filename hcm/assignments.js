@@ -120,6 +120,10 @@ function createAssignmentEditor() {
       if (row.pending)
         html += desc(row.restarted ? "The previous processes exited. Review access again." :
           "Restart the server and its workers outside HCM, then rescan. Withdrawing leaves any Ollama cloud change in place.");
+      else if (row.connectionIssue === "link")
+        html += desc("HCM could not verify LM Link. Disable LM Link, check the CLI and relaunch Hermes.");
+      else if (row.connectionIssue === "check")
+        html += desc("HCM could not verify this connection. Check the server and pairing, then relaunch Hermes to reconnect.");
       else if (!row.listening) html += desc("Start the saved server and rescan, or withdraw it while offline.");
       if (product === "LM Studio") html += desc("Cloud access is unavailable for LM Studio.");
       if (product === "Ollama")

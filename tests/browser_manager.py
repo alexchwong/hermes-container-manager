@@ -1446,7 +1446,16 @@ def phase3b(t):
     t.click("Review assignments")
     assert t.calls[-1][1]["assignments"] == {key: "cloud"}
     t.click("Cancel")
-    row.update(role="cloud", pending=True, restarted=False)
+    for role in ("cloud", "local"):
+        row.update(role=role, connectionIssue="check", active=False)
+        t.focus()
+        t.see("relaunch Hermes to reconnect")
+        row.pop("connectionIssue")
+        row.update(active=True)
+        t.focus()
+        t.see("Active · Model activity")
+        expect(t.page.get_by_text("relaunch Hermes to reconnect", exact=False)).to_have_count(0)
+    row.update(role="cloud", active=False, pending=True, restarted=False)
     t.status.update(serverReview=OTHER)
     t.focus()
     t.see("Pending restart")

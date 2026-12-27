@@ -191,6 +191,10 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), 5) as stream:
                     assert row["running"] and not row.get("launchFailure") and row["exposureNotice"]
                     assert time.monotonic() - started < 10
                     assert not routing or "could not check all Local servers on Ubuntu" in row["exposureNotice"]
+                    if paired:
+                        assigned, = [s for s in status(owner, "assignments") if s["windows"] and s["role"] == "cloud"]
+                        assert not assigned["active"] and assigned.get("connectionIssue") == "check"
+                        print("PASS the stalled Windows route closed independently", flush=True)
                     started = time.monotonic()
                     activate(owner, "cloud", endpoint="stop")
                     assert time.monotonic() - started < 30

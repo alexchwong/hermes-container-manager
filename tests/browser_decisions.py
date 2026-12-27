@@ -1012,7 +1012,17 @@ def check_session_controls():
                     operation="assign-servers", reference=status["serverReview"], assignments={key: "local"}))]
                 button("Cancel").click()
                 local["reconnectRequired"] = False
-                status["localServers"][0].update(windows=True, role="local")
+                for role in ("cloud", "local"):
+                    status["localServers"][0].update(windows=True, role=role, product="Ollama", connectionIssue="check")
+                    page.reload()
+                    button("Configure Local Providers").click()
+                    expect(access).to_contain_text("relaunch Hermes to reconnect")
+                    status["localServers"][0].pop("connectionIssue")
+                    status["localServers"][0]["active"] = True
+                    page.reload()
+                    button("Configure Local Providers").click()
+                    expect(access).to_contain_text("Active · Model activity")
+                    expect(access).not_to_contain_text("relaunch Hermes to reconnect")
                 page.reload()
                 expect(card).to_contain_text("Local servers")
                 expect(button("Launch Local Hermes")).to_be_visible()

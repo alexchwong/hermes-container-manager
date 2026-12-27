@@ -301,7 +301,7 @@ class ChannelTest(unittest.TestCase):
             ns = Path("/proc/self/ns/pid").stat().st_ino
             for index, scope in enumerate((ns, ns + 1)):
                 path = folder / str(index)
-                serve(Channel(path, route, "approved", "private-test-token", scope, uid=os.getuid()))
+                channel = serve(Channel(path, route, "approved", "private-test-token", scope, uid=os.getuid()))
                 client = UnixConnection(path, os.getuid())
                 stack.callback(client.close)
                 if index == 0:
@@ -309,6 +309,11 @@ class ChannelTest(unittest.TestCase):
                     with client.getresponse() as result:
                         self.assertEqual(result.status, 200)
                         self.assertEqual(json.load(result)["data"], [{"id": "approved", "object": "model"}])
+                    channel.interrupt()
+                    client.request("GET", "/v1/models")
+                    with client.getresponse() as result:
+                        self.assertEqual(result.status, 503)
+                        self.assertIn("relaunch Hermes", json.load(result)["error"]["message"])
                 else:
                     with self.assertRaises((RemoteDisconnected, OSError)):
                         client.request("GET", "/v1/models")
@@ -404,3 +409,8 @@ class LinkLeaseTest(unittest.TestCase):
         self.assertTrue(interrupted.wait(2))
         client.sock.settimeout(1)
         self.assertEqual(client.sock.recv(1), b"")
+        client.close()
+        client.request("GET", "/v1/models")
+        with client.getresponse() as result:
+            self.assertEqual(result.status, 503)
+            self.assertIn("LM Link", json.load(result)["error"]["message"])

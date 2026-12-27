@@ -729,6 +729,7 @@ class WindowsStudio(WindowsVendorModel):
     """A server-wide Local assignment, bound to one verified Windows process per session."""
     def __init__(self, helper, owner, server, *, approved=None, ask_token=None):
         self.helper = helper
+        self.incomplete_tree = False
         self.source = "windows-lmstudio"
         self.port = server["port"]
         self.model, self.secret = SERVER_GRANT, None
@@ -764,10 +765,19 @@ class WindowsStudio(WindowsVendorModel):
         self.studio_inventory()
         return self.server["started"]
 
+    def worker_launch(self):
+        launch = self.helper.evidence(self.server)["launch"]
+        # Even a clean last sample cannot fill a gap seen during a request.
+        if launch.get("treeComplete") is not True:
+            self.incomplete_tree = True
+        return launch
+
     def server_record(self):
-        snapshot = self.helper.evidence(self.server)
+        launch = self.worker_launch()
         live = {"pid": self.server["pid"], "start": self.server["started"],
-                "workers": [[row["pid"], row["started"]] for row in snapshot["launch"]["members"]]}
+                "workers": [[row["pid"], row["started"]] for row in launch["members"]]}
+        if self.incomplete_tree:
+            live["coverage"] = "unknown"
         return {"authority": self.authority, "authenticated": self.secret is not None,
                 "secret": self.secret, "live": live}
 
@@ -828,6 +838,7 @@ class WindowsNative(WindowsVendorModel):
         self.helper, self.server = helper, server
         self.source, self.port = server["source"], server["port"]
         self.model, self.secret, self.link_digest = SERVER_GRANT, None, None
+        self.incomplete_tree = False
         if (self.source not in ("windows-ollama", "windows-llama-cpp") or role not in ("local", "cloud") or server["listeners"] != ["127.0.0.1"]):
             raise ModelRefused("Check the Windows server assignment.")
         self.authority = {"owner": owner, "role": role, "port": self.port, "source": self.source,
@@ -850,8 +861,10 @@ class WindowsNative(WindowsVendorModel):
         else:
             self.probe()
 
+    worker_launch = WindowsStudio.worker_launch
+
     def launch_identity(self):
-        launch = self.helper.evidence(self.server)["launch"]
+        launch = self.worker_launch()
         if self.source == "windows-llama-cpp":
             options = windows_options(launch.get("options"))
             self.mode = llama_mode(options, {}, self.port)
@@ -877,6 +890,9 @@ class WindowsNative(WindowsVendorModel):
     connection = NativeServer.connection
 
 
+LINK_CLOSED = "HCM could not verify LM Link. Disable LM Link, check the CLI and relaunch Hermes."
+
+
 class LinkLease:
     """One LM Studio instance and grant. Never shared across reconnects."""
     def __init__(self, observe, interrupt, clock=time.monotonic):
@@ -890,7 +906,7 @@ class LinkLease:
     def require(self):
         with self.lock:
             if self.closed or self.clock() >= self.expires:
-                raise ModelRefused("LM Link could not be verified. Disable Link in LM Studio and rescan.")
+                raise ModelRefused(LINK_CLOSED)
 
     def start(self):
         started = self.clock()
@@ -1024,6 +1040,7 @@ class Channel(ThreadingMixIn, UnixStreamServer):
         self.path = path
         self.active = set()
         self.fenced = False
+        self.last_check = None
         self.verify_grant = None
         self.condition = threading.Condition()
         self.lease = LinkLease(link_status, self.interrupt) if link_status else None
@@ -1055,7 +1072,10 @@ class Channel(ThreadingMixIn, UnixStreamServer):
             self.shutdown_request(request)
             return
         try:
-            self.track(request)
+            # Keep inbound sockets interruptible even when the only response
+            # permitted is a fixed refusal. Upstream sockets still require track().
+            with self.condition:
+                self.active.add(request)
             super().process_request(request, address)
         except BaseException:
             self.untrack(request)
@@ -1079,10 +1099,15 @@ class Channel(ThreadingMixIn, UnixStreamServer):
                 except OSError:
                     pass
 
+    def closed_reason(self):
+        if self.lease and self.lease.closed:
+            return LINK_CLOSED
+        return "This route has closed. Check Configure Local Providers, then relaunch Hermes to reconnect."
+
     def track(self, sock):
         with self.condition:
             if self.fenced:
-                raise ModelRefused("This route has closed. Check the server and rescan.")
+                raise ModelRefused(self.closed_reason())
             self.active.add(sock)
 
     def untrack(self, sock):
@@ -1095,7 +1120,7 @@ class Channel(ThreadingMixIn, UnixStreamServer):
             self.lease.require()
         with self.condition:
             if self.fenced:
-                raise ModelRefused("This route has closed. Check the server and rescan.")
+                raise ModelRefused(self.closed_reason())
 
     @contextmanager
     def model_channel(self):

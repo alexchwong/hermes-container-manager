@@ -831,7 +831,7 @@ function Get-ServerLaunch($server) {
     if (-not $process -or $process.path -cne $server.path -or $process.started -cne $server.started) {
         throw 'Server changed.'
     }
-    $all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId -ErrorAction Stop)
+    $all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name -ErrorAction Stop)
     if (@($all | Where-Object { $_.ProcessId -eq $server.pid }).Count -ne 1) { throw 'Incomplete worker snapshot.' }
     Initialize-ServerOptions
     $launches = @{}
@@ -852,17 +852,29 @@ function Get-ServerLaunch($server) {
         }
     }
     $rows = @($members.Keys | Sort-Object | ForEach-Object { @{ pid = $_; started = $members[$_] } })
-    if ($server.source -eq 'windows-lmstudio') { return @{ members = $rows } }
+    # A provider process can outlive its intermediate parent. Do not attach
+    # an unrelated PID to this server or claim exit on an ambiguous tree.
+    $ids = @{}
+    foreach ($row in $all) { $ids[[int]$row.ProcessId] = $true }
+    $treeComplete = $true
+    $program = [IO.Path]::GetFileName($server.path)
+    foreach ($row in $all) {
+        if ($members.ContainsKey([int]$row.ProcessId) -or $ids.ContainsKey([int]$row.ParentProcessId)) { continue }
+        if ($row.Name -ieq $program -or ($server.source -eq 'windows-lmstudio' -and $modelProducts.ContainsKey($row.Name))) {
+            $treeComplete = $false
+        }
+    }
+    if ($server.source -eq 'windows-lmstudio') { return @{ members = $rows; treeComplete = $treeComplete } }
     if ($server.source -eq 'windows-ollama') {
         $native = Get-CimInstance Win32_Process -Filter "ProcessId = $($server.pid)" -ErrorAction Stop
         if (-not $native.CommandLine) { throw 'Missing server command.' }
         $name = [regex]::Escape($server.path)
         if ($native.CommandLine -notmatch "^\s*(?:`"$name`"|$name|ollama(?:\.exe)?)\s+serve\s*$") { throw 'Check ollama serve.' }
-        return @{ mode = 'serve'; members = $rows }
+        return @{ mode = 'serve'; members = $rows; treeComplete = $treeComplete }
     }
     if ($server.source -eq 'windows-llama-cpp') {
         $children = @($launches.Keys | Where-Object { $_ -ne $server.pid } | ForEach-Object { @{ options = $launches[$_] } })
-        return @{ options = $launches[$server.pid]; children = $children; members = $rows }
+        return @{ options = $launches[$server.pid]; children = $children; members = $rows; treeComplete = $treeComplete }
     }
     throw 'Unsupported server launch.'
 }

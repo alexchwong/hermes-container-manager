@@ -228,6 +228,28 @@ foreach ($item in $ast.FindAll({ param($node)
         $node.Name -in 'Initialize-ServerOptions','Get-LlamaArguments','Get-ModelProcess','Get-ServerLaunch'
 }, $true)) { . ([scriptblock]::Create($item.Extent.Text)) }
 Initialize-ServerOptions
+# Feed synthetic inventories through the same walk used for final coverage.
+& {
+    function Get-ModelProcess($number) { return @{path='C:/Apps/ollama.exe';started=[string]$number} }
+    function Get-CimInstance($ClassName, $Property, $Filter, $ErrorAction) {
+        if ($Filter) { return @{CommandLine='ollama serve'} }
+        return $inventory
+    }
+    function Row($number, $parent, $name='ollama.exe') {
+        return [pscustomobject]@{ProcessId=$number; ParentProcessId=$parent; Name=$name}
+    }
+    $server = @{pid=100; started='100'; path='C:/Apps/ollama.exe'; source='windows-ollama'}
+    $inventory = @((Row 100 1), (Row 200 100), (Row 300 200), (Row 400 1 'other.exe'))
+    $launch = Get-ServerLaunch $server
+    if ($launch.members.pid -join ',' -ne '100,200,300' -or $launch.treeComplete -ne $true) { throw 'Intact tree rejected.' }
+    $inventory = @((Row 100 1), (Row 300 200))
+    $launch = Get-ServerLaunch $server
+    if ($launch.members.Count -ne 1 -or $launch.treeComplete -ne $false) { throw 'Missing intermediate looked complete.' }
+    $inventory = @((Row 100 1), (Row 400 1 'other.exe'), (Row 500 400))
+    $launch = Get-ServerLaunch $server
+    if ($launch.members.Count -ne 1 -or $launch.treeComplete -ne $true) { throw 'Independent server counted as a worker.' }
+}
+Write-Output 'PASS: intact, uncertain and separate Windows process trees'
 if ($env:OS -eq 'Windows_NT') {
     python (Join-Path $PSScriptRoot 'windows_server_moves.py') --check-worker
     if ($LASTEXITCODE -ne 0) { throw 'Windows worker retained the parent port.' }

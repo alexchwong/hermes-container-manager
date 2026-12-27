@@ -25,9 +25,9 @@ function Test-Path($Path, $LiteralPath) { return $LiteralPath -and [IO.File]::Ex
 function Get-ServerLaunch($server) {
     if ($server.source -eq 'windows-llama-cpp') {
         return @{ options = @('-m', 'C:\models\a.gguf', '--port', [string]$server.port); children = @()
-                  members = @(@{ pid = $server.pid; started = $server.started }) }
+                  treeComplete = $true; members = @(@{ pid = $server.pid; started = $server.started }) }
     }
-    return @{ mode = 'serve'; members = @(@{ pid = $server.pid; started = $server.started }) }
+    return @{ mode = 'serve'; treeComplete = $true; members = @(@{ pid = $server.pid; started = $server.started }) }
 }
 function Get-ModelPrincipal { return 'fixture/S-1-5-21-1001' }
 function Read-Sockets([string]$state) {

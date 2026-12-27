@@ -146,7 +146,9 @@ def exercise(root, check_worker=False):
                 print("stopped", file=inside.stdin, flush=True)
         assert inside.wait(30) == 0 and not any(running.values())
         received = [deliveries(group) for group in finished.values()]
-    assert received == [["small:7b", "small:7b", "remote"], ["same:7b"], ["same:7b"]], received
+    # One original embedding and three each in the two- and three-server runs.
+    assert received == [["small:7b", "small:7b", "remote"], ["same:7b"] * 7, ["same:7b"] * 7], received
+    assert vendor.seen() == ["Windows server check"] * 6
     print("PASS native Windows Ollama and llama.cpp process replacement and exact deliveries", flush=True)
 
 

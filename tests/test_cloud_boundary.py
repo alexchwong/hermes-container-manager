@@ -358,6 +358,39 @@ class PrivateServerTest(BoundaryCase):
         self.model.close()
         self.assertIsNone(self.model.approval)
 
+    def test_parallel_and_serial_checks_count_from_the_same_start(self):
+        self.guard.runtime.role.return_value = {"Id": "id", "State": {"Running": True, "Pid": 7, "StartedAt": "now"}}
+        item = {"authority": {"source": "windows-ollama"}, "live": {"workers": [[33, "123"]], "coverage": "open"}}
+        servers = dict.fromkeys(("one", "two", "three"), item)
+        managed_guard.durable_record(self.route, {"revision": "a"*16, "servers": servers})
+        self.model.helper.code = object()
+        clock = threading.local()
+        for cycle, delays in enumerate(((1.5, 1.5, 1.5), (1.5, 3, 4.5)), 1):
+            for key, delay in zip(servers, delays):
+                channel = Mock(assignment=item, revision="a"*16, fenced=False, lease=None)
+                channel.target.pairing = self.model.helper.code
+                channel.target.server_record.return_value = item
+                channel.target.probe.side_effect = lambda t=delay: setattr(clock, "elapsed", t)
+                channel.interrupt.side_effect = lambda ch=channel: setattr(ch, "fenced", True)
+                self.model.channels[key] = channel
+            with patch.object(service, "time") as timer:
+                timer.monotonic.side_effect = lambda: 10 + getattr(clock, "elapsed", 0)
+                with self.guard.lock:
+                    self.model.check()
+                    pending = list(self.model.inspections.values())
+                for thread, _, _ in pending:
+                    thread.join(2)
+                    self.assertFalse(thread.is_alive())
+            for key, delay in zip(servers, delays):
+                row = self.model.route_status({"id": key, "listening": True})
+                self.assertEqual(row["active"], delay < 4)
+                if delay < 4:
+                    self.assertEqual((row["checkPass"], row["checkMs"]), (cycle, delay * 1000))
+                else:
+                    self.assertEqual(row["connectionIssue"], "check")
+                    self.assertNotIn("checkMs", row)
+            self.assertTrue(self.model.approval)
+
     def test_writer_pause_does_not_expire_a_completed_check_or_delay_a_fence(self):
         self.model.role = "local"
         item = {"authority": {"source": "lmstudio"}, "live": {"pid": 33}}
@@ -383,7 +416,45 @@ class PrivateServerTest(BoundaryCase):
             timer.join(2)
             self.assertNotIn("one", self.model.inspections)
             self.assertEqual(fenced.is_set(), stalled)
-            self.assertEqual("local" in self.model.failures, stalled)
+            channel.fenced = fenced.is_set()
+            self.assertNotIn("local", self.model.failures)
+            row = self.model.route_status({"id": "one", "listening": True})
+            self.assertEqual(row["active"], not stalled)
+            self.assertEqual(row.get("connectionIssue"), "check" if stalled else None)
+
+    def test_check_failure_closes_only_one_route_until_relaunch(self):
+        self.guard.runtime.role.return_value = {"Id": "id", "State": {"Running": True, "Pid": 7, "StartedAt": "now"}}
+        item = {"authority": {"source": "ollama"}, "live": {"pid": 33}}
+        servers = dict.fromkeys(("one", "two"), item)
+        managed_guard.durable_record(self.route, {"revision": "a"*16, "servers": servers})
+        for role in ("cloud", "local"):
+            self.model.role = role
+            def route(key):
+                return self.model.route_status({"id": key, "listening": True, "role": role})
+            for failed in (True, False):
+                for key in servers:
+                    channel = Mock(assignment=item, revision="a"*16, fenced=False, lease=None)
+                    channel.interrupt.side_effect = lambda ch=channel: setattr(ch, "fenced", True)
+                    self.model.channels[key] = channel
+                if failed:
+                    self.model.channels["one"].target.probe.side_effect = OSError("private-canary")
+                with self.guard.lock:
+                    self.model.check()
+                    workers = list(self.model.inspections.values())
+                for thread, _, _ in workers:
+                    thread.join(2)
+                    self.assertFalse(thread.is_alive())
+                self.assertEqual(route("one").get("connectionIssue"), "check" if failed else None)
+                self.assertEqual(route("one")["active"], not failed)
+                self.assertTrue(route("two")["active"])
+                self.assertNotIn(role, self.model.failures)
+                self.assertTrue(self.model.approval)
+                self.assertNotIn("private-canary", str(route("one")))
+                self.model.channels["one"].lease = Mock(closed=True)
+                self.model.channels["one"].interrupt()
+                self.assertEqual(route("one")["connectionIssue"], "link")
+                self.model.channels.clear()
+                self.assertNotIn("connectionIssue", route("one"))
 
     def test_obsolete_worker_refresh_cannot_affect_a_new_assignment(self):
         self.guard.runtime.role.return_value = {"Id": "id", "State": {"Running": True, "Pid": 7, "StartedAt": "now"}}

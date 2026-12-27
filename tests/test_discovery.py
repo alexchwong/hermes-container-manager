@@ -40,6 +40,21 @@ class DiscoveryTest(unittest.TestCase):
             self.assertIn("Hermes installation aaaaaaaaaaaa", result[0])
             self.assertNotIn("fixture", result[0])
 
+    def test_closed_route_guidance_follows_the_affected_role_only(self):
+        from hcm.discovery import current_findings
+        for role in ("cloud", "local"):
+            row = dict(role=role, active=False, listening=True, port=12345, connectionIssue="check")
+            status = {"checkedAt": 1, "localServers": [row]}
+            issue, = current_findings(status)
+            self.assertEqual(issue["target"], role)
+            self.assertIn("relaunch Hermes", issue["next"])
+            self.assertNotIn("12345", str(issue))
+            row.update(connectionIssue="link", role="local")
+            self.assertIn("LM Link", str(current_findings(status)))
+            row.pop("connectionIssue")
+            row.update(active=True)
+            self.assertEqual(current_findings(status), [])
+
     def test_activity_uses_only_verified_fields_and_orders_records(self):
         import json
         from hcm.discovery import diagnostic_report

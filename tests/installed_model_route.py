@@ -1283,8 +1283,9 @@ def cloud_routing(owner, identity):
         installed_assign(owner, dict.fromkeys(keys, "cloud"))
         assert set(managed_guard.private_record(MODEL_ROUTE)["pendingServers"]) == set(keys)
     with ExitStack() as processes:
-        for _, _, _, serving in instances:
-            processes.enter_context(serving())
+        first = processes.enter_context(ExitStack())
+        first.enter_context(instances[0][3]())
+        processes.enter_context(instances[1][3]())
         installed_assign(owner, dict.fromkeys(keys, "cloud"))
         approved = managed_guard.private_record(MODEL_ROUTE)
         activate_role(owner, "cloud")
@@ -1320,6 +1321,24 @@ assert b"PINE" in result.stdout
 """, profile, str(port), timeout=110)
             assert (root / "delivery").read_text().splitlines() == ["small:7b", "remote", "small:7b"]
         assert managed_guard.private_record(MODEL_ROUTE) == approved
+        def connections():
+            return {row["id"]: row for row in role_status(owner, "assignments")}
+        started = time.monotonic()
+        first.close()
+        proof_until(lambda: connections()[keys[0]].get("connectionIssue") == "check",
+                    "Missing closed Cloud route.", 15)
+        elapsed = time.monotonic() - started
+        processes.enter_context(instances[0][3]())
+        rows = connections()
+        assert rows[keys[0]]["listening"] and rows[keys[0]]["connectionIssue"] == "check"
+        assert not rows[keys[0]]["active"] and rows[keys[1]]["active"]
+        cloud = role_status(owner)
+        assert cloud["running"] and not cloud.get("launchFailure")
+        activate_role(owner, "cloud", endpoint="stop")
+        activate_role(owner, "cloud")
+        rows = connections()
+        assert all(rows[key]["active"] and not rows[key].get("connectionIssue") for key in keys)
+        print(f"PASS Cloud route closed in {elapsed:.3f}s, sibling stayed active, relaunch recovered both", flush=True)
         activate_role(owner, "cloud", endpoint="stop")
         installed_assign(owner, {keys[0]: "neither"})
         proof_until(lambda: role_status(owner)["providerState"] == "blocked", "Withdrawn profile stayed eligible.")
@@ -1612,6 +1631,89 @@ def confirmed_windows_keys(current, count, source):
     return keys
 
 
+def windows_delivery(owner, identity, ports, studio=None):
+    """Count only complete passes. Exercise every channel between observations."""
+    seen = set()
+    deadline = time.monotonic() + 75
+    while len(seen) < 3:
+        started = time.monotonic()
+        assert started < deadline, "Missing complete Windows checks"
+        rows = {row["port"]: row for row in role_status(owner, "assignments") if row["role"] == "local"}
+        elapsed = time.monotonic() - started
+        assert elapsed < 10 and rows.keys() == set(ports)
+        assert not any(row.get("connectionIssue") for row in rows.values()), "Responsive Windows route closed"
+        cycles = {row.get("checkPass") for row in rows.values()}
+        if len(cycles) != 1 or None in cycles or seen & cycles or not all(row["active"] for row in rows.values()):
+            time.sleep(.5)
+            continue
+        seen.update(cycles)
+        times = [rows[p]["checkMs"] for p in ports]
+        assert min(times) >= 0 and max(times) < 4000
+        print(f"Windows servers={len(ports)} pass={cycles.pop()} checks={times}ms last={max(times)}ms "
+              f"margin={4000-max(times)}ms status={elapsed:.3f}s", flush=True)
+        managed_runtime.run_engine("exec", identity, "/opt/hermes/.venv/bin/python", "-I", "-c", """
+from http.client import HTTPConnection
+import json, sys
+for port in sys.argv[2:]:
+    client = HTTPConnection("127.0.0.1", int(port), timeout=30)
+    studio = port == sys.argv[1]
+    data = ({"model": "approved", "messages": [{"role": "user", "content": "Windows server check"}]}
+            if studio else {"model": "same:7b", "input": "fixture"})
+    client.request("POST", "/v1/chat/completions" if studio else "/v1/embeddings",
+                   json.dumps(data), {"Content-Type": "application/json"})
+    reply = client.getresponse()
+    assert reply.status == 200, reply.status
+    result = json.load(reply)
+    if studio:
+        assert result["choices"][0]["message"]["content"] == "PINE"
+    else:
+        assert result["data"][0]["embedding"] == [0.5]
+    client.close()
+""", str(studio), *map(str, ports), timeout=100)
+
+
+def windows_concurrency(owner, identity, serving, ports, studio):
+    from installed_boundary import proof_until
+
+    def start():
+        proof_until(lambda: role_status(owner, "local")["actionReference"], "Local did not reconnect.", 90)
+        activate_role(owner, "local")
+
+    def measure(active):
+        start()
+        windows_delivery(owner, identity, active, studio)
+        started = time.monotonic()
+        activate_role(owner, "local", endpoint="stop")
+        elapsed = time.monotonic() - started
+        saved = managed_guard.private_record(MODEL_ROUTE)["servers"]
+        coverage = {s["authority"]["port"]: s["live"]["coverage"] for s in saved.values()}
+        print(f"Windows servers={len(active)} Stop={elapsed:.3f}s coverage={[coverage[p] for p in active]}", flush=True)
+        assert elapsed < 30 and coverage == dict.fromkeys(active, "complete")
+
+    studio_key, = managed_guard.private_record(MODEL_ROUTE)["servers"]
+    measure([studio])
+    token = [("Dedicated vendor API token: ", TOKEN)]
+    with serving("windows-llama-cpp", ports) as keys:
+        installed_assign(owner, dict.fromkeys(keys, "local"))
+        assert set(managed_guard.private_record(MODEL_ROUTE)["pendingServers"]) == set(keys)
+    with serving("windows-llama-cpp", ports) as restarted:
+        assert set(keys) == set(restarted)
+        installed_assign(owner, dict.fromkeys(keys, "local"), token)
+        measure([*ports, studio])
+        installed_assign(owner, {studio_key: "neither"})
+        measure(ports)
+        before = managed_guard.private_record(MODEL_ROUTE)["servers"]
+        drop, keep = keys
+        start()
+        installed_assign(owner, {drop: "neither", studio_key: "local"}, token, running="local")
+        saved = managed_guard.private_record(MODEL_ROUTE)
+        assert set(saved["servers"]) == {keep, studio_key} and saved["servers"][keep] == before[keep]
+        history = saved["windowsHistory"][str(before[drop]["authority"]["port"])]
+        assert history["complete"] and history["workers"] == before[drop]["live"]["workers"]
+        assert not (STATE / "pending-policy.json").exists()
+        print("PASS combined running review preserved the sibling and final Windows coverage", flush=True)
+
+
 def windows_servers(owner):
     """Only the disposable test driver controls fixture lifetimes, never the helper."""
     from contextlib import contextmanager
@@ -1663,6 +1765,7 @@ def windows_servers(owner):
     from hcm import cloud_boundary
     port = int(studio)
     binding(owner, "windows-lmstudio", port, start=False)
+    windows_concurrency(owner, roles["local"], serving, ports, port)
     withdraw_studio(owner)
     def recheck():
         result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code), ("Type recheck", "recheck")])

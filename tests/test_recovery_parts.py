@@ -63,6 +63,21 @@ class RecoveryParts(unittest.TestCase):
                                    lambda: nullcontext(["key"]), survivor=lambda key: None)
             self.assertEqual(live, [both])
 
+    def test_windows_delivery_requires_three_distinct_complete_passes(self):
+        def row(port, cycle):
+            return dict(port=port, role="local", active=True, checkPass=cycle, checkMs=port)
+        passes = [[row(1000, a), row(2000, b)] for a, b in ((1, 1), (2, 1), (2, 2), (2, 2), (3, 3))]
+        with (patch.object(driver, "role_status", side_effect=passes), patch.object(driver.time, "sleep"),
+              patch.object(driver.managed_runtime, "run_engine") as send, redirect_stdout(io.StringIO()) as output):
+            driver.windows_delivery(None, "local", [1000, 2000])
+            self.assertEqual(send.call_count, 3)
+            self.assertEqual(output.getvalue().count("margin=2000ms"), 3)
+        for failure in ({"connectionIssue": "check", "active": False}, {"checkMs": 4000}):
+            with (patch.object(driver, "role_status", return_value=[{**row(1000, 1), **failure}]),
+                  patch.object(driver.managed_runtime, "run_engine") as send, self.assertRaises(AssertionError)):
+                driver.windows_delivery(None, "local", [1000])
+            send.assert_not_called()
+
     def test_parent_exit_is_independent_of_a_surviving_workers_output_handle(self):
         from windows_server_moves import deliveries, stop_parent
 

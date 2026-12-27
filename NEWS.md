@@ -1,5 +1,8 @@
 # Development
 
+- A clean Windows shutdown preserves unrelated approvals when you withdraw one server and approve another together.
+- Cloud and Local identify closed server connections and explain how to reconnect.
+
 - Windows server moves check final workers. Pairing explains when to recheck, and slow checks leave other routes available.
 
 - Cloud warns about exposed Local servers and incomplete listener checks while keeping private network protection active.

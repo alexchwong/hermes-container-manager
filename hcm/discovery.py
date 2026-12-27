@@ -209,14 +209,20 @@ def current_findings(status):
         if key in status.get("networkFindings", []):
             add("cloud", cause, next_step)
     servers = status.get("localServers") or []
-    if any(row.get("pending") for row in servers):
-        add("local", "A server restart or renewed approval is outstanding.",
-            "Check the process and finish the assignment review. Changing models alone needs no reconnect.")
-    if any(not row.get("listening") and row.get("role") in ("cloud", "local") for row in servers):
-        add("local", "An assigned server is unavailable.", "Check server status and model availability before relaunch.")
-    if any(row.get("listening") and not row.get("active") and not row.get("pending")
-           and row.get("role") in ("cloud", "local") for row in servers):
-        add("local", "Server access is closed.", "Review changed approvals before relaunching a stopped gateway.")
+    for role in ("cloud", "local"):
+        if any(row.get("pending") and row.get("role") == role for row in servers):
+            add(role, "A server restart or renewed approval is outstanding.",
+                "Check the process and finish the assignment review. Changing models alone needs no reconnect.")
+        assigned = [row for row in servers if row.get("role") == role and not row.get("pending")]
+        if any(row.get("connectionIssue") == "link" for row in assigned):
+            add(role, "HCM could not verify LM Link.", "Disable LM Link, check the CLI and relaunch Hermes.")
+        if any(row.get("connectionIssue") == "check" for row in assigned):
+            add(role, "HCM could not verify a server connection.", "Check the server and pairing, then relaunch Hermes.")
+        other = [row for row in assigned if not row.get("connectionIssue")]
+        if any(not row.get("listening") for row in other):
+            add(role, "An assigned server is unavailable.", "Check server status and model availability before relaunch.")
+        if any(row.get("listening") and not row.get("active") for row in other):
+            add(role, "Server access is closed.", "Review changed approvals before relaunching a stopped gateway.")
     return issues
 
 
