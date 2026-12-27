@@ -226,12 +226,17 @@ def helper_server(value, fields=SERVER_FIELDS):
     return value
 
 
-def read_line(sock, seconds):
+def read_line(sock, seconds, *, deadline=None):
     """Read one answer. The helper sends nothing after a line until HCM continues."""
     sock.settimeout(seconds)
     data = bytearray()
     while not data.endswith(b"\n"):
         # One byte at a time only after an identity line, where the reply follows directly.
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            sock.settimeout(remaining)
         block = sock.recv(1)
         if not block or len(data) > HELPER_LINE:
             raise ConnectionError("The Windows helper closed the connection.")
@@ -352,7 +357,7 @@ class WindowsHelper:
             found = hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest()
             if not hmac.compare_digest(found, code[0]):
                 raise ModelRefused("Unknown certificate.")
-            sock.sendall(f"HCM Windows Helper 3 {code[1]}\n".encode("ascii"))
+            sock.sendall(f"HCM Windows Helper 4 {code[1]}\n".encode("ascii"))
             if read_line(sock, 5) != b"ready":
                 raise ModelRefused("Unexpected answer.")
             with self.lock:
@@ -420,11 +425,23 @@ class WindowsHelper:
                 self.active.discard(sock)
             self.drop(sock)
 
-    def report(self, ports=()):
+    def report(self, ports=(), *, deadline=None):
         """A fresh list of confirmed servers and of every listener on the given ports."""
-        with self.session() as sock:
-            send_all(sock, json.dumps({"operation": "list", "ports": sorted(ports)}).encode() + b"\n")
-            value = json.loads(read_line(sock, 20))
+        with self.session(4 if deadline is None else max(.001, deadline - time.monotonic())) as sock:
+            data = json.dumps({"operation": "list", "ports": sorted(ports)}).encode() + b"\n"
+            if deadline is None:
+                send_all(sock, data)
+            else:
+                sock.settimeout(max(.001, deadline - time.monotonic()))
+                sock.sendall(data)
+            value = json.loads(read_line(sock, 20, deadline=deadline))
+        if deadline is not None:
+            # Preserve valid positive rows even when another port is missing.
+            if not isinstance(value, dict) or not isinstance(value.get("bindings"), dict):
+                raise ModelRefused("Reopen and pair the Windows helper.")
+            return value
+        if isinstance(value, dict):
+            value.pop("principal", None)
         if (not isinstance(value, dict) or set(value) != {"servers", "bindings"} or not isinstance(value["servers"], list)
                 or not isinstance(value["bindings"], dict) or set(value["bindings"]) != {str(port) for port in ports}
                 or any(not isinstance(rows, list) or any(not isinstance(row, str) for row in rows) for rows in value["bindings"].values())):
@@ -506,8 +523,28 @@ class WindowsHelper:
             send_all(sock, json.dumps(request).encode() + b"\n")
             return json.loads(read_line(sock, seconds)) == {"disabled": True} and time.monotonic() < deadline
 
+    def compare_workers(self, workers):
+        """Read-only, on the paired transport, even when no server is listening."""
+        if len(workers) > 64:
+            raise ModelRefused("Review the recorded Windows worker set.")
+        deadline = time.monotonic() + 4
+        request = {"operation": "compare-workers", "previous": [
+            {"pid": pid, "started": start} for pid, start in workers]}
+        with self.session() as sock:
+            sock.settimeout(max(.001, deadline - time.monotonic()))
+            sock.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
+            reply = json.loads(read_line(sock, 4, deadline=deadline))
+        if (not isinstance(reply, dict) or set(reply) != {"principal", "boot", "survivor", "count"}
+                or type(reply["survivor"]) is not bool or type(reply["count"]) is not int
+                or reply["count"] != len(workers) or not isinstance(reply["principal"], str)
+                or not re.fullmatch(r"[^/\\]{1,64}/S-[0-9-]{3,180}", reply["principal"])
+                or not isinstance(reply["boot"], str) or not re.fullmatch("[1-9][0-9]{16,18}", reply["boot"])
+                or time.monotonic() >= deadline):
+            raise ModelRefused("Reopen and pair the updated Windows helper to check prior use.")
+        return reply
+
     def evidence(self, server, previous=()):
-        if server["source"] not in {"windows-ollama", "windows-llama-cpp"} or len(previous) > 64:
+        if server["source"] not in WINDOWS_SOURCES or len(previous) > 64:
             raise ModelRefused("Check the Windows server and worker set.")
         request = {"operation": "evidence", "server": server["id"], "pid": server["pid"], "started": server["started"],
                    "previous": [{"pid": pid, "started": start} for pid, start in previous]}
@@ -659,7 +696,8 @@ class WindowsVendorModel(VendorModel):
 class HelperControl:
     """Lets the owner's private root terminal use the connection that the service holds. Nobody else can."""
 
-    def __init__(self, path, helper, remember, forget):
+    def __init__(self, path, helper, remember, forget, settle=None):
+        self.settle = settle
         self.path, self.helper, self.remember, self.forget = path, helper, remember, forget
         self.path.unlink(missing_ok=True)
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -711,6 +749,9 @@ class HelperControl:
                 elif operation == "disable-cloud":
                     result = self.helper.disable_cloud(request["server"], request["deadline"])
                     client.sendall(json.dumps({"result": result}).encode() + b"\n")
+                    return
+                elif operation == "settle" and self.settle and not request:
+                    client.sendall(json.dumps({"result": self.settle()}).encode() + b"\n")
                     return
                 elif operation == "evidence":
                     result = self.helper.evidence(request["server"], request["previous"])

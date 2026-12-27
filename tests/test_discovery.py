@@ -57,7 +57,7 @@ class DiscoveryTest(unittest.TestCase):
             evidence = {"checkedAt": 50, "publication": {"status": "stale"}, "windowsHelper": {"problem": "upload"},
                         "environments": [{"environment": "cloud", "dispatch": [], "launchReason": secret,
                                           "privateServers": {"needApproval": 1, "closed": {"unknown": 1}}}],
-                        "networkFindings": ["unsupported", "firewall", "own", "exposure", secret],
+                        "networkFindings": ["unsupported", "firewall", "own", "exposure", "inspection", "limited", secret],
                         "localServers": [{"role": "local", "listening": False, "port": 12431, "pending": True}]}
             result = diagnostic_report(root, "Native Ubuntu", evidence)
             self.assertEqual([r["status"] for r in result["operations"]], ["unknown", *states[-2::-1]])
@@ -66,5 +66,7 @@ class DiscoveryTest(unittest.TestCase):
             for forbidden in ("private-canary", "12431", "127.0.0.1", "ss -", "/home/"):
                 self.assertNotIn(forbidden, json.dumps(result))
             self.assertIn("stalled", json.dumps(result))
+            self.assertIn("listener check was incomplete", json.dumps(result))
+            self.assertIn("Only the Windows gateway", json.dumps(result))
             self.assertEqual(diagnostic_report(root, "Native Ubuntu", {"incident": secret})["findings"][0]["target"],
                              "recovery")

@@ -65,7 +65,7 @@ class UserStartup(unittest.TestCase):
         self.assertFalse(os.path.lexists(target.link))
 
     def test_rejects_credentials_expansion_and_remote_or_unknown_options(self):
-        for extra in (["--api-key", "fixture-123456789"], ["--host", "0.0.0.0"], ["--agent"],
+        for extra in (["--models-preset", str(self.home / "missing.ini")], ["--api-key", "fixture-123456789"], ["--host", "0.0.0.0"], ["--agent"],
                       ["--alias", "hello\nExecStart=/bin/false"]):
             with self.subTest(extra=extra), self.assertRaises((ValueError, RuntimeError)):
                 self.target(self.args + extra)

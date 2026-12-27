@@ -7,6 +7,7 @@ import socket
 import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -61,55 +62,61 @@ class ExposureEvidenceTest(unittest.TestCase):
             self.assertEqual(apply.call_args.args[1], dict.fromkeys(candidates, "local"))
             self.assertEqual(service.assignment_steps(apply.call_args.args[1], candidates, {}, {}), {})
 
+    def running(self):
+        self.model.role, self.model.approval = "cloud", ("id", 2, "now")
+        self.model.guard.lock = threading.RLock()
+        self.model.observation_session = object()
+        self.helper.state.return_value = "connected"
+
+    def check(self, **kwargs):
+        self.model.recheck_exposure(**kwargs)
+        for worker in self.model.observers.values():
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+        self.assertIsNotNone(self.model.approval)
+        self.assertFalse(self.model.failures)
+        return self.model.exposure_notice or ""
+
     def test_paired_report_decides_without_a_probe(self):
-        self.helper.state.return_value = "connected"
+        self.running()
         for rows, exposed in (([], False), (["127.0.0.1"], False), (["::1", "127.0.0.1"], False),
-                              (["0.0.0.0"], True), (["127.0.0.1", "192.168.1.9"], True), (["::"], True)):
-            self.helper.report.return_value = {"servers": [], "bindings": {"1235": rows}}
+                              (["0.0.0.0"], True), (["127.0.0.1", "192.168.1.9"], True), (["::"], True), ([], False)):
+            self.helper.report.return_value = {"principal": SERVER["principal"], "servers": [], "bindings": {"1235": rows}}
             with self.subTest(rows=rows):
-                if exposed:
-                    with self.assertRaisesRegex(PermissionError, "127.0.0.1 only"):
-                        self.model.verify_exposure()
-                else:
-                    self.model.verify_exposure()
-        self.assertIsNone(self.model.exposure_notice)
+                notice = self.check(startup=True)
+                self.assertEqual("public address" in notice, exposed)
+                self.assertEqual(bool(notice), exposed)
         self.probe.assert_not_called()
 
-    def test_failed_paired_inspection_is_never_a_closed_helper(self):
-        self.helper.state.return_value = "connected"
-        for error in (HelperClosed("late"), ModelRefused("odd"), ConnectionError(), ValueError()):
-            self.helper.report.side_effect = error
-            with self.assertRaises((RuntimeError, OSError, ValueError)):
-                self.model.verify_exposure()
-        self.probe.assert_not_called()
-
-    def test_interrupted_report_stops_cloud_even_if_the_helper_has_since_closed(self):
-        self.model.role, self.model.approval = "cloud", ("id", 1, "now")
-        self.model.guard.lock = managed_guard.threading.RLock()
-        self.helper.state.return_value = "connected"
-
-        def interrupted(*args):
+    def test_invalid_or_interrupted_report_never_becomes_a_limited_negative(self):
+        self.running()
+        def interrupted(*args, **kwargs):
             self.helper.state.return_value = "waiting"
             raise ConnectionError()
-
-        self.helper.report.side_effect = interrupted
-        self.model.recheck_exposure()
-        self.assertIsNone(self.model.approval)
-        self.assertEqual(self.model.failures["cloud"], service.UNTESTED)
+        for error in (HelperClosed("late"), ModelRefused("odd"), ConnectionError(), ValueError(), interrupted):
+            self.helper.report.side_effect = error
+            self.assertIn("could not check", self.check())
         self.probe.assert_not_called()
 
-    def test_closed_or_unpaired_helper_is_probed_with_a_notice(self):
+    def test_first_and_repeat_limited_checks_use_running_container(self):
+        self.running()
         for state in ("closed", "waiting"):
+            self.model.observations.clear()
             self.helper.state.return_value = state
-            self.model.verify_exposure()
-            self.assertIn("another Windows address is not tested", self.model.exposure_notice)
-        self.probe.assert_called_with([1235], None)
-        self.helper.state.side_effect = ["connected", "waiting"]
-        self.helper.report.side_effect = HelperClosed("closed just now")
-        self.model.verify_exposure("container")
-        self.probe.assert_called_with([1235], "container")
+            self.probe.reset_mock()
+            self.assertFalse(self.check(startup=True))
+            self.probe.assert_not_called()
+            self.probe.return_value = ["refused"]
+            self.assertIn("another Windows address is not tested", self.check(limited=True))
+            self.probe.return_value = ["answered"]
+            self.assertIn("public address", self.check())
+            self.assertEqual([call.args[:2] for call in self.probe.call_args_list], [([1235], "id")] * 2)
+            self.probe.side_effect = TimeoutError
+            self.assertIn("could not check", self.check())
+            self.probe.side_effect = None
 
     def test_only_servers_reserved_for_local_are_checked(self):
+        self.running()
         for record, ports in (({"role": "local", "enabled": False}, []),
                               ({"role": "local", "enabled": True, "source": "lmstudio", "evidence": {}}, []),
                               ({"role": "local", "enabled": False, "withdrawnWindows": [1240]}, [1240])):
@@ -117,19 +124,69 @@ class ExposureEvidenceTest(unittest.TestCase):
             self.assertEqual(self.model.windows_targets(), ports)
         self.model.mode = None
         self.helper.state.return_value = "closed"
-        self.model.verify_exposure()
+        self.assertFalse(self.check())
         self.probe.assert_not_called()
 
-    def test_failure_while_running_stops_cloud(self):
-        self.model.role, self.model.approval = "cloud", ("id", 1, "now")
-        self.model.guard.lock = managed_guard.threading.RLock()
-        self.helper.state.return_value = "closed"
-        for error, text in ((PermissionError(service.EXPOSED), service.EXPOSED), (managed_runtime.RuntimeRefused("x"), service.UNTESTED)):
-            self.model.role, self.model.approval = "cloud", ("id", 1, "now")
-            self.probe.side_effect = error
-            self.model.recheck_exposure()
-            self.assertIsNone(self.model.approval)
-            self.assertEqual(self.model.failures["cloud"], text)
+    def test_ubuntu_listener_and_partial_windows_result_are_independent(self):
+        self.running()
+        with socket.socket() as sock:
+            sock.bind(("0.0.0.0", 0))
+            sock.listen()
+            port = sock.getsockname()[1]
+            self.reserve({"withdrawnWindows": [1235, 1236], "pendingServers": {
+                "a": {"role": "local", "source": "ollama", "port": port}}})
+            self.helper.report.return_value = {"principal": SERVER["principal"], "bindings": {"1235": ["::"]}}
+            notice = self.check()
+            for text in ("Windows", "Ubuntu", str(port), "1235", "could not check"):
+                self.assertIn(text, notice)
+        self.helper.report.return_value["bindings"] = {"1235": [], "1236": ["::1"]}
+        self.assertFalse(self.check())
+
+    def test_stalled_observation_never_blocks_stop_or_replaces_new_session(self):
+        self.running()
+        entered, finish = threading.Event(), threading.Event()
+        def delayed(*args, **kwargs):
+            entered.set()
+            finish.wait(3)
+            return {"principal": SERVER["principal"], "bindings": {"1235": ["::"]}}
+        self.helper.report.side_effect = delayed
+        self.model.recheck_exposure()
+        self.assertTrue(entered.wait(1))
+        try:
+            for _ in range(3):
+                self.model.recheck_exposure()
+            self.assertEqual(self.helper.report.call_count, 1)
+            with self.model.guard.lock:
+                self.model.close()
+                self.running()
+        finally:
+            finish.set()
+        self.model.observers["Windows"].join(2)
+        self.assertFalse(self.model.exposure_notice)
+
+    def test_progress_cannot_extend_the_helper_deadline(self):
+        from hcm.vendor_model import WindowsHelper
+        helper = WindowsHelper()
+        helper.code = ("a"*64, "b"*43)
+        ours, theirs = socket.socketpair()
+        helper.idle.append(ours)
+        with theirs:
+            def slow():
+                theirs.recv(4096)
+                for _ in range(12):
+                    try:
+                        theirs.sendall(b" ")
+                    except OSError:
+                        return
+                    time.sleep(.02)
+            worker = threading.Thread(target=slow)
+            worker.start()
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                helper.report([1235], deadline=started + .08)
+            self.assertLess(time.monotonic() - started, .2)
+            worker.join(1)
+        self.assertFalse(helper.active)
 
     def test_older_windows_approval_needs_the_new_helper(self):
         with self.assertRaisesRegex(PermissionError, "server assignments"):
@@ -151,6 +208,11 @@ class ExposureEvidenceTest(unittest.TestCase):
         with patch.object(cloud_boundary, "network_mode", return_value="mirrored"):
             following.resume_helper()
         following.helper.hold.assert_not_called()
+        managed_guard.durable_record(path, {"code": CODE})
+        following.mode = "nat"
+        following.resume_helper()
+        following.helper.hold.assert_not_called()
+        self.assertFalse(path.exists())
         self.model.forget_helper()
         self.assertFalse(path.exists())
 

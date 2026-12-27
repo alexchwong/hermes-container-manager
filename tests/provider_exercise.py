@@ -45,7 +45,7 @@ def require_complete(job):
         raise SystemExit("Unknown provider exercise")
     windows = job.startswith("windows-")
     if job in STUDIO:
-        required = {"provider_studio.py": ("check_startup_help", "check_idle"),
+        required = {"provider_studio.py": ("check_startup_help", "check_idle", "check_cloud_refusal"),
                     "installed_model_route.py": ("windows_route" if windows else "real_linux_route",),
                     "qualify_real_studio.py": ("create_token", "api", "verify_hcm_route")}
         if windows:
@@ -66,6 +66,14 @@ def require_complete(job):
             tree = ast.parse((directory / filename).read_text(encoding="utf-8"))
             implemented = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)
                            and any(isinstance(step, ast.Call) for step in ast.walk(node))}
+            if job in STUDIO and filename == ("windows_vendor_auth.py" if windows else "qualify_real_studio.py"):
+                modes = [ast.literal_eval(call.args[1]) for func in tree.body
+                         if isinstance(func, ast.FunctionDef) and func.name == "exercise"
+                         for call in ast.walk(func) if isinstance(call, ast.Call)
+                         and isinstance(call.func, ast.Name) and call.func.id == "check_cloud_refusal"
+                         and len(call.args) == 3 and ast.literal_eval(call.args[0]) == ("windows" if windows else "linux")]
+                if len(modes) != 2 or not any(x is True for x in modes) or not any(x is False for x in modes):
+                    raise ValueError("Missing Studio refusal mode")
             if set(names) - implemented:
                 raise ValueError("Missing exercise")
         except (OSError, ValueError, SyntaxError) as error:

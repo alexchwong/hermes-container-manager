@@ -1671,13 +1671,17 @@
       view.querySelector(".hc-role-cards");
     if (checkingDesktop || !current()) return;
     const role = evidence?.environments?.find(row => row.desktopConnected)?.environment;
-    if (!role) return;
+    const cloud = evidence?.environments?.find(row => row.environment === "cloud" && row.running);
+    if (!role && !cloud) return;
     checkingDesktop = true;
     try {
-      const session = await api("managed/desktop/" + role).catch(() => null);
-      if (!current() || !["closed", "failed"].includes(session?.status)) return;
+      const session = role && await api("managed/desktop/" + role).catch(() => null);
+      const closed = ["closed", "failed"].includes(session?.status);
+      if (!current() || (!closed && !cloud)) return;
       const fresh = await api(managedStatusRoute).catch(() => null);
-      if (current() && fresh?.environments?.some(row => row.environment === role && row.desktopConnected === false)) {
+      const nextCloud = fresh?.environments?.find(row => row.environment === "cloud");
+      if (current() && ((closed && fresh?.environments?.some(row => row.environment === role && row.desktopConnected === false)) ||
+          (cloud && nextCloud && (nextCloud.exposureNotice !== cloud.exposureNotice || !nextCloud.running || fresh.incident)))) {
         detailCache[managedStatusRoute] = fresh;
         render();
       }
@@ -2087,6 +2091,7 @@
           status(state, ready ? local ? "good" : "blue" : "warn")) +
         desc(local ? "External network off · Safe + read-only Library copy" : "External network on · Library access · No Safe access") +
         (record.launchFailure && !incident ? msg(record.launchFailure, "note") : "") +
+        (!local && record.exposureNotice ? desc(record.exposureNotice) : "") +
         (local && !incident && !record.paused && incompatibleService() ? serviceNotice() : "") +
         (local && !record.running && !record.launchReason?.includes("migration") && !serviceUpdateDecision(evidence) ?
           actions(btn("Go to Managed Hermes", () => managedUpdates(backToLaunch), "shield")) : "") +

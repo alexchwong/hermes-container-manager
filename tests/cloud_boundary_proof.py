@@ -567,26 +567,27 @@ def delivery(names, ports):
 
 
 def exposure(lab, boundary, runtime):
-    """The service's own test, from a recorded container before launch and from the running one."""
+    """The service's own test, from the verified running container."""
     from types import SimpleNamespace
     guard = SimpleNamespace(lock=threading.RLock(), runtime=runtime, expected={"network": lab.network})
     model = managed_service.RunningModel(guard)
     model.boundary, model.mode = boundary, "nat"
     managed_service.PYTHON, managed_runtime.IMAGE = lab.python, lab.image
-    cloud_boundary.windows_gateway = lambda: lab.address
+    cloud_boundary.windows_gateway = lambda **kwargs: lab.address
     before = len(lab.host.seen())
 
-    def test(ports, container=None):
+    def test(ports, container):
         try:
-            model.probe_exposure(ports, container)
-            return "closed"
-        except PermissionError:
-            return "open"
+            results = model.probe_exposure(ports, container, model.observation_session, time.monotonic() + 4)
+            assert len(results) == len(ports) and set(results) <= {"refused", "answered", "silent"}
+            return "open" if "answered" in results else "closed"
         except RuntimeError as error:
             return "failed: " + str(error)[:60]
 
     running = run("docker", "inspect", "-f", "{{.Id}}", "hcm-boundary-cloud")
-    for name, container in (("before launch", None), ("while Cloud runs", running)):
+    model.role, model.approval, model.observation_session = "cloud", (running, 2, "running"), object()
+    for name in ("first", "repeat"):
+        container = running
         run("iptables", "-I", "INPUT", "-p", "tcp", "--dport", "31674", "-j", "DROP")
         try:
             found = [test([CLOSED], container), test([PORT], container), test([CLOSED, 31674, PORT], container), test([31674], container)]
@@ -597,7 +598,7 @@ def exposure(lab, boundary, runtime):
            and not (managed_service.STATE / managed_service.CLOUD_SETUP).exists()
            and not run("docker", "ps", "-aq", "--filter", f"label={managed_service.SETUP_LABEL}"))
     managed_service.PYTHON = "/missing"
-    record("A test that cannot run is a failure", test([CLOSED]).startswith("failed") and test([CLOSED], running).startswith("failed"))
+    record("A test that cannot run is a failure", test([CLOSED], running).startswith("failed"))
 
 
 def setup_containers(lab):

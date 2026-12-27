@@ -123,6 +123,31 @@ class VendorRouteTest(unittest.TestCase):
                     LinuxVendorModel.studio(*args, approved=record)
             self.assertFalse(f.received.exists())
 
+    def test_ollama_setting_only_applies_to_local(self):
+        from hcm.managed_inference import NativeServer, WindowsNative
+        for cls, source in ((NativeServer, "ollama"), (WindowsNative, "windows-ollama")):
+            route = object.__new__(cls)
+            route.launch_identity = lambda: "checked"
+            route.authority = dict(source=source, role="cloud", launch="checked")
+            seen = []
+            def listing(path, *args, **kwargs):
+                seen.append(path)
+                return replies[path]
+            route.listing = listing
+            for version in ("0.40.26", "0.41.0"):
+                replies = {"/api/version": {"version": version}, "/api/tags": {"models": []}}
+                route.authority["role"] = "cloud"
+                seen.clear()
+                self.assertIsNone(route.permitted_models())
+                self.assertNotIn("/api/status", seen)
+                route.authority["role"] = "local"
+                replies["/api/status"] = {"cloud": {"disabled": True}}
+                self.assertEqual(route.permitted_models(), set())
+                for changed in ({}, {"cloud": {"disabled": False}}, {"cloud": {"disabled": 1}}):
+                    replies["/api/status"] = changed
+                    with self.assertRaises(ModelRefused):
+                        route.permitted_models()
+
     def test_ollama_requires_disabled_status_and_local_inventory(self):
         from hcm.vendor_model import local_ollama_models
         status = {"cloud": {"disabled": True}}

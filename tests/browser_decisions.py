@@ -1032,6 +1032,16 @@ def check_session_controls():
                     page.goto("http://" + server.authority + "/#" + server.token)
                     expect(button("Stop Cloud Hermes")).to_be_visible()
                     expect(button("Restart Cloud Hermes")).to_have_count(0)
+                    if width == 1340:
+                        for notice in ("<b>Local server exposed</b>", "HCM could not check Windows", ""):
+                            cloud["exposureNotice"] = notice
+                            page.evaluate("window.dispatchEvent(new Event('focus'))")
+                            card = page.locator(".hc-role-cloud")
+                            if notice:
+                                expect(card).to_contain_text(notice)
+                            else:
+                                expect(card).not_to_contain_text("could not check Windows")
+                            expect(button("Stop Cloud Hermes")).to_be_enabled()
                     calls.clear()
                     button("Stop Cloud Hermes").press("Enter")
                     expect(button("Cancel")).to_be_focused()

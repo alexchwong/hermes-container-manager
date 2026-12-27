@@ -119,6 +119,44 @@ class Selection(unittest.TestCase):
             download.assert_called_once()
             invoke.assert_not_called()
 
+    def test_responsive_studio_refusal_on_both_hosts(self):
+        from provider_studio import check_cloud_refusal
+        from subprocess import CompletedProcess, TimeoutExpired
+        for host in ("windows", "linux"):
+            for auth in (False, True):
+                api = Mock(return_value=(401 if auth else 200, {}))
+                def reply(verdict):
+                    output = json.dumps([["127.0.0.1", 1234, verdict]]) if host == "windows" else verdict
+                    return CompletedProcess([], 0, stdout=output)
+                with patch.object(os, "name", "nt" if host == "windows" else "posix"), \
+                        patch("subprocess.run") as run:
+                    run.return_value = reply("other")
+                    check_cloud_refusal(host, auth, api)
+                    self.assertEqual(api.call_count, 2)
+                    for wrong in ("silent", "ollama", "llama.cpp"):
+                        run.return_value = reply(wrong)
+                        with self.assertRaises(AssertionError):
+                            check_cloud_refusal(host, auth, api)
+                    run.side_effect = TimeoutExpired("check", 1)
+                    with self.assertRaises(TimeoutExpired):
+                        check_cloud_refusal(host, auth, api)
+                    with self.assertRaises(AssertionError):
+                        check_cloud_refusal(host, None, api)
+
+    def test_each_studio_driver_requires_both_checks(self):
+        read = Path.read_text
+        for job, filename in (("linux-studio", "qualify_real_studio.py"),
+                              ("windows-studio-wsl", "windows_vendor_auth.py")):
+            for mode in ("True", "False"):
+                def omitted(path, **kwargs):
+                    text = read(path, **kwargs)
+                    if path.name == filename:
+                        return "\n".join(line for line in text.splitlines()
+                                         if not ("check_cloud_refusal(" in line and mode in line))
+                    return text
+                with patch.object(Path, "read_text", omitted), self.assertRaises(SystemExit):
+                    providers.require_complete(job)
+
     def test_graph_contract(self):
         import yaml
 

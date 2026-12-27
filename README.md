@@ -135,7 +135,7 @@ On Ubuntu, bind each LM Studio server to a different port on 127.0.0.1. In **Man
 
 For Ubuntu Ollama or llama.cpp, choose **Local**, **Cloud** or **Neither**. Cloud keeps internet access. Moving a server between environments takes two reviews. After access closes, stop the server and its workers, restart it yourself and review again. HCM checks that the previous processes have exited.
 
-Use Ollama 0.40.26 on loopback with local GGUF models. For a manual launch set `OLLAMA_KV_CACHE_DISK_SIZE=0` before `ollama serve`. If you approve disabling Ollama cloud access for Local, the change to `~/.ollama/server.json` affects the whole serving account. HCM saves the previous settings privately. Withdrawal or an interrupted review leaves the change in place. Restart Ollama and review again. For llama.cpp, give `llama-server` an absolute local model path or use `--offline --models-dir` with a local directory.
+Use Ollama on loopback with local GGUF models. Local needs the running server to report that cloud access is disabled. HCM checks this again during use. Cloud assignments leave that setting alone. Compatibility depends on the running API and process checks. For a manual launch set `OLLAMA_KV_CACHE_DISK_SIZE=0` before `ollama serve`. If you approve disabling Ollama cloud access for Local, the change to `~/.ollama/server.json` affects the whole serving account. HCM saves the previous settings privately. Withdrawal or an interrupted review leaves the change in place. Restart Ollama and review again. For llama.cpp, give `llama-server` an absolute local model path or use `--offline --models-dir` with a local directory for on-demand loading. Presets and forced preload are unsupported. A single model may load into memory at startup.
 
 **Check the context window in the server app.** Automatic detection can miss the actual window. Hermes may use a fallback and normally requires at least 64,000 tokens for a custom route. Set a compatible context budget in Hermes. If the server cannot support it, choose a different model or change the serving window in the inference app. HCM blocks native metadata requests and per-request Ollama overrides such as `options.num_ctx`.
 
@@ -239,7 +239,15 @@ Cloud Hermes and every tool it runs can reach public internet addresses only. HC
 
 HCM opens a server only while it is in Cloud's settings, approved and answers as Ollama or llama.cpp. It asks for the server's front page every five seconds, without a key or chat data. A stopped server closes within 15 seconds. **Providers** says why a server is closed. That never stops Cloud. Ubuntu's own network address stops Cloud from launching, with the repair.
 
-On Windows, a port used by a server assigned to Local Hermes stays closed to Cloud at every address, even while Local is stopped. Give the two servers different ports.
+**Local server warnings.** HCM checks reserved Local ports on Ubuntu and Windows at Cloud launch and every five seconds while Cloud runs. If a server listens beyond loopback, other devices may reach it. Turn off network serving in the model application, then check again. A failed inspection means the result is uncertain. Check the application and reconnect the helper. Cloud can start and keep running in either case. These warnings grant no access. Loss of private network protection still stops Cloud.
+
+With a paired helper HCM inspects Windows listeners, including those behind a firewall. Otherwise the first and subsequent limited checks run inside Cloud against the Windows gateway only. Cloud activity can affect all of these readings. A firewall can hide a listener. Pair the helper for a full check. If this PC has a public address, Cloud may also be able to reach this server.
+
+**Reserved ports.** A private route through the Windows gateway cannot use a port reserved for Local on either host, even while Local is stopped. This includes destinations beyond the gateway. Direct routes still require approval and product verification. Use a different port when in doubt.
+
+After a Windows withdrawal, stop the server and its workers. Stop both Hermes environments, reopen the updated helper on the same Windows PC under the same login and pair it again. Type `recheck` when offered. Incomplete records can require recording this boot, choosing **Restart** in Windows and repeating the check. Restarting WSL alone is insufficient. If identity or exit remains uncertain, the reservation stays. A cleared reservation restores no grant. Restarting alone cannot establish private cache separation. Keep persistent caches isolated or disabled.
+
+**After a reboot**, HCM checks the stopped deployment against its previous session record. Relaunch manually after a clean check. If the session or protection cannot be accounted for, keep both environments stopped and review the incident in Managed Hermes. Preserve the protected records. After an assignment record changes, use the updated service for recovery and avoid downgrading.
 
 Limits:
 
@@ -247,7 +255,7 @@ Limits:
 - Port forwarding in Windows can offer a Local server under another port. HCM does not detect that. Do not forward ports to a server assigned to Local.
 - If the program behind an approved address changes, Cloud may reach the new one for up to 15 seconds.
 - Private servers that use only HTTPS, or are neither Ollama nor llama.cpp, are not supported.
-- With WSL, a server on another computer is refused if it uses a port reserved for Local.
+- With WSL, gateway routes to another computer also respect Local port reservations.
 - The WSL gateway address can change after a restart. It then needs a new setting and a new approval.
 - Cloud needs direct internet access. A web proxy on a private address is blocked.
 - A private service that uses public addresses, as on some company networks, looks like the internet.

@@ -84,21 +84,26 @@ class MaintenanceTest(unittest.TestCase):
         self.enterContext(patch.object(service.cloud_boundary, "verify_stored"))
         receipt = self.state / service.SESSION_RECORD
         for case in ("cloud", "local", "paused", "wrong-process", "changed-grant", "changed-boot",
-                     "failed-stop", "missing-table", "pending", "other-running"):
+                     "failed-stop", "missing-table", "pending", "other-running", "prior-cloud", "prior-local", "prior-restarted", "prior-protection"):
             with self.subTest(case=case):
-                role = "local" if case == "local" else "cloud"
+                role = "local" if case in ("local", "prior-local") else "cloud"
                 active = guard.Guard(Mock(owner=1000), self.state, [])
                 identity = self.boundary["roles"][role]
                 original = service.session_evidence(active, role, (identity, 22, "start"))
                 if case == "changed-boot":
                     original["boot"] = "old"
+                prior = case.startswith("prior-")
+                if prior:
+                    original["boot"] = "11111111-2222-3333-4444-555555555555"
+                if case == "prior-protection":
+                    original["protection"] = "changed"
                 guard.durable_record(receipt, original)
                 if case == "changed-grant":
                     guard.durable_record(route, {"enabled": False})
                 pending = self.state / "pending-folder.json"
                 if case == "pending":
                     pending.touch()
-                live = {identity, active.worker}
+                live = set() if prior else {identity, active.worker}
                 if case == "other-running":
                     live.add(self.boundary["roles"]["local"])
 
@@ -106,7 +111,8 @@ class MaintenanceTest(unittest.TestCase):
                     if name == guard.engine.COPIER:
                         name = active.worker
                     return {"Id": name, "State": {"Running": name in live, "Paused": case == "paused",
-                            "Restarting": False, "Pid": 23 if case == "wrong-process" else 22, "StartedAt": "start"}}
+                            "Restarting": False, "Pid": 0 if prior else 23 if case == "wrong-process" else 22,
+                            "StartedAt": "new" if case == "prior-restarted" else "start"}}
 
                 def stop(ids):
                     self.assertEqual(set(ids), set(self.boundary["roles"].values()) | {active.worker})
@@ -117,7 +123,7 @@ class MaintenanceTest(unittest.TestCase):
 
                 with patch.object(guard.engine, "inspect", side_effect=inspect), patch.object(guard, "halt", side_effect=stop):
                     service.recover_session(active, {} if case == "missing-table" else {"saved": [3]})
-                failed = case not in ("cloud", "local")
+                failed = case not in ("cloud", "local", "prior-cloud", "prior-local")
                 self.assertEqual(failed, active.blocked)
                 self.assertEqual(failed, receipt.exists())
                 self.assertEqual(failed, active.incident.exists())

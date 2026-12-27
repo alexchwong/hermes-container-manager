@@ -1109,6 +1109,8 @@ def exercise_ollama(owner, roles, port, serving, timeout=8, verify_worker=None):
         with serving() as restarted:
             assert list(restarted) == [key]
             installed_assign(owner, {key: role})
+            if role == "cloud":
+                assert port not in managed_guard.private_record(MODEL_ROUTE).get("withdrawnWindows", [])
             activate_role(owner, role)
             managed_runtime.run_engine("exec", roles[role], "/opt/hermes/.venv/bin/python", "-I", "-c", """
 from http.client import HTTPConnection
@@ -1141,6 +1143,40 @@ assert (call("remote")[0] == 200) == (sys.argv[2] == "cloud")
                 print(f"PASS active {role} assignment cancelled without disruption and applied with verified stop", flush=True)
             assert not managed_guard.private_record(MODEL_ROUTE)["enabled"]
     print("PASS installed Ollama restart, Local alias refusal, Cloud delivery and withdrawal", flush=True)
+
+
+def ubuntu_listener_warnings(owner, identity):
+    """Reserve a real Local port, then replace the stopped listener without granting it."""
+    import socket
+    from installed_boundary import proof_until
+    key, port, _, serving = ollama_fixture(owner, "reserved-local")
+    with serving():
+        installed_assign(owner, {key: "local"})
+    prior = managed_guard.private_record(MODEL_ROUTE)
+    assert key in prior["pendingServers"]
+    with socket.socket() as wildcard:
+        wildcard.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        wildcard.bind(("0.0.0.0", port))
+        wildcard.listen()
+        activate_role(owner, "cloud")
+        started = managed_runtime.inspect("container", identity)["State"]["StartedAt"]
+        def warned():
+            row = role_status(owner)
+            assert row["running"] and not row.get("launchFailure")
+            return "Ubuntu" in (row.get("exposureNotice") or "")
+        assert warned()
+    proof_until(lambda: not warned(), "Stale Ubuntu warning after repair.")
+    with socket.socket(socket.AF_INET6) as wildcard:
+        wildcard.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        wildcard.bind(("::", port))
+        wildcard.listen()
+        proof_until(warned, "Missing IPv6 warning.")
+    proof_until(lambda: not warned(), "IPv6 warning did not clear.")
+    assert started == managed_runtime.inspect("container", identity)["State"]["StartedAt"]
+    assert managed_guard.private_record(MODEL_ROUTE) == prior
+    activate_role(owner, "cloud", endpoint="stop")
+    installed_assign(owner, {key: "neither"})
+    print("PASS installed Ubuntu exposure and repair without stopping Cloud or changing grants", flush=True)
 
 
 def cloud_routing(owner, identity):
@@ -1461,6 +1497,7 @@ def main():
         move_ollama(owner, roles)
         llama_servers(owner, roles["local"])
     if part in ("--cloud-routing", "--recovery"):
+        ubuntu_listener_warnings(owner, roles["cloud"])
         cloud_routing(owner, roles["cloud"])
     if part in ("--assignment-recovery", "--recovery"):
         assignment_recovery(owner, roles["local"])
@@ -1519,6 +1556,13 @@ def windows_servers(owner):
     exercise_ollama(owner, roles, port, lambda: serving("windows-ollama", [port]), timeout=30)
     ports = [int(single), int(router)]
     exercise_llama(owner, roles["local"], ports, lambda **_: serving("windows-llama-cpp", ports), timeout=30)
+    before = managed_guard.private_record(MODEL_ROUTE)
+    assert set(ports) <= set(before["withdrawnWindows"])
+    result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code), ("Type recheck", "recheck")])
+    assert result == 0 and "Type recheck" in output
+    after = managed_guard.private_record(MODEL_ROUTE)
+    assert not set(ports).intersection(after.get("withdrawnWindows", []))
+    assert not after["servers"] and not after["enabled"]
     assert not (STATE / "incident.json").exists()
 
 

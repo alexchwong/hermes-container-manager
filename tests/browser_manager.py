@@ -1545,6 +1545,17 @@ def windows_helper(t):
     t.focus()
     t.see("another Windows address is not tested")
     t.see("Windows helper connected")
+    cloud.update(running=True, stopReference=REF)
+    t.focus()
+    for notice in ("<b>Local server exposed</b>", "HCM could not check Windows", ""):
+        cloud["exposureNotice"] = notice
+        if notice:
+            expect(t.page.locator("body")).to_contain_text(notice, timeout=8000)
+        else:
+            expect(t.page.locator("body")).not_to_contain_text("could not check Windows", timeout=8000)
+        expect(t.button("Stop Cloud Hermes")).to_be_enabled()
+        expect(t.page.locator("dialog[open]")).to_have_count(0)
+    cloud.update(running=False, stopReference=None)
     key = "hcm-" + "f" * 16
     t.status.update(serverReview=REF, localServers=[
         dict(id=key, port=1234, product="LM Studio", windows=True, role="neither", listening=True)])

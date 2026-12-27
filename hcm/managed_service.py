@@ -6,6 +6,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 import fcntl
 from getpass import getpass, GetPassWarning
 import hashlib
+import ipaddress
 from pathlib import Path, PureWindowsPath
 import json
 import os
@@ -28,7 +29,7 @@ import warnings
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hcm import managed_profiles, managed_inference, managed_backup, managed_files, managed_runtime, managed_guard, managed_desktop, protected_engine
-from hcm import cloud_boundary, managed_folders
+from hcm import cloud_boundary, managed_folders, model_channel
 from hcm.publication import descriptor, exchange, mount_identity
 from hcm.store_files import CloudImports, DIRECTORY
 from hcm.vendor_model import HelperClient, HelperClosed, HelperControl, ModelTokenRefused, TOKEN_REFUSED_EXIT, WindowsHelper
@@ -457,13 +458,22 @@ def used_ports(record, retaining=()):
     if history:
         found["priorWorkers"] = history
     windows = set(record.get("withdrawnWindows", []))
+    proof = dict(record.get("windowsHistory", {}))
     ubuntu = [item for item in record.get("withdrawnUbuntu", []) if reserved_ports({"withdrawnUbuntu": [item]})]
     if record.get("version") == 2:
-        for item in record["servers"].values():
-            if item["authority"]["role"] != "local":
+        for key, item in record["servers"].items():
+            if key in retaining or item["authority"]["role"] != "local":
                 continue
             if item["authority"]["source"].startswith("windows-"):
-                windows.add(item["authority"]["port"])
+                auth, live = item["authority"], item["live"]
+                port = auth["port"]
+                entry = {"principal": auth["principal"], "workers": live.get("workers", [])}
+                if port not in windows:
+                    proof[str(port)] = entry
+                elif proof.get(str(port)) != entry:
+                    # Never replace older unknown use with a newer, narrower worker list.
+                    proof[str(port)] = {"principal": proof.get(str(port), {}).get("principal"), "workers": []}
+                windows.add(port)
                 continue
             live = item["live"]
             ubuntu.append([item["authority"]["port"], live["boot"], live["pid"], live["start"]])
@@ -473,6 +483,8 @@ def used_ports(record, retaining=()):
             windows.add(evidence.get("nativePort", 1234))
         elif evidence.keys() >= {"port", "boot", "pid", "start"}:
             ubuntu.append([evidence[name] for name in ("port", "boot", "pid", "start")])
+    if proof:
+        found["windowsHistory"] = proof
     if windows:
         found["withdrawnWindows"] = sorted(windows)
     if ubuntu:
@@ -4416,7 +4428,7 @@ def review_cloud_provider(runtime):
 
 def checked_assignments(record, owner):
     required = {"version", "role", "enabled", "servers", "revision"}
-    optional = {"priorWorkers", "pendingServers", "cloudServers", "cloudPorts", "withdrawnWindows", "withdrawnUbuntu"}
+    optional = {"priorWorkers", "pendingServers", "cloudServers", "cloudPorts", "withdrawnWindows", "withdrawnUbuntu", "windowsHistory"}
     if (not required <= record.keys() <= required | optional or type(record["version"]) is not int
             or record["version"] != 2 or record["role"] != "local"):
         raise PermissionError("Review the current server assignments before launching.")
@@ -4424,6 +4436,16 @@ def checked_assignments(record, owner):
     if (not isinstance(servers, dict) or record["enabled"] is not bool(servers)
             or not re.fullmatch("[0-9a-f]{16}", record["revision"])):
         raise PermissionError("Review the saved server assignments in recovery.")
+    for port, entry in record.get("windowsHistory", {}).items():
+        workers = entry.get("workers")
+        if (not port.isdecimal() or str(int(port)) != port or int(port) not in record.get("withdrawnWindows", ())
+                or not 0 < int(port) < 65536 or set(entry) - {"principal", "workers", "boot"}
+                or not isinstance(workers, list) or len(workers) > 64
+                or any(type(pid) is not int or pid < 2 or not re.fullmatch("[0-9]{1,20}", start)
+                       for pid, start in workers)
+                or (workers or "boot" in entry) and not entry.get("principal")
+                or "boot" in entry and (workers or not re.fullmatch("[1-9][0-9]{16,18}", entry["boot"]))):
+            raise PermissionError("Review the protected Windows withdrawal record before continuing.")
     ports = set()
     for key, item in servers.items():
         authority, live = item["authority"], item["live"]
@@ -4437,7 +4459,7 @@ def checked_assignments(record, owner):
                 raise PermissionError("Review the Windows launch settings.")
         if (set(item) != {"authority", "authenticated", "secret", "live"} or set(authority) != fields
                 or set(live) != ({"pid", "start"} if windows else {"boot", "pid", "start"}) | (
-                    set() if source in STUDIOS or "workers" not in live else {"workers"})
+                    set() if (not windows and source in STUDIOS) or "workers" not in live else {"workers"})
                 or type(live["pid"]) is not int or live["pid"] < 2 or not re.fullmatch("[0-9]+", live["start"])):
             raise PermissionError("The saved assignment is incomplete. Review recovery.")
         if "workers" in live:
@@ -4699,6 +4721,15 @@ def restart_proven(previous, candidate, helper=None):
             and all(managed_inference.process_start(pid) != start for pid, start in previous["processes"]))
 
 
+def release_windows_port(record, port):
+    record["withdrawnWindows"].remove(port)
+    if not record["withdrawnWindows"]:
+        del record["withdrawnWindows"]
+    record.get("windowsHistory", {}).pop(str(port), None)
+    if not record.get("windowsHistory"):
+        record.pop("windowsHistory", None)
+
+
 def assignment_history(old, servers, pending, changes, candidates):
     """Do not infer worker exit from a new address, binary, helper or listener."""
     history = used_ports(old, retaining=servers.keys() | (old.get("pendingServers", {}).keys() & pending.keys()))
@@ -4706,6 +4737,13 @@ def assignment_history(old, servers, pending, changes, candidates):
         if key not in servers or servers[key]["authority"]["source"] in STUDIOS:
             continue
         candidate = candidates[key]
+        step = old.get("pendingServers", {}).get(key)
+        if step and "principal" in step and role == step["role"]:
+            # assignment_steps already verified every worker in this exact move.
+            prior = history.get("windowsHistory", {}).get(str(step["port"]))
+            if (prior and prior["principal"] == step["principal"] and prior["workers"]
+                    and all(pair in step["processes"] for pair in prior["workers"])):
+                release_windows_port(history, step["port"])
         retained = []
         for prior_role, host, workers in history.get("priorWorkers", []):
             if (host == "windows") != ("server" in candidate) or prior_role == role:
@@ -5077,11 +5115,48 @@ def select_model(reference, role=None, source=None, *, recover_writer=False):
 
 
 PYTHON = "/opt/hermes/.venv/bin/python"
-EXPOSED = ("A Windows model server reserved for Local Hermes is open beyond this computer's 127.0.0.1, so Cloud was not allowed to run. "
-           "In that application, turn off network access so that it listens on 127.0.0.1 only, then check again.")
-UNTESTED = "HCM could not check whether a Windows model server reserved for Local is open to the network. Cloud stays stopped. Check again."
-EXPOSURE_NOTICE = ("The Windows helper is closed, so HCM tested Local's Windows servers from Cloud's network only. A firewall can hide an "
-                   "open server, and a server opened only to another Windows address is not tested. Open the helper for a full check.")
+EXPOSURE_NOTICE = ("Only the Windows gateway was tested. A firewall can hide a listener and a server on "
+                   "another Windows address is not tested. Cloud activity can affect the first and later checks. "
+                   "Open and pair the Windows helper for a full check.")
+
+
+def exposure_targets(record):
+    targets = {"Windows": set(record.get("withdrawnWindows", ())), "Ubuntu": set()}
+    for row in record.get("withdrawnUbuntu", ()):
+        targets["Ubuntu"].update(reserved_ports({"withdrawnUbuntu": [row]}))
+    entries = [item["authority"] for item in record.get("servers", {}).values()]
+    entries.extend(record.get("pendingServers", {}).values())
+    if record.get("enabled") and record.get("version") != 2 and record["role"] == "local":
+        evidence = record["evidence"]
+        entries.append({**record, "port": evidence.get("nativePort", evidence.get("port", 1234))})
+    for row in entries:
+        if row["role"] == "local":
+            targets["Windows" if row["source"].startswith("windows-") else "Ubuntu"].add(row["port"])
+    return {host: sorted(ports) for host, ports in targets.items() if ports}
+
+
+def ubuntu_exposure(ports, deadline):
+    exposed, incomplete = set(), False
+    for family in ("tcp", "tcp6"):
+        try:
+            for address, _ in model_channel.listeners(Path("/proc/self/net") / family):
+                if time.monotonic() >= deadline:
+                    return exposed, True
+                raw, label = address.split(":")
+                port = int(label, 16)
+                if port not in ports:
+                    continue
+                packed = bytes.fromhex(raw)
+                if sys.byteorder == "little":
+                    packed = b"".join(packed[i:i+4][::-1] for i in range(0, len(packed), 4))
+                ip = ipaddress.ip_address(packed)
+                if not (getattr(ip, "ipv4_mapped", None) or ip).is_loopback:
+                    exposed.add(port)
+        except FileNotFoundError:
+            incomplete |= family != "tcp6" or Path("/proc/net/if_inet6").exists()
+        except (OSError, ValueError):
+            incomplete = True
+    return exposed, incomplete
 
 
 SYSTEM_PROVIDERS = {"ollama.service": "ollama", "llama-server.service": "llama.cpp"}
@@ -5341,6 +5416,16 @@ def pair_helper(operation):
     if state != "connected":
         protected_engine.refuse("helper-timeout")
     print("The Windows helper is connected.", flush=True)
+    if MODEL_ROUTE.exists() and managed_guard.private_record(MODEL_ROUTE).get("withdrawnWindows"):
+        print("Recheck withdrawn Windows ports while both environments are stopped. "
+              "Incomplete history requires a full Windows restart after recording this boot.")
+        if input("Type recheck to record this PC and check prior use: ").strip() == "recheck":
+            remaining = helper.simple("settle")
+            if remaining:
+                print("Still reserved:", *remaining, "Stop prior workers or restart Windows, then reopen and pair "
+                      "the updated helper on this PC to recheck. Otherwise use another port.")
+            else:
+                print("Prior Windows use ended. No access was granted.")
     for server in helper.report()["servers"]:
         print(f"  {server['source'].removeprefix('windows-')} · 127.0.0.1:{server['port']} · {server['path']}")
 
@@ -5354,25 +5439,30 @@ except OSError: print("closed")
 """
 
 
-def ask_probe(arguments, targets, admit):
+def ask_probe(arguments, targets, admit, deadline):
     """Run the exposure test in an existing container and admit its held source ports. Anything unusual is a failure."""
     process = subprocess.Popen([managed_runtime.DOCKER, "--host", "unix:///run/docker.sock", *arguments],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=managed_runtime.ENGINE_ENV)
-    timer = threading.Timer(12, process.kill)
+    timer = threading.Timer(max(0, deadline - time.monotonic()), process.kill)
     timer.start()
     try:
         source, ports = json.loads(process.stdout.readline(4096))
-        if len(ports) != len(targets):
+        if (not isinstance(ports, list) or len(ports) != len(targets) or len(set(ports)) != len(ports)
+                or time.monotonic() >= deadline):
             raise ValueError
         with admit([(source, port, *target) for port, target in zip(ports, targets)]):
+            if time.monotonic() >= deadline:
+                raise TimeoutError
             process.stdin.write(b"go\n")
             process.stdin.flush()
             found = json.loads(process.stdout.readline(4096))
-        if process.wait(timeout=5) or len(found) != len(targets) or not set(found) <= {"answered", "refused", "silent"}:
+        if not isinstance(found, list):
             raise ValueError
+        if process.wait(timeout=max(.001, deadline - time.monotonic())):
+            found.append("failed")
         return found
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
-        raise managed_runtime.RuntimeRefused(UNTESTED) from error
+        raise managed_runtime.RuntimeRefused("Incomplete Windows gateway check.") from error
     finally:
         timer.cancel()
         process.kill()
@@ -5419,6 +5509,28 @@ def retire_session():
     sync_state()
 
 
+def verify_previous_boot(guard, receipt):
+    """Only an unchanged, already stopped deployment can retire an earlier receipt."""
+    role = receipt["role"]
+    identity = guard.expected["roles"][role]
+    table = managed_guard.private_record(STATE / CLOUD_TABLE) if role == "cloud" else None
+    if (set(receipt) != {"role", "id", "pid", "started", "process", "boot", "copier", "boundary", "grants", "protection"}
+            or not re.fullmatch("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", receipt["boot"])
+            or type(receipt["pid"]) is not int or receipt["pid"] <= 1
+            or not re.fullmatch("[0-9]+", receipt["process"]) or not receipt["started"]
+            or receipt["id"] != identity or guard.worker != receipt["copier"]
+            or managed_guard.reference(guard.expected) != receipt["boundary"]
+            or managed_guard.reference(table) != receipt["protection"]
+            or guard.incident.exists() or pending_maintenance()):
+        raise PermissionError("Review the previous boot and protected session before relaunching.")
+    for name in [*guard.expected["roles"].values(), *([guard.worker] if guard.worker else [])]:
+        item = managed_runtime.inspect("container", name)
+        state = item["State"]
+        if (item["Id"] != name or state["Pid"] != 0 or state["Running"] or state["Paused"] or state["Restarting"]
+                or name == identity and state["StartedAt"] != receipt["started"]):
+            raise PermissionError("Review the previous session and writers before relaunching.")
+
+
 def recover_session(guard, stored):
     """Before opening the broker, stop each survivor and compare evidence on both sides of the stop."""
     path = STATE / SESSION_RECORD
@@ -5441,7 +5553,10 @@ def recover_session(guard, stored):
                 approval = (identity, state["Pid"], state["StartedAt"])
                 if session_evidence(guard, role, approval) != receipt:
                     raise PermissionError("The surviving gateway is unverified.")
-        if running != [receipt["role"]]:
+        previous_boot = receipt["boot"] != managed_inference.BOOT_ID
+        if previous_boot:
+            verify_previous_boot(guard, receipt)
+        elif running != [receipt["role"]]:
             raise PermissionError("The recorded session no longer matches the running gateway.")
         if guard.worker:
             copier = managed_runtime.inspect("container", guard.worker)
@@ -5462,6 +5577,9 @@ def recover_session(guard, stored):
         if managed_guard.reference(binding) != receipt["grants"]:
             raise PermissionError("Server grants changed.")
         guard.check()
+        if previous_boot:
+            verify_previous_boot(guard, receipt)
+            no_volume_writers()
         retire_session()
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         if not guard.blocked:
@@ -5485,7 +5603,11 @@ class RunningModel:
         self.stored = {}
         self.mode = "unknown"
         self.assessed = {}
-        self.exposure_notice = None
+        self.observations = {}
+        self.previous_exposure = {}
+        self.observers = {}
+        self.probe_owner = None
+        self.observation_session = None
         self.helper = WindowsHelper()
         self.helper_saved = self.helper_problem = None
 
@@ -5495,7 +5617,11 @@ class RunningModel:
         if not path.exists() or self.network_problem() or self.mode is None:
             return
         try:
-            code = managed_guard.private_record(path)["code"]
+            saved = managed_guard.private_record(path)
+            if saved.get("protocol") != 4:
+                self.forget_helper()
+                return
+            code = saved["code"]
             self.helper.hold(code)
             self.helper_saved, self.helper_problem = code, None
         except managed_inference.ModelRefused:
@@ -5505,7 +5631,7 @@ class RunningModel:
         code = self.helper.code
         if code and self.helper_saved != ".".join(code):
             self.helper_saved = ".".join(code)
-            managed_guard.durable_record(STATE / HELPER_CODE, {"code": self.helper_saved})
+            managed_guard.durable_record(STATE / HELPER_CODE, {"code": self.helper_saved, "protocol": 4})
 
     def forget_helper(self):
         self.helper.release()
@@ -5548,76 +5674,201 @@ class RunningModel:
         # One lost reply does not cut a working stream. It ends by itself if the next replies are missing too.
         self.boundary.permit(opened, keep={server for server, (_, verdict) in current.items() if verdict in {"silent", "unknown"}})
 
+    def settle_windows(self):
+        """Only the owner's paired terminal may request a stopped-state recheck."""
+        with state_lock(), self.guard.lock:
+            self.guard.check()
+            if self.role or self.guard.blocked or pending_maintenance() or (STATE / SESSION_RECORD).exists():
+                raise PermissionError("Stop both environments and complete recovery before rechecking Windows ports.")
+            old = managed_guard.private_record(MODEL_ROUTE)
+            pairing = self.helper.code
+        if old.get("version") == 2:
+            checked_assignments(old, self.guard.runtime.owner)
+        if not old.get("withdrawnWindows"):
+            return []
+        record = {**old, "withdrawnWindows": list(old.get("withdrawnWindows", ())),
+                  "windowsHistory": dict(old.get("windowsHistory", {}))}
+        busy = {row["authority"]["port"] for row in old.get("servers", {}).values()}
+        busy.update(row["port"] for row in old.get("pendingServers", {}).values())
+        for port in old.get("withdrawnWindows", ()):
+            if port in busy:
+                continue
+            prior = record.get("windowsHistory", {}).get(str(port), {})
+            workers = prior.get("workers", [])
+            try:
+                answer = self.helper.compare_workers(workers)
+            except (OSError, ValueError, RuntimeError):
+                continue
+            if not pairing or prior.get("principal") not in (None, answer["principal"]) or answer["survivor"]:
+                continue
+            if workers or ("boot" in prior and int(answer["boot"]) > int(prior["boot"])):
+                release_windows_port(record, port)
+            elif "boot" not in prior:
+                record["windowsHistory"][str(port)] = {"principal": answer["principal"],
+                                                       "boot": answer["boot"], "workers": []}
+        with state_lock(), self.guard.lock, self.helper.lock:
+            self.guard.check()
+            if (self.role or self.guard.blocked or pending_maintenance() or (STATE / SESSION_RECORD).exists()
+                    or self.helper.code is not pairing or managed_guard.private_record(MODEL_ROUTE) != old):
+                raise PermissionError("The session, pairing or assignments changed. Recheck Windows ports.")
+            if record != old:
+                if len(json.dumps(record).encode()) > 512 * 1024:
+                    raise PermissionError("The Windows history exceeds the protected record limit. Keep reservations.")
+                if record.get("version") == 2:
+                    record["revision"] = secrets.token_hex(8)
+                    checked_assignments(record, self.guard.runtime.owner)
+                managed_guard.durable_record(MODEL_ROUTE, record)
+                if managed_guard.private_record(MODEL_ROUTE) != record:
+                    raise PermissionError("Keep both environments stopped and review recovery.")
+        return record.get("withdrawnWindows", [])
+
     def windows_targets(self):
-        """Native ports of Windows servers reserved for Local, or withdrawn from it without proof of separation."""
         record = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else {}
-        ports = set(record.get("withdrawnWindows", []))
-        ports.update(item["authority"]["port"] for item in record.get("servers", {}).values()
-                     if item["authority"]["role"] == "local" and item["authority"]["source"].startswith("windows-"))
-        if record.get("enabled") and record["role"] == "local" and record.get("source") in managed_inference.WindowsVendorModel.SOURCES:
-            ports.add(record["evidence"].get("nativePort", 1234))
-        return sorted(ports)
+        return exposure_targets(record).get("Windows", [])
+
+    @property
+    def exposure_notice(self):
+        notices = []
+        for host, (positive, incomplete, limited) in sorted(self.observations.items()):
+            if positive:
+                labels = ", ".join(map(str, sorted(positive)))
+                notices.append(f"A server is listening on the network on {host}. Ports reserved for Local: {labels}. "
+                               "Other devices may reach this server. Turn off network serving, use loopback only and check again.")
+                if host == "Windows":
+                    notices.append("If this PC has a public address, Cloud may also be able to reach this server.")
+            if incomplete:
+                notices.append(f"HCM could not check all Local servers on {host}. Check network settings and try again.")
+                if self.previous_exposure.get(host):
+                    notices.append("An earlier check found exposure here. Current exposure is unknown.")
+                if host == "Windows":
+                    notices.append("Reopen and pair the Windows helper.")
+            if limited:
+                notices.append(EXPOSURE_NOTICE)
+        return " ".join(notices) or None
+
+    def withdraw_probe(self):
+        if self.probe_owner is None:
+            return
+        self.probe_owner = None
+        try:
+            self.boundary.withdraw()
+            self.boundary.verify_withdrawal()
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            self.guard.trip()
+            raise
 
     @contextmanager
-    def admit(self, connections):
+    def admit(self, connections, session, deadline):
         with self.guard.lock:
-            for connection in connections:
-                self.boundary.allow(*connection)
+            if (self.observation_session is not session or not self.approval or self.role != "cloud"
+                    or self.probe_owner is not None or time.monotonic() >= deadline):
+                raise ValueError("The session changed.")
+            self.probe_owner = session
+            try:
+                self.require_boundary()
+                for connection in connections:
+                    self.boundary.allow(*connection)
+            except (OSError, RuntimeError, ValueError):
+                self.withdraw_probe()
+                raise
         try:
             yield
         finally:
             with self.guard.lock:
-                if self.boundary is not None:
-                    self.boundary.withdraw()
+                if self.probe_owner is session:
+                    self.withdraw_probe()
 
-    def probe_exposure(self, ports, container=None):
-        """Test Windows servers at the WSL gateway from Cloud's network. Raises unless every answer is negative."""
-        targets = [(cloud_boundary.windows_gateway(), port) for port in ports]
+    def probe_exposure(self, ports, container, session, deadline):
+        gateway = cloud_boundary.windows_gateway(timeout=max(.001, deadline - time.monotonic()))
+        targets = [(gateway, port) for port in ports]
         script = (PYTHON, "-I", "-c", cloud_boundary.EXPOSURE_TEST, json.dumps(targets))
-        if container:
-            found = ask_probe(("exec", "-i", container, *script), targets, self.admit)
-        else:
-            with setup_container(
-                self.guard.runtime, self.guard.expected["network"], "-i", "--log-driver", "none", "--read-only", "--cap-drop", "ALL",
-                "--security-opt", "no-new-privileges", "--user", f"{managed_runtime.AGENT[0]}:{managed_runtime.AGENT[1]}",
-                "--sysctl", "net.ipv4.ip_unprivileged_port_start=1024", "--entrypoint", script[0], managed_runtime.IMAGE,
-                *script[1:]) as identity:
-                found = ask_probe(("start", "--attach", "--interactive", identity), targets, self.admit)
-        if "answered" in found:
-            raise PermissionError(EXPOSED)
+        args = ("exec", "-i", "--user", f"{managed_runtime.AGENT[0]}:{managed_runtime.AGENT[1]}", container, *script)
+        return ask_probe(args, targets, lambda rows: self.admit(rows, session, deadline), deadline)
 
-    def verify_exposure(self, container=None):
-        """Known exposure, or a check that cannot finish, keeps Cloud stopped."""
-        self.exposure_notice = None
-        ports = self.windows_targets()
-        if not ports or self.mode != "nat":
-            return
-        if self.helper.state() == "connected":
-            try:
-                bindings = self.helper.report(ports)["bindings"]
-            except HelperClosed:
-                if self.helper.state() == "connected":
-                    raise managed_runtime.RuntimeRefused(UNTESTED) from None
-            else:
-                if any(row not in {"127.0.0.1", "::1"} for rows in bindings.values() for row in rows):
-                    raise PermissionError(EXPOSED)
-                return
-        self.probe_exposure(ports, container)
-        self.exposure_notice = EXPOSURE_NOTICE
+    def inspect_host(self, host, ports, record, container, session, deadline):
+        if host == "Ubuntu":
+            return *ubuntu_exposure(ports, deadline), False
+        if container is not None and self.helper.state() != "connected":
+            results = self.probe_exposure(ports, container, session, deadline)
+            exposed = {port for port, result in zip(ports, results) if result == "answered"}
+            failed = len(results) != len(ports) or any(row not in ("answered", "refused", "silent") for row in results)
+            return exposed, failed, not failed
+        report = self.helper.report(ports, deadline=deadline)
+        principal = report.get("principal")
+        expected = {item["authority"].get("principal") for item in record.get("servers", {}).values()
+                    if item["authority"]["source"].startswith("windows-") and item["authority"]["role"] == "local"}
+        expected.update(row.get("principal") for row in record.get("windowsHistory", {}).values())
+        expected.update(row.get("principal") for row in record.get("pendingServers", {}).values()
+                        if row["source"].startswith("windows-") and row["role"] == "local")
+        if (not isinstance(principal, str) or not re.fullmatch(r"[^/\\]{1,64}/S-[0-9-]{3,180}", principal)
+                or expected - {None, principal}):
+            raise ValueError("Check the paired Windows account.")
+        bindings = report["bindings"]
+        exposed, failed = set(), set(bindings) != set(map(str, ports))
+        for port in ports:
+            rows = bindings.get(str(port))
+            if not isinstance(rows, list):
+                failed = True
+                continue
+            for row in rows:
+                try:
+                    if not isinstance(row, str):
+                        raise ValueError
+                    address = ipaddress.ip_address(row)
+                    if not (getattr(address, "ipv4_mapped", None) or address).is_loopback:
+                        exposed.add(port)
+                except ValueError:
+                    failed = True
+        return exposed, failed, False
 
-    def recheck_exposure(self):
-        """Repeat from the running Cloud container. Another process there can disturb the test, never the block."""
-        with self.guard.lock:
-            approval = self.approval if self.role == "cloud" else None
-        if not approval:
-            return
+    def observe(self, host, ports, record, container, session, pairing, deadline):
         try:
-            self.verify_exposure(approval[0])
-        except (OSError, ValueError, KeyError, RuntimeError) as error:
-            with self.guard.lock:
-                if self.role == "cloud" and self.approval == approval:
-                    self.close()
-                    self.failures["cloud"] = EXPOSED if str(error) == EXPOSED else UNTESTED
+            result = self.inspect_host(host, ports, record, container, session, deadline)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            result = (set(), True, False)
+        with self.guard.lock:
+            if self.observation_session is not session:
+                return
+            try:
+                current = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else {}
+            except (OSError, ValueError):
+                self.guard.trip()
+                return
+            if (current.get("revision") != record.get("revision") or exposure_targets(current).get(host) != ports
+                    or host == "Windows" and self.helper.code is not pairing or time.monotonic() >= deadline):
+                result = (set(), True, False)
+            if result[1]:
+                prior = self.observations.get(host, (set(),))[0] | self.previous_exposure.get(host, set())
+                self.previous_exposure[host] = (prior & set(ports)) - result[0]
+            else:
+                self.previous_exposure.pop(host, None)
+            self.observations[host] = result
+
+    def recheck_exposure(self, *, startup=False, limited=False):
+        with self.guard.lock:
+            if not startup and (self.role != "cloud" or not self.approval):
+                return
+            record = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else {}
+            targets = exposure_targets(record)
+            if self.mode != "nat":
+                targets.pop("Windows", None)
+            for host in self.observations.keys() - targets.keys():
+                del self.observations[host]
+                self.previous_exposure.pop(host, None)
+            deadline = time.monotonic() + 4
+            for host, ports in targets.items():
+                if limited and (host != "Windows" or host in self.observations):
+                    continue
+                if startup and host == "Windows" and self.helper.state() != "connected":
+                    continue
+                if host in self.observers and self.observers[host].is_alive():
+                    continue
+                args = (host, ports, record, None if startup else self.approval[0],
+                        self.observation_session, self.helper.code, deadline)
+                worker = threading.Thread(target=self.observe, args=args, daemon=True)
+                self.observers[host] = worker
+                worker.start()
+            return deadline
 
     def renew_servers(self):
         """Test outside the lock, so Stop and status stay responsive, then renew what is still current."""
@@ -5692,6 +5943,15 @@ class RunningModel:
             raise cloud_boundary.BoundaryRefused(problem)
 
     def close(self):
+        self.observation_session = None
+        self.observations.clear()
+        self.previous_exposure.clear()
+        try:
+            self.withdraw_probe()
+        finally:
+            self.close_gateway()
+
+    def close_gateway(self):
         try:
             if self.desktop is not None:
                 self.desktop.close()
@@ -5830,11 +6090,6 @@ class RunningModel:
         except PermissionError:
             self.failures["cloud"] = OWN_SERVER
             raise
-        try:
-            self.verify_exposure()
-        except (OSError, ValueError, KeyError, RuntimeError) as error:
-            self.failures["cloud"] = EXPOSED if str(error) == EXPOSED else UNTESTED
-            raise
         managed_runtime.run_engine("start", identity, timeout=90)
         item = runtime.role("cloud", self.guard.expected["image"])
         state = item["State"]
@@ -5846,6 +6101,7 @@ class RunningModel:
             self.attach_routes(record, identity, state, routes, directory)
         self.verify_cloud_provider()
         self.approval = (identity, state["Pid"], state["StartedAt"])
+        self.recheck_exposure(limited=True)
 
     @staticmethod
     def checked_cloud_profile(runtime, home, observed):
@@ -6074,7 +6330,8 @@ class RunningModel:
                 raise PermissionError("A gateway may still be running. Rescan both environments before continuing.")
 
     def desktop_gateway(self, role, *, start, reference=None, switch=None):
-        with self.guard.lock:
+        with ExitStack() as transition:
+            transition.enter_context(self.guard.lock)
             if start:
                 self.attempts[role] = secrets.token_hex(8)
                 self.failures.pop(role, None)
@@ -6095,15 +6352,39 @@ class RunningModel:
                         if (not switch or latest["switchReference"] != switch or latest["actionReference"] != reference):
                             raise PermissionError("The running work or destination changed. Review the switch again.")
                         self.stop_verified()
+                    if role == "cloud":
+                        self.observation_session = object()
+                        deadline = self.recheck_exposure(startup=True)
+                        # The outer state transaction still excludes concurrent launches.
+                        transition.close()
+                        for worker in tuple(self.observers.values()):
+                            worker.join(max(0, deadline - time.monotonic()))
+                        transition.enter_context(self.guard.lock)
+                        self.guard.check()
+                        for host, worker in self.observers.items():
+                            if worker.is_alive():
+                                self.observations[host] = (set(), True, False)
                     self.start(role, record, fingerprint)
                 try:
                     if self.gateway_token is None:
                         raise PermissionError("Review the compatible runtime migration in Agents to enable the gateway listener.")
                     if self.desktop is None:
                         self.desktop = managed_desktop.Gateway(self.approval, self.gateway_token)
-                    self.desktop.start()
+                    desktop = self.desktop
+                    if role == "cloud" and not running:
+                        # Readiness may take 90 seconds. Supervision and the first
+                        # limited check need the guard before the first lease expires.
+                        transition.close()
+                        try:
+                            desktop.start()
+                        finally:
+                            transition.enter_context(self.guard.lock)
+                        if self.desktop is not desktop or self.guard.blocked:
+                            raise PermissionError("Cloud stopped during Desktop startup. Review protection before relaunching.")
+                    else:
+                        desktop.start()
                 except (OSError, ValueError, RuntimeError) as error:
-                    self.failures[role] = "The protected gateway failed to start. Review Checks and reopen Desktop."
+                    self.failures.setdefault(role, "The protected gateway failed to start. Review Checks and reopen Desktop.")
                     print("Desktop gateway readiness failed for " + role + " (" + type(error).__name__ + ").",
                           file=sys.stderr, flush=True)
                     if not running:
@@ -6157,7 +6438,7 @@ class RunningModel:
                 self.check_local_routes(record)
             self.stop_verified()
             reviewed, _, _ = self.plan(role)
-            self.desktop_gateway(role, start=True, reference=reviewed["actionReference"])
+        self.desktop_gateway(role, start=True, reference=reviewed["actionReference"])
 
     def check_cloud(self, reference):
         """Check TCP availability from the active Cloud role without sending a prompt or token."""
@@ -6338,7 +6619,6 @@ def serve():
         if not guard.blocked and not unverified():
             try:
                 model.renew_servers()
-                model.recheck_exposure()
             except (OSError, ValueError, RuntimeError, KeyError):
                 pass  # Nothing is renewed, so the kernel closes every approved server.
         with guard.lock:
@@ -6346,6 +6626,7 @@ def serve():
             if unverified():
                 return
             model.check()
+            model.recheck_exposure()
             guard.copier(CODE)
             try:
                 if lifecycle.pending.exists():
@@ -6377,7 +6658,9 @@ def serve():
                 ("unsupported", model.mode not in (None, "nat")),
                 ("firewall", model.boundary is None and model.boundary_problem),
                 ("own", model.failures.get("cloud") == OWN_SERVER),
-                ("exposure", model.failures.get("cloud") in (EXPOSED, UNTESTED)),
+                ("exposure", any(row[0] for row in model.observations.values())),
+                ("inspection", any(row[1] for row in model.observations.values())),
+                ("limited", any(row[2] for row in model.observations.values())),
             ) if active]
         evidence["reference"] = managed_guard.reference(guard.expected)
         evidence["folderIssue"] = bool(folder_issue)
@@ -6464,8 +6747,7 @@ def serve():
                 row["reason"] = "No provider configured. Cloud Desktop is available. Configure a provider in Hermes before using inference."
             if role == "cloud":
                 row["privateServers"] = model.server_status()
-                row["exposureNotice"] = model.exposure_notice if model.role == "cloud" else (
-                    EXPOSURE_NOTICE if model.windows_targets() else None)
+                row["exposureNotice"] = model.exposure_notice
                 try:
                     row["providerReference"] = cloud_setup_reference(guard)
                     row["onlineProviderSetup"] = True
@@ -6506,7 +6788,7 @@ def serve():
     with service_shutdown() as stopping, ExitStack() as session:
         stores = session.enter_context(runtime.stores())
         session.callback(model.unprotect)
-        control = HelperControl(HELPER_SOCKET, model.helper, model.remember_helper, model.forget_helper)
+        control = HelperControl(HELPER_SOCKET, model.helper, model.remember_helper, model.forget_helper, model.settle_windows)
         session.callback(control.close)
         session.callback(model.helper.release)
         if not guard.blocked:

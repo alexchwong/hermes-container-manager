@@ -271,6 +271,7 @@ class AssignmentTest(unittest.TestCase):
                       listeners=["127.0.0.1"], linkDigest="b"*64)
         helper.report.return_value = {"servers": [server]}
         helper.link.return_value = True
+        helper.evidence.return_value = {"launch": {"members": [{"pid": 555, "started": "123"}]}}
         key = service.server_key(self.owner, 1234, server["sha256"], server["source"])
         with (patch.object(service.cloud_boundary, "network_mode", return_value="nat"),
               patch.object(service, "HelperClient", return_value=helper),
@@ -287,6 +288,16 @@ class AssignmentTest(unittest.TestCase):
             helper.state.return_value = "closed"
             self.apply({key: "neither"})
             self.assertEqual(service.RunningModel(self.guard).windows_targets(), [1234])
+            self.assertNotIn(key, managed_guard.private_record(self.route)["servers"])
+            model = service.RunningModel(self.guard)
+            self.guard.lock = helper.lock = service.threading.RLock()
+            model.helper = helper
+            helper.compare_workers.return_value = {"principal": "host/S-1-5-21-1001", "survivor": True}
+            self.assertEqual(model.settle_windows(), [1234])
+            helper.compare_workers.assert_called_with([[555, "123"]])
+            helper.compare_workers.return_value["survivor"] = False
+            self.assertEqual(model.settle_windows(), [])
+            self.assertNotIn(1234, service.reserved_ports())
             self.assertNotIn(key, managed_guard.private_record(self.route)["servers"])
 
     def test_windows_move_requires_worker_exit_even_if_wsl_rebooted(self):
@@ -325,6 +336,7 @@ class AssignmentTest(unittest.TestCase):
             snapshot["launch"]["members"] = [{"pid": 558, "started": "567"}]
             self.apply({key: "cloud"})
             self.assertEqual(managed_guard.private_record(self.route)["servers"][key]["authority"]["role"], "cloud")
+            self.assertNotIn(11434, service.reserved_ports())
 
     def test_batch_preserves_dispatch_and_withdraws_offline(self):
         ref = self.reference()

@@ -248,6 +248,59 @@ class PrivateServerTest(BoundaryCase):
         self.reserve(enabled=False, withdrawnUbuntu=[[8080, "earlier boot", os.getpid(), "1"], [8080, managed_inference.BOOT_ID, os.getpid(), "1"]])
         self.assertEqual(self.renewed().args[0], {self.SERVER})
 
+    def test_windows_recheck_requires_same_host_full_restart_and_retains_unrelated_history(self):
+        self.model.role = self.model.approval = None
+        self.model.helper = Mock(code=object(), lock=threading.RLock())
+        compare = self.model.helper.compare_workers
+        principal = "pc/S-1-5-21-1001"
+        initial = {"principal": principal, "survivor": False, "boot": "638600000000000000"}
+        record = {"role": "local", "enabled": False, "withdrawnWindows": [8080, 11434],
+                  "windowsHistory": {"11434": {"principal": principal, "workers": [[33, "123"]]}}}
+        managed_guard.durable_record(self.route, record)
+        for failure in (ValueError(), OSError()):
+            compare.side_effect = failure
+            self.assertEqual(self.model.settle_windows(), [8080, 11434])
+        for answer in (initial, initial, dict(initial, principal="foreign", boot="638700000000000000")):
+            compare.side_effect = [answer, dict(initial, survivor=True)]
+            self.assertEqual(self.model.settle_windows(), [8080, 11434])
+            self.assertEqual(service.assess_servers({self.SERVER})[self.SERVER][1], "clash")
+        compare.side_effect = [dict(initial, boot="638700000000000000"), dict(initial, survivor=True)]
+        self.assertEqual(self.model.settle_windows(), [11434])
+        self.assertEqual(service.assess_servers({self.SERVER})[self.SERVER][1], "ollama")
+        self.assertEqual(self.model.windows_targets(), [11434])
+        self.assertFalse(service.approved_servers())
+        self.assertFalse(managed_guard.private_record(self.route)["enabled"])
+
+    def test_stalled_report_does_not_delay_renewal_or_boundary_loss(self):
+        service.save_servers({self.SERVER})
+        self.reserve(withdrawnWindows=[11434])
+        self.model.mode = "nat"
+        self.model.observation_session = object()
+        self.model.helper = Mock()
+        self.model.helper.state.return_value = "connected"
+        entered, done = threading.Event(), threading.Event()
+        def stall(*args, **kwargs):
+            entered.set()
+            done.wait(4)
+            raise TimeoutError
+        self.model.helper.report.side_effect = stall
+        self.model.recheck_exposure()
+        try:
+            self.assertTrue(entered.wait(1))
+            for _ in range(3):
+                self.assertEqual(self.renewed().args[0], {self.SERVER})
+                self.model.check_boundary()
+                self.model.recheck_exposure()
+            self.assertEqual(self.model.helper.report.call_count, 1)
+            self.table.check.side_effect = boundary.BoundaryRefused("lost")
+            with self.assertRaises(managed_runtime.RuntimeRefused):
+                self.model.check_boundary()
+            self.guard.trip.assert_called_once()
+            self.assertIsNone(self.model.approval)
+        finally:
+            done.set()
+            self.model.observers["Windows"].join(1)
+
     def test_ports_cloud_used_through_windows_are_remembered(self):
         service.save_servers({self.SERVER, self.OTHER})
         self.settings["servers"] = [self.SERVER, self.OTHER]

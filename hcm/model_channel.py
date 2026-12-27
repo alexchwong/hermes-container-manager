@@ -283,6 +283,19 @@ def tcp_entry(address):
     return f"0100007F:{port:04X}"
 
 
+def listeners(table):
+    """Share the kernel table parser, keeping listener ownership checks separate."""
+    with table.open() as records:
+        if "local_address" not in next(records, ""):
+            raise ValueError("Incomplete TCP listener table.")
+        for line in records:
+            row = line.split()
+            if len(row) < 10:
+                raise ValueError("Incomplete TCP listener row.")
+            if row[3] == "0A":
+                yield row[1], f"socket:[{row[9]}]"
+
+
 class VerifiedLoopback:
     """Bind an approved Linux model process to the exact accepted TCP connection."""
 
@@ -340,24 +353,20 @@ class VerifiedLoopback:
         if not os.path.samefile(self.process / "ns/net", "/proc/self/ns/net"):
             raise ModelRefused("The model is outside the protected Linux network namespace. Check that the approved process alone listens on the local IPv4 loopback port before reconnecting.")
         expected = tcp_entry(("127.0.0.1", self.port))
-        listeners = []
+        found = []
         for family in ("tcp", "tcp6"):
             try:
-                table = (self.process / "net" / family).open()
+                for address, inode in listeners(self.process / "net" / family):
+                    if address.endswith(f":{self.port:04X}"):
+                        found.append((family, address, inode))
             except FileNotFoundError:
                 if family != "tcp6":
                     raise
                 # IPv4-only kernels omit tcp6. A vanished process is still fatal.
                 self.verify()
                 continue
-            with table as records:
-                next(records)
-                for line in records:
-                    row = line.split()
-                    if row[3] == "0A" and row[1].endswith(f":{self.port:04X}"):
-                        listeners.append((family, row[1], f"socket:[{row[9]}]"))
-        if (len(listeners) != 1 or listeners[0][:2] != ("tcp", expected)
-                or listeners[0][2] not in self.owned_sockets()):
+        if (len(found) != 1 or found[0][:2] != ("tcp", expected)
+                or found[0][2] not in self.owned_sockets()):
             raise ModelRefused("The model must own the only listener on its port and bind to IPv4 loopback. Check that the approved process alone listens on the local IPv4 loopback port before reconnecting.")
         self.verify()
 

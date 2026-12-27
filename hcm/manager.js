@@ -685,6 +685,10 @@
       foreground(() => monitor({ family: "workflow", title: "Workflow", body: {} }));
     else if (!pending || pending.status === "interrupted")
       notice("Workflow result unavailable. Verify versions and check recovery.");
+    setInterval(() => {
+      if (!document.hidden && !tab && !busy && !review && rowFor("cloud")?.running && !reads.has(root("library")))
+        core();
+    }, 5000);
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) refresh();
@@ -1695,7 +1699,8 @@
       )}</div>`;
     if (cloud && r.providerState === "absent") html += desc("You can open Desktop now. Chat needs a provider.");
     if (r.launchFailure) html += desc(guide(r.launchFailure)) + button("View activity", openActivity, "clock", "", role + " activity");
-    if (cloud && r.exposureNotice) html += desc(r.exposureNotice) + helperControls();
+    if (cloud && r.exposureNotice)
+      html += desc(r.exposureNotice) + (boundary.windowsHelper?.needed ? helperControls() : "");
     if (!cloud && r.launchReason?.startsWith("Open the Windows helper")) html += helperControls();
     if (clients[role]?.status && clients[role].status !== "closed")
       html += small("Desktop · " + clients[role].status);

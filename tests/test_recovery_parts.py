@@ -65,7 +65,7 @@ class RecoveryParts(unittest.TestCase):
         cloud = ["review_paused_cloud_writer", "verify_cloud_provider_terminal", "boundary", "interrupt_paused_writer"]
         routing = ["same_name_servers"]
         moves = ["move_ollama", "llama_servers"]
-        cloud_routing = ["cloud_routing"]
+        cloud_routing = ["ubuntu_listener_warnings", "cloud_routing"]
         cuts = ["assignment_recovery"]
         calls = []
         with ExitStack() as stack:

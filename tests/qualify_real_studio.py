@@ -187,11 +187,12 @@ def exercise(package, home):
         try:
             for path in ("/api/v1/models", "/v1/models"):
                 assert api(path)[0] == 200, "Start the disposable Studio server with authentication off."
-            from provider_studio import check_startup_help, check_idle
+            from provider_studio import check_startup_help, check_idle, check_cloud_refusal
             check_startup_help(page, control)
             check_idle(api, run, MODEL)
             run(*load)
             verify_hcm_route("")
+            check_cloud_refusal("linux", False, api)
             token = create_token(page)
             for path in ("/api/v1/models", "/v1/models"):
                 anonymous = api(path)[0]
@@ -206,6 +207,7 @@ def exercise(package, home):
             assert status == 200 and response["choices"][0]["message"]["content"].strip()
             print("PASS real LM Studio required a dedicated token and generated with the selected small GGUF on CPU", flush=True)
             verify_hcm_route(token)
+            check_cloud_refusal("linux", True, api)
         finally:
             if cli.is_file():
                 with suppress(OSError, subprocess.SubprocessError):

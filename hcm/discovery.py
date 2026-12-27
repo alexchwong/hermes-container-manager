@@ -202,7 +202,9 @@ def current_findings(status):
         "unsupported": ("WSL networking is unsupported or unknown.", "Restore default NAT networking and check again."),
         "firewall": ("Cloud protection is unavailable.", "Check nftables and review separation before launch."),
         "own": ("A private server points to this computer.", "Correct the server setting in Cloud Hermes."),
-        "exposure": ("A Local server may be reachable by Cloud.", "Keep Cloud stopped and verify loopback-only serving."),
+        "exposure": ("A reserved Local server port is exposed.", "Use loopback only and check again."),
+        "inspection": ("A Local listener check was incomplete.", "Inspect network settings and recheck the helper."),
+        "limited": ("Only the Windows gateway was tested.", "Pair the Windows helper for a full check."),
     }.items():
         if key in status.get("networkFindings", []):
             add("cloud", cause, next_step)

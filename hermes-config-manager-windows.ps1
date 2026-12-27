@@ -123,7 +123,9 @@ function Get-ModelReport($servers, $confirmed, $ports) {
            linkDigest = $(if ($server.source -ceq 'windows-lmstudio') { $linkDigest })
            listeners = @($listeners | Where-Object { $_.port -eq $server.port } | ForEach-Object { $_.address }) }
     })
-    return @{ servers = $listed; bindings = $bindings }
+    $result = @{ servers = $listed; bindings = $bindings }
+    if ($ports.Count) { $result.principal = $principal }
+    return $result
 }
 
 function Connect-ManagedModel($server) {
@@ -779,7 +781,7 @@ function Get-ServerLaunch($server) {
         $number = $pending.Dequeue()
         if ($members.ContainsKey($number) -or $members.Count -ge 1024) { throw 'Unexpected worker tree.' }
         $worker = Get-ModelProcess $number
-        if (-not $worker -or $worker.path -cne $server.path) { throw 'Unknown worker.' }
+        if (-not $worker -or ($server.source -ne 'windows-lmstudio' -and $worker.path -cne $server.path)) { throw 'Unknown worker.' }
         if ($server.source -eq 'windows-llama-cpp') { $launches[$number] = Get-LlamaArguments $number $worker }
         $members[$number] = $worker.started
         foreach ($child in $all) {
@@ -789,6 +791,7 @@ function Get-ServerLaunch($server) {
         }
     }
     $rows = @($members.Keys | Sort-Object | ForEach-Object { @{ pid = $_; started = $members[$_] } })
+    if ($server.source -eq 'windows-lmstudio') { return @{ members = $rows } }
     $native = Get-CimInstance Win32_Process -Filter "ProcessId = $($server.pid)" -ErrorAction Stop
     if (-not $native.CommandLine) { throw 'Missing server command.' }
     if ($server.source -eq 'windows-ollama') {
@@ -803,20 +806,29 @@ function Get-ServerLaunch($server) {
     throw 'Unsupported server launch.'
 }
 
+function Test-WorkerSurvival($previous) {
+    if ($previous.Count -gt 64) { throw 'Incomplete worker query.' }
+    $snapshot = @(Get-Process -ErrorAction Stop)
+    if (-not $snapshot.Count -or $PID -notin $snapshot.Id) { throw 'Incomplete process inventory.' }
+    $survivor = $false
+    foreach ($worker in $previous) {
+        if ($worker.pid -lt 2 -or $worker.started -cnotmatch '^[0-9]{1,20}$') { throw 'Invalid worker.' }
+        foreach ($found in $snapshot) {
+            if ($found.Id -ne $worker.pid) { continue }
+            $started = $found.StartTime
+            if (-not $started) { throw 'Unknown start time.' }
+            if ([string]$started.ToUniversalTime().Ticks -ceq $worker.started) { $survivor = $true }
+        }
+    }
+    return $survivor
+}
+
 function Get-ServerEvidence($session, $server, $request) {
-    if ($server.source -notin 'windows-ollama','windows-llama-cpp' -or
+    if ($server.source -notin 'windows-ollama','windows-llama-cpp','windows-lmstudio' -or
         $server.pid -ne $request.pid -or $server.started -cne $request.started) { throw 'Wrong instance.' }
     $session.model = Connect-ManagedModel $server
     $launch = Get-ServerLaunch $server
-    $survivor = $false
-    $snapshot = @(Get-Process -ErrorAction Stop)
-    foreach ($worker in $request.previous) {
-        # Compare only the reviewed worker identities. Failed enumeration is not proof of exit.
-        $list = @($snapshot | Where-Object { $_.Id -eq $worker.pid })
-        foreach ($found in $list) {
-            if ([string]$found.StartTime.ToUniversalTime().Ticks -ceq $worker.started) { $survivor = $true }
-        }
-    }
+    $survivor = Test-WorkerSurvival $request.previous
     (Connect-ManagedModel $server).Dispose()
     $answer = @{ principal = Get-ModelPrincipal; pid = $server.pid; started = $server.started; sha256 = $server.sha256
                  launch = $launch; survivor = $survivor; observed = [string][DateTime]::UtcNow.Ticks }
@@ -866,7 +878,7 @@ function Step-Helper($session, $state) {
         }
         'secure' { Read-HelperLine $session 'key' }
         'key' {
-            if ((Get-HelperLine $session) -cne "HCM Windows Helper 3 $($state.key)") { throw 'Pairing refused.' }
+            if ((Get-HelperLine $session) -cne "HCM Windows Helper 4 $($state.key)") { throw 'Pairing refused.' }
             Write-HelperLine $session 'ready' 'ready'
         }
         'ready' {
@@ -886,6 +898,13 @@ function Step-Helper($session, $state) {
                 $report = Get-ModelReport $state.servers $state.confirmed @($request.ports)
                 $next = if ($request.ports) { 'binding-sent' } else { 'finish' }
                 Write-HelperLine $session ($report | ConvertTo-Json -Compress -Depth 5) $next
+                return
+            }
+            if ($request.operation -ceq 'compare-workers') {
+                $boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
+                $answer = @{ principal = Get-ModelPrincipal; boot = [string]$boot.ToUniversalTime().Ticks
+                             survivor = Test-WorkerSurvival $request.previous; count = $request.previous.Count }
+                Write-HelperLine $session ($answer | ConvertTo-Json -Compress) 'finish'
                 return
             }
             if ($request.operation -ceq 'startup-list') {

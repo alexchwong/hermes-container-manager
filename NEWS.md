@@ -1,5 +1,10 @@
 # Development
 
+- Cloud warns about exposed Local servers and incomplete listener checks while keeping private network protection active.
+- Recheck withdrawn Windows ports with the updated helper after stopping the server and its workers.
+- Local checks Ollama’s running cloud setting across compatible versions. Cloud leaves that setting alone.
+- After a clean reboot, verified stopped sessions can be relaunched manually.
+
 - Review Ollama and llama.cpp startup separately from server access. LM Studio has login guidance.
 - Choose automatic Kanban recipients independently for Cloud and Local. Inspect saved dispatch lists in private snapshot details.
 - Check verified folder paths, installed Hermes guidance and example requests in File System.
@@ -10,7 +15,7 @@
 - Assign Ubuntu and Windows Ollama and llama.cpp servers to Cloud or Local. Moving between environments requires a verified restart.
 - After a service crash, HCM checks the running session before stopping matching gateways. Uncertain sessions require recovery.
 
-- Configure Local Providers can assign several Ubuntu and Windows LM Studio servers to Local Hermes. Models on an approved server can change without another approval.
+- Assign multiple Ubuntu and Windows LM Studio servers to Local. Model changes need no new approval.
 
 - HCM checks that LM Link is disabled before Local Hermes uses LM Studio and while it runs.
 

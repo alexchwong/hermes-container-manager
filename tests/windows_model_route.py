@@ -325,7 +325,15 @@ cat "$0.status"
         print("PASS ten restarts during a reply recover with the same window", flush=True)
 
         # An unchanged program may restart. A changed program or an open listener may not be used.
+        if os.name == "nt":
+            native = next(s for s in hub.report()["servers"] if s["id"] == ollama.id)
+            workers = [[native["pid"], native["started"]]]
+            current = hub.compare_workers(workers)
+            assert current["survivor"] and current["principal"] == native["principal"]
         ollama.stop()
+        if os.name == "nt":
+            absent = hub.compare_workers(workers)
+            assert absent == {**current, "survivor": False}
         refused(ModelRefused, lambda: ask(hub, ollama, b"gone"))
         again = Vendor("windows-ollama", directory / "windows-ollama", port=ollama.port)
         until(lambda: any(server["id"] == again.id and server["pid"] == again.pid for server in hub.report()["servers"]), 30)

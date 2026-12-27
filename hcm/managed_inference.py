@@ -646,9 +646,6 @@ class NativeServer(LinuxVendorModel):
         return hashlib.sha256(json.dumps([command, settings, unit], sort_keys=True).encode()).hexdigest()
 
     def ollama_disabled(self):
-        version = self.listing("/api/version", False, inspect_mode=True)
-        if not version or version.get("version") != "0.40.26":
-            raise ModelRefused("Check the Ollama version. This build has reviewed the 0.40.26 API.")
         status = self.listing("/api/status", False, inspect_mode=True)
         cloud = status.get("cloud") if status else None
         if not isinstance(cloud, dict) or type(cloud.get("disabled")) is not bool:
@@ -661,7 +658,6 @@ class NativeServer(LinuxVendorModel):
             raise ApprovalChanged("The running server options changed. Recheck its launch.")
         if auth["source"] in ("ollama", "windows-ollama"):
             if auth["role"] == "cloud":
-                self.ollama_disabled()
                 return None
             tags = self.listing("/api/tags", False, inspect_mode=True)
             if not tags:
@@ -769,8 +765,11 @@ class WindowsStudio(WindowsVendorModel):
         return self.server["started"]
 
     def server_record(self):
-        return {"authority": self.authority, "authenticated": self.secret is not None, "secret": self.secret,
-                "live": {"pid": self.server["pid"], "start": self.server["started"]}}
+        snapshot = self.helper.evidence(self.server)
+        live = {"pid": self.server["pid"], "start": self.server["started"],
+                "workers": [[row["pid"], row["started"]] for row in snapshot["launch"]["members"]]}
+        return {"authority": self.authority, "authenticated": self.secret is not None,
+                "secret": self.secret, "live": live}
 
     @contextmanager
     def connection(self):
@@ -874,12 +873,7 @@ class WindowsNative(WindowsVendorModel):
         return self.server["started"]
 
     check = WindowsStudio.check
-    def server_record(self):
-        record = WindowsStudio.server_record(self)
-        members = self.helper.evidence(self.server)["launch"]["members"]
-        record["live"]["workers"] = [[row["pid"], row["started"]] for row in members]
-        return record
-
+    server_record = WindowsStudio.server_record
     connection = NativeServer.connection
 
 

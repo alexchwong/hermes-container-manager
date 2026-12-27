@@ -59,7 +59,7 @@ def exercise(directory):
             action.first.click(timeout=5000)
             page.wait_for_timeout(800)
         if distro:
-            from provider_studio import check_startup_help, check_idle
+            from provider_studio import check_startup_help, check_idle, check_cloud_refusal
             cli = Path.home() / ".lmstudio/bin/lms.exe"
             def run(*args):
                 subprocess.run([cli, *args], check=True, timeout=200)
@@ -68,9 +68,12 @@ def exercise(directory):
             run("load", "qwen2.5-0.5b-instruct", "--identifier", "hcm-small", "--context-length", "16384",
                 "--gpu", "off", "--yes")
             verify("windows-lmstudio", "", distro)
+            check_cloud_refusal("windows", False, api)
         token = create_token(page)
         subprocess.run(["pwsh", "-NoProfile", "-Command", "Set-Clipboard -Value ''"], check=True)
         verify("windows-lmstudio", token, distro)
+        if distro:
+            check_cloud_refusal("windows", True, api)
         browser.close()
     cli = Path.home() / ".lmstudio/bin/lms.exe"
     subprocess.run([cli, "server", "stop"], check=True)

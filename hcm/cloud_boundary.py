@@ -221,6 +221,12 @@ class Boundary:
     def withdraw(self):
         self.run(f"flush set inet {self.table} probe\n")
 
+    def verify_withdrawal(self):
+        text = listing(self.table)
+        if (structure(text) != self.expected or not permitted(text) <= self.remote.keys()
+                or re.search(r"set probe \{[^}]*elements", text)):
+            raise BoundaryRefused("The temporary test permission remains. " + REPAIR)
+
     def permit(self, servers, keep=()):
         """Open or renew servers in one step. Those in keep only live out their remaining time. All others close now."""
         now = time.monotonic()
@@ -406,10 +412,10 @@ print(json.dumps([item or "silent" for item in found]), flush=True)
 """
 
 
-def windows_gateway():
+def windows_gateway(timeout=5):
     """In NAT mode the default route always ends at Windows."""
     try:
-        done = subprocess.run([IP, "-j", "-4", "route", "show", "default"], capture_output=True, timeout=5,
+        done = subprocess.run([IP, "-j", "-4", "route", "show", "default"], capture_output=True, timeout=timeout,
                               check=True, env=ENVIRONMENT)
         found, = json.loads(done.stdout)
         return str(ipaddress.IPv4Address(found["gateway"]))
