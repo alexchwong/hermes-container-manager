@@ -40,9 +40,9 @@ function Get-ModelListeners {
 function Get-ModelProcess([int]$id) {
     $process = Get-Process -Id $id -ErrorAction Stop
     if (-not $process.Path -or -not $modelProducts.ContainsKey([IO.Path]::GetFileName($process.Path))) { return $null }
-    $native = Get-CimInstance Win32_Process -Filter "ProcessId = $id"
-    $owner = Invoke-CimMethod -InputObject $native -MethodName GetOwnerSid
-    if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { return $null }
+    $owner = @(Invoke-CimMethod -Query "SELECT * FROM Win32_Process WHERE ProcessId = $id" -MethodName GetOwnerSid -ErrorAction Stop)
+    if ($owner.Count -ne 1 -or $owner[0].ReturnValue -ne 0 -or
+        $owner[0].Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { return $null }
     return @{ path = $process.Path; started = [string]$process.StartTime.ToUniversalTime().Ticks }
 }
 
@@ -51,17 +51,13 @@ function Get-ModelPrincipal {
     return "$([Environment]::MachineName)/$sid"
 }
 
-function Get-ModelConnection([int]$port, [int]$remotePort) {
-    # One fresh snapshot of both address families per accepted connection.
-    # MSFT_NetTCPConnection states 2 and 5 are Listen and Established.
-    $rows = Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalPort = $port" -ErrorAction Stop
-    foreach ($row in $rows) {
-        if ($row.LocalPort -ne $port) { throw 'Unexpected socket table.' }
-        if ([int]$row.State -eq 2 -or ([int]$row.State -eq 5 -and $row.RemotePort -eq $remotePort)) {
-            @{ address = [string]$row.LocalAddress; remote = [string]$row.RemoteAddress
-               pid = [int]$row.OwningProcess; listening = [int]$row.State -eq 2 }
-        }
-    }
+function Get-ModelTable([int]$family) {
+    return ,([HcmServerOptions]::Table($family))
+}
+
+function Get-ModelConnection([int]$port, [int]$remotePort, [int]$owner) {
+    Initialize-ServerOptions
+    return [HcmServerOptions]::ModelSocket((Get-ModelTable 2), (Get-ModelTable 23), $port, $remotePort, $owner)
 }
 
 function Test-ModelApi([int]$port) {
@@ -137,13 +133,9 @@ function Connect-ManagedModel($server) {
         # A large system buffer would hide a server that has stopped reading.
         $client.SendBufferSize = 65536
         $client.Connect([Net.IPAddress]::Loopback, $server.port)
-        $sockets = @(Get-ModelConnection $server.port $client.Client.LocalEndPoint.Port)
-        $binding = @($sockets | Where-Object { -not $_.listening })
-        $listeners = @($sockets | Where-Object { $_.listening })
+        $matched = Get-ModelConnection $server.port $client.Client.LocalEndPoint.Port $server.pid
         $process = Get-ModelProcess $server.pid
-        if ($binding.Count -ne 1 -or $binding[0].address -ne '127.0.0.1' -or $binding[0].remote -ne '127.0.0.1' -or
-            $binding[0].pid -ne $server.pid -or $listeners.Count -ne 1 -or $listeners[0].address -ne '127.0.0.1' -or
-            $listeners[0].pid -ne $server.pid -or -not $process -or
+        if (-not $matched -or -not $process -or
             $process.path -cne $server.path -or $process.started -cne $server.started) {
             throw 'The connected socket is outside the confirmed model program.'
         }
@@ -662,6 +654,55 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class HcmServerOptions {
+    // Windows IP Helper. Query IPv4 owner rows and IPv6 listeners only.
+    // Bound allocation and refuse errors or incomplete snapshots.
+    [DllImport("iphlpapi.dll")]
+    private static extern int GetExtendedTcpTable([Out] byte[] rows, ref int bytes,
+        bool sort, int family, int kind, int reserved);
+    public static byte[] Table(int family) {
+        // TCP_TABLE_OWNER_PID_ALL (5) and TCP_TABLE_OWNER_PID_LISTENER (3).
+        int kind = family == 2 ? 5 : 3;
+        int size = 16384;
+        for (int i=0; i<3 && size>0 && size<=16777216; ++i) {
+            byte[] rows = new byte[size];
+            int result = GetExtendedTcpTable(rows,ref size,false,family,kind,0);
+            if (result == 0 && size >= 4 && size <= rows.Length) {
+                Array.Resize(ref rows,size);
+                return rows;
+            }
+            if (result != 122) break; // ERROR_INSUFFICIENT_BUFFER
+        }
+        throw new InvalidOperationException();
+    }
+    private static int Count(byte[] rows, int width) {
+        int n = BitConverter.ToInt32(rows,0);
+        if (n < 0 || n > (rows.Length-4)/width) throw new InvalidOperationException();
+        return n;
+    }
+    private static int Port(byte[] rows,int offset) {
+        return (rows[offset] << 8) | rows[offset+1];
+    }
+    public static bool ModelSocket(byte[] ipv4,byte[] ipv6,int port,int remote,int pid) {
+        // MIB_TCP6ROW_OWNER_PID: address, scope, port. Any such listener conflicts.
+        int count = Count(ipv6,56);
+        for (int i=4; count>0; i+=56,--count)
+            if (Port(ipv6,i+20)==port) return false;
+        // MIB_TCPROW_OWNER_PID: state, local IP/port, remote IP/port, PID.
+        const int loopback = 0x0100007f;
+        int listeners=0, peers=0;
+        count = Count(ipv4,24);
+        for (int i=4; count>0; i+=24,--count) {
+            if (Port(ipv4,i+8)!=port) continue;
+            int state = BitConverter.ToInt32(ipv4,i);
+            if (state==2) ++listeners;
+            else if (state==5 && Port(ipv4,i+16)==remote) {
+                if (BitConverter.ToInt32(ipv4,i+12)!=loopback) return false;
+                ++peers;
+            } else continue;
+            if (BitConverter.ToInt32(ipv4,i+4)!=loopback || BitConverter.ToInt32(ipv4,i+20)!=pid) return false;
+        }
+        return listeners==1 && peers==1;
+    }
     // SYSTEM_BOOT_ENVIRONMENT_INFORMATION starts with the kernel's BootIdentifier.
     [DllImport("ntdll.dll")] private static extern int NtQuerySystemInformation(
         int infoClass, [Out] byte[] buffer, int size, out int written);
@@ -790,7 +831,7 @@ function Get-ServerLaunch($server) {
     if (-not $process -or $process.path -cne $server.path -or $process.started -cne $server.started) {
         throw 'Server changed.'
     }
-    $all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CreationDate -ErrorAction Stop)
+    $all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId -ErrorAction Stop)
     if (@($all | Where-Object { $_.ProcessId -eq $server.pid }).Count -ne 1) { throw 'Incomplete worker snapshot.' }
     Initialize-ServerOptions
     $launches = @{}
@@ -812,9 +853,9 @@ function Get-ServerLaunch($server) {
     }
     $rows = @($members.Keys | Sort-Object | ForEach-Object { @{ pid = $_; started = $members[$_] } })
     if ($server.source -eq 'windows-lmstudio') { return @{ members = $rows } }
-    $native = Get-CimInstance Win32_Process -Filter "ProcessId = $($server.pid)" -ErrorAction Stop
-    if (-not $native.CommandLine) { throw 'Missing server command.' }
     if ($server.source -eq 'windows-ollama') {
+        $native = Get-CimInstance Win32_Process -Filter "ProcessId = $($server.pid)" -ErrorAction Stop
+        if (-not $native.CommandLine) { throw 'Missing server command.' }
         $name = [regex]::Escape($server.path)
         if ($native.CommandLine -notmatch "^\s*(?:`"$name`"|$name|ollama(?:\.exe)?)\s+serve\s*$") { throw 'Check ollama serve.' }
         return @{ mode = 'serve'; members = $rows }
@@ -842,6 +883,7 @@ function Get-WindowsBoot {
 }
 
 function Test-WorkerSurvival($previous) {
+    if ($previous.Count -eq 0) { return $false }
     if ($previous.Count -gt 64) { throw 'Incomplete worker query.' }
     $snapshot = @(Get-Process -ErrorAction Stop)
     if (-not $snapshot.Count -or $PID -notin $snapshot.Id) { throw 'Incomplete process inventory.' }

@@ -160,40 +160,66 @@ foreach ($bad in '{"x":1,"x":2}', '{"disable_ollama_cloud":null}', '{"Disable_Ol
 }
 Write-Output 'PASS: Ollama settings preserve unrelated values and reject concurrent edits'
 
-# Check the accepted connection and every binding on the same native snapshot.
+# The helper must check the accepted peer and both families without a
+# management query for every HTTP request. Model the Windows IP Helper rows.
 & {
     foreach ($item in $ast.FindAll({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $node.Name -in 'Get-ModelConnection','Connect-ManagedModel'
+        $node.Name -in 'Get-ModelConnection','Connect-ManagedModel','Initialize-ServerOptions'
     }, $true)) { . ([scriptblock]::Create($item.Extent.Text)) }
+    Initialize-ServerOptions
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     $listener.Start()
     try {
         $server = @{ port = $listener.LocalEndpoint.Port; pid = 72; started = '18'; path = 'fixture' }
         function Get-ModelProcess($id) { return $server }
-        $reads = [Collections.Generic.List[int]]::new()
-        function Get-CimInstance($ClassName, $Namespace, $Filter) {
-            $reads.Add(1)
-            if ($ClassName -ne 'MSFT_NetTCPConnection' -or $Filter -ne "LocalPort = $($server.port)") { throw 'Wrong table.' }
+        function Get-CimInstance { throw 'The per-connection check waited on the management provider.' }
+        function Get-ModelTable($family) {
+            if ($family -eq 23) {
+                $six = [byte[]]::new(60)
+                $six[0] = 1
+                $six[24] = $server.port -shr 8
+                $six[25] = $server.port -band 255
+                if ($case -eq 'other') { return ,$six }
+                return ,([byte[]]::new(4))
+            }
             if (-not $listener.Pending()) { throw 'Missing connection.' }
             $peer = $listener.AcceptTcpClient()
             $remote = $peer.Client.RemoteEndPoint.Port
             $peer.Dispose()
-            @{ State = 2; LocalAddress = '127.0.0.1'; LocalPort = $server.port; OwningProcess = 72 }
-            if ($case -eq 'other') { @{ State = 2; LocalAddress = '::'; LocalPort = $server.port; OwningProcess = 80 } }
-            if ($case -eq 'peer') { $remote++ }
-            @{ State = 5; LocalAddress = '127.0.0.1'; RemoteAddress = '127.0.0.1'; RemotePort = $remote
-               LocalPort = $server.port; OwningProcess = $(if ($case -eq 'pid') { 80 } else { 72 }) }
+            $four = [byte[]]::new(52)
+            $four[0] = 2
+            foreach ($i in 4,28) {
+                $four[$i+4] = 127
+                $four[$i+7] = 1
+                $four[$i+8] = $server.port -shr 8
+                $four[$i+9] = $server.port -band 255
+                $four[$i+20] = 72
+            }
+            $four[4] = 2
+            $four[28] = 5
+            $four[40] = 127
+            $four[43] = 1
+            $four[44] = $remote -shr 8
+            $four[45] = $remote -band 255
+            switch ($case) {
+                'pid' { $four[48]++ }
+                'owner' { $four[24]++ }
+                'peer' { $four[44] = $four[44] -bxor 1 }
+                'address' { $four[40] = 10 }
+                'wildcard' { $four[8] = $four[11] = 0 }
+                'short' { $four[0]++ }
+            }
+            return ,$four
         }
-        foreach ($case in 'valid','other','pid','peer') {
-            $reads.Clear()
+        foreach ($case in 'valid','other','pid','owner','peer','address','wildcard','short') {
             $opened = $false
             try { (Connect-ManagedModel $server).Dispose(); $opened = $true } catch { }
-            if ($reads.Count -ne 1 -or $opened -ne ($case -eq 'valid')) { throw "Wrong connection decision or multiple reads for $case." }
+            if ($opened -ne ($case -eq 'valid')) { throw "Wrong connection decision for $case." }
         }
     } finally { $listener.Stop() }
 }
-Write-Output 'PASS: native process and listener checks share one fresh connection table'
+Write-Output 'PASS: native socket, owner, peer, listener and incomplete table checks'
 
 # Check a disposable process under this login. The helper must use the
 # server's own effective options even when they differ from this shell.

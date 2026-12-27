@@ -54,17 +54,16 @@ function Read-Sockets([string]$state) {
     }
 }
 function Get-ModelListeners { return @(Read-Sockets '0A') }
-function Get-ModelConnection([int]$port, [int]$remotePort) {
+function Get-ModelConnection([int]$port, [int]$remotePort, [int]$owner) {
     # Linux names the owner only after the server accepts. Windows knows it at once.
     foreach ($attempt in 1..30) {
         $found = @(Read-Sockets '01' | Where-Object { $_.port -eq $port -and $_.remotePort -eq $remotePort })
         if ($found.Count -and $found[0].pid) { break }
         Start-Sleep -Milliseconds 50
     }
-    foreach ($entry in Read-Sockets '0A') {
-        if ($entry.port -eq $port) { $entry + @{ listening = $true } }
-    }
-    foreach ($entry in $found) { $entry + @{ listening = $false } }
+    $bound = @(Read-Sockets '0A' | Where-Object { $_.port -eq $port })
+    return $found.Count -eq 1 -and $found[0].pid -eq $owner -and $found[0].remote -eq '127.0.0.1' -and
+        $found[0].address -eq '127.0.0.1' -and $bound.Count -eq 1 -and $bound[0].address -eq '127.0.0.1' -and $bound[0].pid -eq $owner
 }
 function Get-ModelProcess([int]$id) {
     if (-not $id) { return $null }
