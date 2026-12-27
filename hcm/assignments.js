@@ -99,6 +99,8 @@ function createAssignmentEditor() {
     if (!current()) html += desc("Check the service and any paused gateway, then rescan before changing access.");
     else if (boundary.serverStop)
       html += desc(`Applying changes stops ${boundary.serverStop.role === "cloud" ? "Cloud" : "Local"} Hermes, its sessions and ${boundary.serverStop.workers} active Kanban tasks. Relaunch manually.`);
+    const recheck = "Withdraw the affected assignment or pending move. Stop both environments. Pair the updated helper on this PC and recheck before and after choosing Restart in Windows.";
+    if (boundary.windowsRecheck) html += desc("Prior Windows use needs a recheck. " + recheck);
     if (!boundary.localServers.length)
       html += desc("No eligible server found. Start a server on loopback and rescan.");
     for (const row of boundary.localServers) {
@@ -125,6 +127,8 @@ function createAssignmentEditor() {
       else if (row.connectionIssue === "check")
         html += desc("HCM could not verify this connection. Check the server and pairing, then relaunch Hermes to reconnect.");
       else if (!row.listening) html += desc("Start the saved server and rescan, or withdraw it while offline.");
+      if (row.windows && row.historyIncomplete)
+        html += desc("Windows worker history is incomplete. Recheck before moving this server. " + recheck);
       if (product === "LM Studio") html += desc("Cloud access is unavailable for LM Studio.");
       if (product === "Ollama")
         html += desc(row.windows ? "Use ollama serve. Local requires Ollama cloud disabled. Confirm any account change in the paired window." : "Set OLLAMA_KV_CACHE_DISK_SIZE=0 before starting Ollama. Local also requires Ollama cloud disabled.");

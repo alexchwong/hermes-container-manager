@@ -49,11 +49,22 @@ class DiscoveryTest(unittest.TestCase):
             self.assertEqual(issue["target"], role)
             self.assertIn("relaunch Hermes", issue["next"])
             self.assertNotIn("12345", str(issue))
+            row.update(windows=True, historyIncomplete=True, id="private-canary")
+            findings = current_findings(status)
+            self.assertIn(issue, findings)
+            self.assertEqual([entry["target"] for entry in findings], [role, role])
+            self.assertIn("history is incomplete", str(findings))
+            self.assertNotIn("private-canary", str(findings))
+            self.assertNotIn("12345", str(findings))
+            row.pop("historyIncomplete")
             row.update(connectionIssue="link", role="local")
             self.assertIn("LM Link", str(current_findings(status)))
             row.pop("connectionIssue")
             row.update(active=True)
             self.assertEqual(current_findings(status), [])
+            status.update(windowsRecheck=True, localServers=[])
+            recheck, = current_findings(status)
+            self.assertIn("Restart", recheck["next"])
 
     def test_activity_uses_only_verified_fields_and_orders_records(self):
         import json

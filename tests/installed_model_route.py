@@ -18,7 +18,7 @@ import traceback
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from hcm import managed_guard, managed_runtime
+from hcm import managed_guard, managed_runtime, protected_engine
 from hcm.managed_desktop import LOCAL_TEST_TIMEOUT
 from hcm.managed_service import (
     CODE, MODEL_ROUTE, SERVICE, STATE, discard_sockets, dispatch_target, home_roots, installed_files, model_reference,
@@ -1010,18 +1010,24 @@ def installed_assign(owner, requested, answers=(), *, running=None, refused=Fals
         ref = assignment_reference(boundary, prior, owner.pw_uid, server_candidates(owner.pw_uid))
     args = command(owner, "assign-servers", ref, "--assignments", json.dumps(requested),
                    "--review-until", str(int(time.monotonic()) + 600))
+    def review(answer, expected, prompts=()):
+        status, output = terminal(args, [("Type approve to continue: ", answer), *prompts])
+        assert TOKEN not in output, "Server review exposed a token."
+        outcome = "verified" if status == 0 else protected_engine.assignment_failure(status) or "unknown"
+        assert outcome == expected, f"Server review returned {outcome}, expected {expected}."
+        return output
+
     if running:
-        status, output = terminal(args, [("Type approve to continue: ", "cancel")])
-        assert status and f"Stop {running.title()} Hermes" in output and TOKEN not in output
+        output = review("cancel", "assignment-cancelled")
+        assert f"Stop {running.title()} Hermes" in output
         observed = managed_runtime.inspect("container", identity)["State"]
         assert observed["Running"] and observed["StartedAt"] == started
         assert managed_guard.private_record(MODEL_ROUTE) == prior
-    status, output = terminal(args, [("Type approve to continue: ", "approve"), *answers])
+    review("approve", "assignment-restart" if refused else "verified", answers)
     if refused:
-        assert status and TOKEN not in output and managed_guard.private_record(MODEL_ROUTE) == prior
+        assert managed_guard.private_record(MODEL_ROUTE) == prior
         assert not prior["servers"] and not prior["enabled"]
         return
-    assert TOKEN not in output and status == 0, f"Server review failed ({status})."
     for identity in managed_guard.private_record(STATE / "boundary.json")["roles"].values():
         assert not managed_runtime.inspect("container", identity)["State"]["Running"]
 

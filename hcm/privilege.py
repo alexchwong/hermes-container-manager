@@ -1132,6 +1132,8 @@ def run(state, code):
         return 1
     result = {"status": "failed", "completed": [], "remaining": list(plan["actions"]),
               "message": "Batch interrupted or refused. Check terminal output and rescan before repeating any step."}
+    if plan.get("operation") == "assign-servers":
+        result["plan"] = {"kind": "managed", "operation": "assign-servers"}
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, stop_for_signal)
     # The explicit claim is written before any sudo call. A second runner cannot reuse it.
@@ -1225,10 +1227,8 @@ def run(state, code):
             if process.returncode and not outstanding:
                 failure = "administrator-step"
                 if plan["kind"] == "managed":
-                    from hcm.vendor_model import TOKEN_REFUSED_EXIT
-
-                    if operation == "assign-servers" and process.returncode == TOKEN_REFUSED_EXIT:
-                        failure = "model-token"
+                    if operation == "assign-servers":
+                        failure = protected_engine.assignment_failure(process.returncode) or failure
                     for line in (process.stderr or "").splitlines():
                         marker, _, code_name = line.partition(":")
                         if marker == "HCM-FAILURE" and code_name in protected_engine.FAILURES:
@@ -1240,6 +1240,12 @@ def run(state, code):
                         recovery_hints(state, updating=False)
                 result["failure"] = failure
                 result["exitCode"] = process.returncode
+                if operation == "assign-servers":
+                    if failure == "assignment-cancelled":
+                        result["status"] = "cancelled"
+                    elif failure in ("assignment-stale", "assignment-history", "assignment-restart"):
+                        result["status"] = "refused"
+                    raise ValueError(protected_engine.FAILURES[failure])
                 raise ValueError(f"{protected_engine.FAILURES[failure]} Administrator step {index + 1} "
                                  f"of {len(plan['actions'])} failed (exit code {process.returncode}).")
             if plan["kind"] == "ssh" and action == plan["effective_check"]:

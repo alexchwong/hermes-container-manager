@@ -43,7 +43,7 @@ def terminal(arguments, answers, *, seconds=200, kill_after=None):
                 os.write(screen, (waiting.pop(0)[1] + "\n").encode())
         else:
             os.killpg(child, signal.SIGKILL)
-            raise AssertionError("The private terminal did not finish: " + text[-600:])
+            raise AssertionError("The private terminal did not finish. Outcome unknown.")
         return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), text
     finally:
         os.close(screen)

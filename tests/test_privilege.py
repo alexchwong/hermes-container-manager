@@ -180,6 +180,69 @@ class PrivilegeTest(unittest.TestCase):
                     pause.assert_called_once()
 
     @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
+    def test_interactive_assignment_results_keep_only_fixed_reasons(self):
+        import io
+        import json
+        from pathlib import Path
+        import tempfile
+        from hcm import discovery, managed_service, privilege, protected_engine
+
+        for code, status in (("assignment-cancelled", "cancelled"), ("assignment-stale", "refused"),
+                             ("assignment-history", "refused"), ("assignment-workers", "failed"),
+                             ("assignment-recovery", "failed"), ("assignment-restart", "refused"),
+                             ("setup-busy", "failed"), ("docker-operation", "failed"),
+                             ("storage-full", "failed"), ("model-token", "failed"),
+                             ("protected-service", "failed"), (None, "verified")):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory)
+                plan = {**privilege.with_sudo([["/usr/bin/false"]], "Test"), "kind": "managed",
+                        "operation": "assign-servers", "awaitRestart": False}
+                key = privilege.code_for(plan)
+                record = state / f"privilege-{key}.json"
+                privilege.write_record(record, {"status": "pending", "plan": plan})
+                rc = 0
+                if code:
+                    if code.startswith("assignment-"):
+                        error = managed_service.AssignmentRefused(code)
+                    elif code == "model-token":
+                        error = managed_service.ModelTokenRefused("private-canary")
+                    elif code == "protected-service":
+                        error = PermissionError("private-canary")
+                    else:
+                        error = protected_engine.EngineRefused("private-canary", code)
+                    with (patch("sys.argv", ["hcm", "assign-servers", "ref", "--assignments", "{}"]),
+                          patch("os.geteuid", return_value=0), patch.object(managed_service, "review_assignments", side_effect=error),
+                          patch("sys.stderr", new_callable=io.StringIO) as terminal, self.assertRaises(SystemExit) as end):
+                        managed_service.main()
+                    rc = end.exception.code
+                    self.assertIsInstance(rc, int)
+                    self.assertIn(protected_engine.FAILURES[code], terminal.getvalue())
+                    self.assertNotIn("private-canary", terminal.getvalue())
+                with (patch("builtins.open", mock_open()), patch("builtins.print"), patch("builtins.input"),
+                      patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+                      patch("signal.signal"), patch.object(privilege, "current_plan", return_value=plan),
+                      patch.object(privilege, "verify_policy"),
+                      patch.object(privilege, "invoke", side_effect=[result(rc, None, None), result()]) as invoke):
+                    self.assertEqual(privilege.run(state, key), int(bool(code)))
+                    self.assertFalse(invoke.call_args_list[0].kwargs["capture"])
+                    self.assertEqual(invoke.call_count, 2)
+                saved = json.loads(record.read_text())
+                self.assertEqual(saved["status"], status)
+                self.assertEqual(saved.get("failure"), code)
+                self.assertNotIn("private-canary", record.read_text())
+                privilege.write_record(record, {**saved, "message": "private-canary"})
+                report = discovery.diagnostic_report(state, "test")
+                self.assertNotIn("private-canary", json.dumps(report))
+                row, = report["operations"]
+                self.assertEqual(row["operation"], "Model server assignments")
+                self.assertEqual(row["status"], status)
+                if code:
+                    self.assertEqual(row["reason"], discovery.REPORT_REASONS[code])
+                    self.assertEqual(row["exitCode"], rc)
+                else:
+                    self.assertNotIn("reason", row)
+
+    @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
     def test_batch_executes_every_confirmed_command_in_order(self):
         import json
         from pathlib import Path

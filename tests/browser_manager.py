@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from hcm import managed_service, server
+from hcm import managed_service, protected_engine, server
 
 REF = "a" * 64
 OTHER = "b" * 64
@@ -1357,9 +1357,12 @@ def phase3d(t):
         for i, status in enumerate(("verified", "refused", "cancelled", "pending", "unknown", "failed"), 1)],
         findings=[dict(target="local", cause="Server access is closed.", next="Check server status."),
                   dict(target="files", cause="The published copy is stale.", next="Check publication.")])
+    reason = protected_engine.FAILURES["assignment-workers"]
+    t.values["report"]["operations"][-1].update(operation="Model server assignments", reason=reason)
     t.click("Activity and diagnostics")
     dialog = t.page.locator("dialog[open]")
     expect(dialog).to_contain_text("Cause unknown")
+    expect(dialog.locator("article").nth(2)).to_contain_text(reason)
     expect(dialog).not_to_contain_text("canary")
     expect(dialog.locator("article").nth(2)).to_contain_text("Failed")
     for label in ("Verified", "Refused", "Cancelled", "Pending", "Unknown"):
@@ -1371,7 +1374,7 @@ def phase3d(t):
         t.click("Download report")
     assert save.value.suggested_filename == "hcm-report.json"
     assert "canary" not in save.value.path().read_text()
-    t.click("Review server status")
+    dialog.get_by_text("Review server status").first.click()
     assert t.calls == before
     t.click("Activity and diagnostics")
     t.click("Open File System")
@@ -1447,14 +1450,23 @@ def phase3b(t):
     assert t.calls[-1][1]["assignments"] == {key: "cloud"}
     t.click("Cancel")
     for role in ("cloud", "local"):
-        row.update(role=role, connectionIssue="check", active=False)
+        row.update(role=role, windows=True, historyIncomplete=True, connectionIssue="check", active=False)
         t.focus()
         t.see("relaunch Hermes to reconnect")
+        t.see("Windows worker history is incomplete")
         row.pop("connectionIssue")
         row.update(active=True)
         t.focus()
         t.see("Active · Model activity")
+        t.see("Windows worker history is incomplete")
         expect(t.page.get_by_text("relaunch Hermes to reconnect", exact=False)).to_have_count(0)
+        row.pop("historyIncomplete")
+        t.focus()
+        expect(t.page.get_by_text("Windows worker history is incomplete", exact=False)).to_have_count(0)
+    t.status["windowsRecheck"] = True
+    t.focus()
+    t.see("Prior Windows use needs a recheck")
+    t.status.pop("windowsRecheck")
     row.update(role="cloud", active=False, pending=True, restarted=False)
     t.status.update(serverReview=OTHER)
     t.focus()
@@ -1467,7 +1479,11 @@ def phase3b(t):
     t.click("Finish review")
     t.click("Review assignments")
     assert t.calls[-1][1]["assignments"] == {key: "cloud"}
-    t.click("Cancel")
+    reason = protected_engine.FAILURES["assignment-history"]
+    t.values["managed/result"] = dict(status="refused", message=reason)
+    t.click("Apply")
+    t.see(reason)
+    expect(t.page.locator("#outcome")).not_to_contain_text("Unconfirmed result")
 
 
 def local_servers(t):

@@ -18,6 +18,37 @@ import installed_model_route as driver
 
 
 class RecoveryParts(unittest.TestCase):
+    def test_installed_assignment_checks_exact_outcome_without_terminal_text(self):
+        from hcm.protected_engine import ASSIGNMENT_EXITS
+        private = "private-canary HCM-FAILURE:assignment-restart"
+        prior = {"servers": {}, "enabled": False}
+        with (patch.object(driver, "MODEL_ROUTE", Path(__file__)),
+              patch.object(driver.managed_guard, "private_record", side_effect=lambda path:
+                           prior if path == driver.MODEL_ROUTE else {"roles": {}}),
+              patch("hcm.managed_service.server_candidates", return_value={}),
+              patch("hcm.managed_service.assignment_reference", return_value="ref"),
+              patch.object(installed_boundary, "terminal") as terminal):
+            for status, refused, output, reason in (
+                    (ASSIGNMENT_EXITS["assignment-stale"], False, private, "assignment-stale"),
+                    (1, False, private, "unknown"), (1, True, private, "unknown"),
+                    (driver.TOKEN_REFUSED_EXIT, False, private, "model-token"),
+                    (0, True, private, "verified"), (0, False, driver.TOKEN, "token"),
+                    (ASSIGNMENT_EXITS["assignment-restart"], True, driver.TOKEN, "token"),
+                    (ASSIGNMENT_EXITS["assignment-restart"], True, private, None), (0, False, private, None)):
+                with self.subTest(status=status, refused=refused, reason=reason):
+                    terminal.reset_mock()
+                    terminal.return_value = status, output
+                    if reason:
+                        with self.assertRaises(AssertionError) as caught:
+                            driver.installed_assign(SimpleNamespace(pw_uid=1000), {}, refused=refused)
+                        message = str(caught.exception)
+                        self.assertNotIn(private, message)
+                        self.assertNotIn(driver.TOKEN, message)
+                        self.assertIn(reason, message)
+                    else:
+                        driver.installed_assign(SimpleNamespace(pw_uid=1000), {}, refused=refused)
+                    terminal.assert_called_once()
+
     @unittest.skipIf(os.getuid() == 0, "The file broker requires an ordinary owner account.")
     def test_stop_review_follows_publication_of_the_native_child(self):
         from contextlib import nullcontext

@@ -1,5 +1,8 @@
 # Development
 
+- A gap in Windows worker history during shutdown now preserves unrelated approvals.
+- Server reviews explain when to rescan, recover or recheck Windows history before moving a server.
+
 - A clean Windows shutdown preserves unrelated approvals when you withdraw one server and approve another together.
 - Cloud and Local identify closed server connections and explain how to reconnect.
 - The preserved File Browser keeps your upload selection when an older service finishes reporting its status.

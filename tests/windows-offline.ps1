@@ -230,7 +230,12 @@ foreach ($item in $ast.FindAll({ param($node)
 Initialize-ServerOptions
 # Feed synthetic inventories through the same walk used for final coverage.
 & {
-    function Get-ModelProcess($number) { return @{path='C:/Apps/ollama.exe';started=[string]$number} }
+    $products = $ast.Find({ param($node)
+        $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$modelProducts'
+    }, $true)
+    . ([scriptblock]::Create($products.Extent.Text))
+    function Get-ModelProcess($number) { return @{path=$server.path;started=[string]$number} }
+    function Get-LlamaArguments($number, $worker) { return ,@('--model','C:/model.gguf') }
     function Get-CimInstance($ClassName, $Property, $Filter, $ErrorAction) {
         if ($Filter) { return @{CommandLine='ollama serve'} }
         return $inventory
@@ -248,6 +253,22 @@ Initialize-ServerOptions
     $inventory = @((Row 100 1), (Row 400 1 'other.exe'), (Row 500 400))
     $launch = Get-ServerLaunch $server
     if ($launch.members.Count -ne 1 -or $launch.treeComplete -ne $true) { throw 'Independent server counted as a worker.' }
+    function Check-Servers($name, $other, $launcher, $complete) {
+        $server = @{pid=100; started='100'; path="C:/Apps/$name"; source=$modelProducts[$name]}
+        $inventory = @((Row 100 1 $name))
+        if ($other) { $inventory += Row 300 1 $other }
+        if ($launcher) { $inventory += Row 1 0 'launcher.exe' }
+        $launch = Get-ServerLaunch $server
+        if ($launch.members.pid -join ',' -ne '100' -or $launch.treeComplete -ne $complete) {
+            throw "Wrong worker history for $name with $other and launcher present $launcher."
+        }
+    }
+    Check-Servers 'llama-server.exe' $null $false $true
+    foreach ($live in $true,$false) {
+        Check-Servers 'llama-server.exe' 'llama-server.exe' $live $live
+        Check-Servers 'LM Studio.exe' 'ollama.exe' $live $live
+        Check-Servers 'ollama.exe' 'LM Studio.exe' $live $true
+    }
 }
 Write-Output 'PASS: intact, uncertain and separate Windows process trees'
 if ($env:OS -eq 'Windows_NT') {

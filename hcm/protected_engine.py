@@ -23,8 +23,31 @@ PROVIDER_RESULTS = {
     PROVIDER_FAILED: ("failed", "Hermes provider setup failed. Check the private terminal and retry configuration."),
 }
 
+# The private review inherits the terminal. Only its exit status reaches the popup runner.
+ASSIGNMENT_EXITS = {
+    "assignment-cancelled": 50, "assignment-stale": 51, "assignment-history": 52,
+    "assignment-workers": 53, "assignment-recovery": 54, "assignment-restart": 55,
+    "setup-busy": 56, "storage-full": 57, "docker-operation": 58, "protected-service": 59,
+    "docker-socket": 60, "docker-policy": 61, "docker-tcp": 62, "cloud-boundary": 63,
+}
+ASSIGNMENT_FAILURES = {status: code for code, status in ASSIGNMENT_EXITS.items()}
+
+
+def assignment_failure(status):
+    from hcm.vendor_model import TOKEN_REFUSED_EXIT
+
+    return "model-token" if status == TOKEN_REFUSED_EXIT else ASSIGNMENT_FAILURES.get(status)
+
+
 # Only these fixed descriptions may travel from the protected process to Activity.
 FAILURES = {
+    "assignment-cancelled": "Cancelled. No server assignments changed.",
+    "assignment-stale": "The session, workers or server selection changed. Rescan in Configure Local Providers and review again.",
+    "assignment-history": ("Windows worker history is incomplete. Withdraw any pending move and stop both environments. "
+                           "Pair the updated helper and recheck on this PC before and after choosing Restart in Windows."),
+    "assignment-workers": "Worker evidence changed. Complete recovery and review the grant again.",
+    "assignment-recovery": "Server access needs recovery. Keep both environments stopped and review recovery in Agents before retrying.",
+    "assignment-restart": "Prior workers may retain context. Stop the old server and its workers, restart it and rescan.",
     "setup-busy": "Another protected operation is running. Wait for it to finish, then rescan Agents.",
     "setup-maintenance": "Maintenance was interrupted. In Agents, open Review recovery and review interrupted maintenance before resuming setup.",
     "setup-owner": "A different account owns this installation. Sign in to Ubuntu as the original owner and rescan Agents.",

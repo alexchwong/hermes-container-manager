@@ -460,6 +460,11 @@ def windows_gaps(record):
     return gaps
 
 
+def incomplete_windows_ports(record):
+    return any(not record.get("windowsHistory", {}).get(str(port), {}).get("complete")
+               for port in record.get("withdrawnWindows", ()))
+
+
 def used_ports(record, retaining=()):
     """Which server ports each environment has used. A server that has not restarted may still hold its text."""
     found = {name: record[name] for name in ("cloudPorts",) if record.get(name)}
@@ -4419,7 +4424,7 @@ def assignment_session(guard, observed=None):
         approval = (item["Id"], state["Pid"], state["StartedAt"])
         receipt = session_evidence(guard, role, approval)
         if managed_guard.private_record(STATE / SESSION_RECORD) != receipt:
-            raise PermissionError("The running session changed. Review the gateway before changing access.")
+            raise AssignmentRefused("assignment-stale")
         workers, digest = gateway_workers(item["Id"])
         active = {"role": role, "approval": approval, "workers": workers, "digest": digest}
     return active
@@ -4768,6 +4773,12 @@ def release_windows_port(record, port):
         record.pop("windowsHistory", None)
 
 
+class AssignmentRefused(PermissionError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(protected_engine.FAILURES[code])
+
+
 def assignment_history(old, servers, pending, changes, candidates):
     """Do not infer worker exit from a new address, binary, helper or listener."""
     history = used_ports(old, retaining=servers.keys() | (old.get("pendingServers", {}).keys() & pending.keys()))
@@ -4777,12 +4788,10 @@ def assignment_history(old, servers, pending, changes, candidates):
         candidate = candidates[key]
         step = old.get("pendingServers", {}).get(key)
         if "server" in candidate:
-            incomplete = any(not history.get("windowsHistory", {}).get(str(port), {}).get("complete")
-                             for port in history.get("withdrawnWindows", ()))
+            incomplete = incomplete_windows_ports(history)
             gaps = history.get("windowsGaps", {})
             if "legacy" in gaps or (role == "cloud" and incomplete) or (role == "local" and gaps):
-                raise PermissionError("Windows worker history is incomplete. Withdraw the pending move, stop both "
-                                      "environments and pair the updated helper to recheck before and after Restart.")
+                raise AssignmentRefused("assignment-history")
         if step and "principal" in step and role == step["role"]:
             # assignment_steps already verified every worker in this exact move.
             prior = history.get("windowsHistory", {}).get(str(step["port"]))
@@ -4799,7 +4808,7 @@ def assignment_history(old, servers, pending, changes, candidates):
                 if all(client.evidence(candidate["server"], workers[i:i+64])["survivor"] is False
                        for i in range(0, len(workers), 64)):
                     continue
-            raise PermissionError("A prior server or worker may retain context. Stop it and rescan.")
+            raise AssignmentRefused("assignment-restart")
         if retained:
             history["priorWorkers"] = retained
         else:
@@ -4815,17 +4824,17 @@ def assignment_steps(changes, candidates, servers, pending):
     for key, role in changes.items():
         if role == "neither":
             if key not in servers and key not in pending:
-                raise PermissionError("The assignment was already withdrawn. Rescan before continuing.")
+                raise AssignmentRefused("assignment-stale")
             continue
         candidate = candidates.get(key)
         if (not candidate or key in servers and servers[key]["authority"]["role"] == role
                 or candidate["source"] in STUDIOS and role != "local"):
-            raise PermissionError("The selection changed or is not eligible. Rescan the changed servers.")
+            raise AssignmentRefused("assignment-stale")
         if candidate["source"] in STUDIOS:
             continue
         if key in pending and pending[key]["role"] == role:
             if not restart_proven(pending[key], candidate):
-                raise PermissionError("Stop the old server and its workers. Restart it externally and rescan.")
+                raise AssignmentRefused("assignment-restart")
             continue
         native = {}
         after = 0
@@ -4845,21 +4854,29 @@ def assignment_steps(changes, candidates, servers, pending):
 
 
 def after_drain(prior):
-    """Accept only final worker observations for the very same approved instances."""
+    """Reconcile Windows worker observations only for the same approved instances."""
     current = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None
     if current == prior:
         return prior
     if not prior or prior.get("version") != 2 or not current:
-        raise PermissionError("The server grants changed during shutdown. Review recovery.")
+        raise AssignmentRefused("assignment-recovery")
     expected = dict(prior["servers"])
     for key, item in prior["servers"].items():
         live = item["live"]
-        if live.get("coverage") == "open":
+        if live.get("coverage") == "open" and item["authority"]["source"] in WINDOWS_PROGRAMS:
             final = current.get("servers", {}).get(key, {}).get("live", {})
-            if final.get("coverage") == "complete":
-                expected[key] = {**item, "live": {**live, "coverage": "complete", "workers": final["workers"]}}
+            coverage = final.get("coverage")
+            workers = final.get("workers", [])
+            # An in-flight inspection can publish before Stop. Without a sealed
+            # interval keep every known worker and never infer an exit.
+            if coverage == "complete" or (
+                    coverage in ("open", "unknown") and isinstance(workers, list) and len(workers) <= 64
+                    and all(workers.count(pair) == 1 for pair in workers)
+                    and all(pair in workers for pair in live["workers"])
+                    and (len(workers) > len(live["workers"]) or workers == live["workers"])):
+                expected[key] = {**item, "live": {**live, "coverage": coverage, "workers": workers}}
     if current != {**prior, "servers": expected}:
-        raise PermissionError("The server review changed during shutdown. Review recovery.")
+        raise AssignmentRefused("assignment-recovery")
     return current
 
 
@@ -4869,7 +4886,9 @@ def review_assignments(reference, changes, deadline):
         raise PermissionError("Use the installed private terminal to review model servers.")
     config, runtime = owner_runtime()
     owner = config["owner"]
-    if (not time.monotonic() < deadline <= time.monotonic() + 600 or not isinstance(changes, dict) or not changes
+    if not time.monotonic() < deadline <= time.monotonic() + 600:
+        raise AssignmentRefused("assignment-stale")
+    if (not isinstance(changes, dict) or not changes
             or any(not re.fullmatch("hcm-[0-9a-f]{16}", key) or role not in ("local", "cloud", "neither")
                    for key, role in changes.items())):
         raise ValueError("Choose Local or Neither for each LM Studio server.")
@@ -4878,13 +4897,16 @@ def review_assignments(reference, changes, deadline):
         # Do not hold the maintenance lock while the owner reads or cancels.
         with state_lock():
             guard = managed_guard.Guard(runtime, STATE, installed_files())
+            if pending_maintenance() or guard.blocked:
+                raise AssignmentRefused("assignment-recovery")
             prior = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None
             old = prior or {}
             candidates = server_candidates(owner)
             session = assignment_session(guard)
-            if (pending_maintenance() or retired_binding(old) or old.get("enabled") and old.get("version") != 2
-                    or reference != assignment_reference(guard.expected, prior, owner, candidates, session)):
+            if retired_binding(old) or old.get("enabled") and old.get("version") != 2:
                 raise PermissionError("Finish recovery or withdraw the old model connection first. Rescan before applying.")
+            if reference != assignment_reference(guard.expected, prior, owner, candidates, session):
+                raise AssignmentRefused("assignment-stale")
             if session:
                 guard.approved_running = lambda item: session["approval"] == (
                     item["Id"], item["State"]["Pid"], item["State"]["StartedAt"])
@@ -4917,7 +4939,7 @@ def review_assignments(reference, changes, deadline):
                 if key in waiting:
                     print("Access will stay closed. Restart the server and its workers externally, then review again.")
         if input("Type approve to continue: ").strip() != "approve":
-            raise PermissionError("Cancelled. No server assignments changed.")
+            raise AssignmentRefused("assignment-cancelled")
         write = windows_write = None
         for key, role in changes.items():
             servers.pop(key, None)
@@ -4941,7 +4963,7 @@ def review_assignments(reference, changes, deadline):
                         print("Disable Ollama cloud for all clients of this Windows account in .ollama/server.json.")
                         print("This setting remains after withdrawal or cancellation. Restart Ollama and review again.")
                         if input("Type disable to request confirmation in the Windows helper: ").strip() != "disable":
-                            raise PermissionError("Cancelled before changing Ollama.")
+                            raise AssignmentRefused("assignment-cancelled")
                         windows_write = row["server"]
                 pending[key] = waiting[key]
                 continue
@@ -4964,18 +4986,20 @@ def review_assignments(reference, changes, deadline):
                     # There has been no managed traffic on this new grant yet.
                     item["live"]["coverage"] = "complete"
                 if item["live"]["pid"] != row["pid"] or item["live"]["start"] != row["start"]:
-                    raise PermissionError("The server changed during review. Rescan before approving.")
+                    raise AssignmentRefused("assignment-stale")
                 servers[key] = item
             finally:
                 target.close()
 
     with state_lock():
         refreshed = managed_guard.Guard(runtime, STATE, installed_files())
-        if (pending_maintenance() or refreshed.blocked or refreshed.expected != guard.expected
+        if pending_maintenance() or refreshed.blocked:
+            raise AssignmentRefused("assignment-recovery")
+        if (refreshed.expected != guard.expected
                 or refreshed.worker != guard.worker or assignment_session(refreshed) != session
                 or prior != (managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None)
                 or time.monotonic() >= deadline):
-            raise PermissionError("The installation, session, workers or review changed. Refresh Managed Hermes.")
+            raise AssignmentRefused("assignment-stale")
         root = guard.check()
         history = assignment_history(old, servers, pending, changes, candidates)
         record = {"version": 2, "revision": secrets.token_hex(8), "servers": servers, "role": "local",
@@ -5008,21 +5032,21 @@ def review_assignments(reference, changes, deadline):
         guard.check()
         if (prior != (managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None)
                 or candidates != server_candidates(owner) or time.monotonic() >= deadline):
-            raise PermissionError("Server access changed. Review again.")
+            raise AssignmentRefused("assignment-stale")
         for key, step in waiting.items():
             if "principal" in step:
                 snapshot = HelperClient(HELPER_SOCKET).evidence(candidates[key]["server"])
                 if step["processes"] != [[row["pid"], row["started"]] for row in snapshot["launch"]["members"]]:
-                    raise PermissionError("Windows workers changed. Rescan before reviewing assignments.")
+                    raise AssignmentRefused("assignment-stale")
                 step["after"] = int(snapshot["observed"])
         if assignment_session(guard) != session or time.monotonic() >= deadline:
-            raise PermissionError("The session, workers or review changed. Refresh Managed Hermes.")
+            raise AssignmentRefused("assignment-stale")
         managed_guard.durable_record(journal, intent)
         quiesce(guard)
         guard.approved_running = lambda item: False
         guard.check()
         if os.path.lexists(STATE / SESSION_RECORD) or os.path.lexists(STATE / "incident.json"):
-            raise PermissionError("Could not verify the stopped session and grants. Review recovery.")
+            raise AssignmentRefused("assignment-recovery")
         drained = after_drain(prior)
         if drained != prior:
             checked_assignments(drained, owner)
@@ -5060,10 +5084,10 @@ def review_assignments(reference, changes, deadline):
             checked_assignments(closed, owner)
             intent["closed"] = closed
             if any(len(json.dumps(value).encode()) > 512 * 1024 for value in (record, intent)):
-                raise PermissionError("Worker history exceeds the storage limit. Review recovery.")
+                raise AssignmentRefused("assignment-recovery")
             managed_guard.durable_record(journal, intent)
             if granting_access and changed:
-                raise PermissionError("Worker evidence changed. Complete recovery and review the grant again.")
+                raise AssignmentRefused("assignment-workers")
         managed_guard.durable_record(MODEL_ROUTE, closed)
         if write:
             disable_ollama(*write, record["revision"])
@@ -5071,7 +5095,7 @@ def review_assignments(reference, changes, deadline):
             if "principal" in step:
                 continue
             if serving_processes(candidates[key]["pid"]) != step["processes"]:
-                raise PermissionError("Server workers changed. Access is closed. Review recovery before continuing.")
+                raise AssignmentRefused("assignment-workers")
             step["after"] = boot_ticks()
         managed_guard.durable_record(path, policy, 0o644)
         review_local_choices(runtime, profiles, policy["providers"], granting=granting, announce=True)
@@ -5082,7 +5106,7 @@ def review_assignments(reference, changes, deadline):
                 assigned_target(owner, servers[key]).close()
         managed_guard.durable_record(MODEL_ROUTE, record)
         if managed_guard.private_record(MODEL_ROUTE) != record:
-            raise PermissionError("Could not verify server access. Keep Hermes stopped and review recovery.")
+            raise AssignmentRefused("assignment-recovery")
         publish_server_boundary(guard, journal, guard.expected)
         start_after_review()
         if windows_write:
@@ -6791,11 +6815,21 @@ class RunningModel:
                 if temporary:
                     self.close()
 
-    def route_status(self, server):
+    def assignment_status(self, rows, record):
+        # A withdrawn port or older gap cannot identify a newly discovered server.
+        saved = record.get("servers", {})
+        return {"windowsRecheck": bool(windows_gaps(record) or incomplete_windows_ports(record)),
+                "localServers": [self.route_status(row, saved.get(row["id"])) for row in rows]}
+
+    def route_status(self, server, assignment=None):
         """A failed check belongs to this connection, never to the whole launch."""
         channel = self.channels.get(server["id"])
         available = channel is not None and channel.target is not None
         row = {**server, "active": server["listening"] and available and not channel.fenced}
+        if assignment and server["windows"]:
+            coverage = assignment["live"].get("coverage")
+            if coverage != "complete" and not (coverage == "open" and available):
+                row["historyIncomplete"] = True
         if available and channel.fenced:
             row["connectionIssue"] = "link" if channel.lease and channel.lease.closed else "check"
         elif row["active"]:
@@ -7069,7 +7103,7 @@ def serve():
                     evidence["serverStop"] = {"role": active["role"], "workers": active["workers"]}
             except (OSError, RuntimeError, ValueError, KeyError):
                 evidence["serverReview"] = None
-            evidence["localServers"] = [model.route_status(row) for row in rows]
+            evidence.update(model.assignment_status(rows, binding or {}))
         if binding and binding["enabled"]:
             evidence["modelEnvironment"] = binding["role"]
         evidence["backups"] = restore_choices(guard.expected)
@@ -7399,7 +7433,7 @@ def main():
         raise SystemExit(TOKEN_REFUSED_EXIT) from None
     except (OSError, RuntimeError, ValueError, KeyError, EOFError, GetPassWarning, subprocess.SubprocessError) as error:
         code = "protected-service"
-        if isinstance(error, protected_engine.EngineRefused) and error.code in protected_engine.FAILURES:
+        if isinstance(error, (AssignmentRefused, protected_engine.EngineRefused)) and error.code in protected_engine.FAILURES:
             code = error.code
         elif isinstance(error, managed_backup.BackupRejected):
             code = error.code
@@ -7409,8 +7443,13 @@ def main():
             code = "cloud-boundary"
         elif isinstance(error, managed_runtime.RuntimeRefused):
             code = "docker-operation"
+        elif args.operation == "assign-servers" and pending_maintenance():
+            code = "assignment-recovery"
         # Never send arbitrary exception text, subprocess output or paths to the caller.
         print(f"HCM-FAILURE:{code}", file=sys.stderr)
+        if args.operation == "assign-servers" and code in protected_engine.ASSIGNMENT_EXITS:
+            print(protected_engine.FAILURES[code], file=sys.stderr)
+            raise SystemExit(protected_engine.ASSIGNMENT_EXITS[code]) from None
         if code == "update-cleanup":
             raise SystemExit(UPDATE_CLEANUP_EXIT) from None
         raise SystemExit(protected_engine.FAILURES[code]) from None

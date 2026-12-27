@@ -209,11 +209,16 @@ def current_findings(status):
         if key in status.get("networkFindings", []):
             add("cloud", cause, next_step)
     servers = status.get("localServers") or []
+    if status.get("windowsRecheck"):
+        add("local", "Prior Windows use needs a recheck.", FAILURES["assignment-history"])
     for role in ("cloud", "local"):
         if any(row.get("pending") and row.get("role") == role for row in servers):
             add(role, "A server restart or renewed approval is outstanding.",
                 "Check the process and finish the assignment review. Changing models alone needs no reconnect.")
         assigned = [row for row in servers if row.get("role") == role and not row.get("pending")]
+        if any(row.get("windows") and row.get("historyIncomplete") for row in assigned):
+            add(role, "Windows worker history is incomplete.",
+                "Before moving the server, withdraw it, stop both environments and use the paired helper to recheck before and after Windows Restart.")
         if any(row.get("connectionIssue") == "link" for row in assigned):
             add(role, "HCM could not verify LM Link.", "Disable LM Link, check the CLI and relaunch Hermes.")
         if any(row.get("connectionIssue") == "check" for row in assigned):
@@ -247,7 +252,7 @@ def diagnostic_report(state, platform, status_evidence=None):
             if isinstance(entry.get(key), list):
                 row[key] = len(entry[key])
         failure = entry.get("failure")
-        if kind == "privilege" and status == "failed" and isinstance(failure, str) and failure in FAILURES:
+        if kind == "privilege" and status in ("failed", "cancelled", "refused") and isinstance(failure, str) and failure in FAILURES:
             row["reason"] = REPORT_REASONS[failure]
             if type(entry.get("exitCode")) is int and -255 <= entry["exitCode"] <= 255:
                 row["exitCode"] = entry["exitCode"]

@@ -626,7 +626,7 @@
         if (entry.firstInstall) return p;
         if (entry.plan?.steps?.some((s) => s.kind === "hcm") && p.status === "verified") return notice(restart);
         if (entry.body.operation === "setup") resume = p.status !== "verified";
-        if (!["verified", "paused", "failed", "cancelled"].includes(p.status)) return lost(entry);
+        if (!["verified", "paused", "failed", "cancelled", "refused"].includes(p.status)) return lost(entry);
         const savedInventory = storage;
         await core();
         if (entry.family === "workflow" && p.next) {
@@ -643,6 +643,7 @@
         if (p.status === "verified") await verified(entry, p, savedInventory);
         else {
           storage = recovery = null;
+          if (entry.body.operation === "assign-servers" && p.message) return notice(p.message);
           notice(
             (p.failure ? "Backup rejected or changed. " : "") +
               (p.message || p.status) +

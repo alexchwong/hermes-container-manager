@@ -60,6 +60,29 @@ class AssignmentTest(unittest.TestCase):
         with patch("builtins.input", side_effect=[answer, "b" * 64, "b" * 64]):
             service.review_assignments(ref or self.reference(), changes, int(time.monotonic()) + 600)
 
+    def test_assignment_terminal_reports_cancel_stale_recovery_and_success(self):
+        from contextlib import redirect_stderr
+        from types import SimpleNamespace
+        args = ["managed_service.py", "assign-servers", self.reference(), "--assignments",
+                json.dumps(self.changes), "--review-until", str(int(time.monotonic()) + 600)]
+        with (patch.object(service, "os", SimpleNamespace(**{**vars(os), "geteuid": lambda: 0})),
+              patch.object(service.sys, "argv", args)):
+            for code, answer in (("assignment-cancelled", "cancel"), ("assignment-stale", "approve"),
+                                 ("assignment-recovery", "approve")):
+                args[2] = "0"*64 if code == "assignment-stale" else self.reference()
+                with (self.subTest(code=code), redirect_stderr(io.StringIO()) as err,
+                      patch.object(service, "pending_maintenance", return_value=code == "assignment-recovery"),
+                      patch("builtins.input", return_value=answer), self.assertRaises(SystemExit) as exit):
+                    service.main()
+                self.assertIn("HCM-FAILURE:" + code, err.getvalue())
+                self.assertEqual(service.protected_engine.ASSIGNMENT_EXITS[code], exit.exception.code)
+                self.assertFalse(self.route.exists() or self.journal.exists())
+                self.stop.assert_not_called()
+            with patch("builtins.input", side_effect=["approve", "b"*64, "b"*64]), redirect_stderr(io.StringIO()) as err:
+                service.main()
+            self.assertEqual(err.getvalue(), "")
+            self.assertEqual(set(managed_guard.private_record(self.route)["servers"]), set(self.keys))
+
     def test_paused_writer_recovery_keeps_server_approvals_and_checks_stopped_identity(self):
         self.apply(self.changes)
         before = self.route.read_bytes(), self.policy.read_bytes()
@@ -218,8 +241,9 @@ class AssignmentTest(unittest.TestCase):
             with self.assertRaisesRegex(PermissionError, "session, workers"):
                 self.apply(changes, ref)
             workers.side_effect = None
-            with self.assertRaises(ValueError):
+            with self.assertRaises(service.AssignmentRefused) as expired:
                 service.review_assignments(ref, changes, int(time.monotonic()) - 1)
+            self.assertEqual(expired.exception.code, "assignment-stale")
             self.stop.assert_not_called()
             self.assertFalse(self.journal.exists())
             self.assertEqual(managed_guard.private_record(self.route), before)
@@ -361,7 +385,9 @@ class AssignmentTest(unittest.TestCase):
         self.apply({key: "local", keep: "local"})
         initial = managed_guard.private_record(self.route)
         policy = json.loads(self.policy.read_bytes())
-        for case in ("combined", "withdraw", "add", "stopped", "missing", "unpaired", "detached", "earlier", "changed", "interrupt"):
+        for case in ("combined", "withdraw", "add", "stopped", "missing", "unpaired", "detached", "earlier",
+                     "gap", "gap-withdraw", "gap-other", "extra", "extra-withdraw", "extra-gap",
+                     "changed", "interrupt", "revision", "identity", "lost-worker", "duplicate"):
             with self.subTest(case=case):
                 managed_guard.durable_record(self.route, initial)
                 managed_guard.durable_record(self.policy, policy, 0o644)
@@ -372,6 +398,9 @@ class AssignmentTest(unittest.TestCase):
                 record = managed_guard.private_record(self.route)
                 target = model.server_routes("local", record, record["servers"], model.work, True)[key][0]
                 model.channels[key] = Mock(assignment=record["servers"][key], revision=record["revision"], target=target)
+                if case == "lost-worker":
+                    record["servers"][key]["live"]["workers"].append([777, "222"])
+                    managed_guard.durable_record(self.route, record)
                 if case == "earlier":
                     # The ambiguous worker disappears before the last sample.
                     earlier = sample(server)
@@ -380,7 +409,7 @@ class AssignmentTest(unittest.TestCase):
                     target.launch_identity()
                     helper.evidence.side_effect = sample
                 def drain(_):
-                    if case == "missing":
+                    if case in ("missing", "lost-worker"):
                         helper.evidence.side_effect = OSError("offline")
                     if case == "unpaired":
                         helper.code = None
@@ -399,19 +428,50 @@ class AssignmentTest(unittest.TestCase):
                     managed_guard.durable_record(service.STATE / service.SESSION_RECORD, receipt)
                     model.work.callback(service.retire_session)
                     with patch.object(service, "session_evidence", return_value=receipt):
+                        if case.startswith(("gap", "extra")):
+                            # A scheduled sample publishes after intent, before Stop cancels inspections.
+                            self.assertTrue(self.journal.exists())
+                            late = sample(server)
+                            if case.startswith("extra"):
+                                late["launch"]["members"].append({"pid": 777, "started": "222"})
+                            late["launch"]["treeComplete"] = "gap" not in case
+                            helper.evidence.side_effect = [late]
+                            model.remember_workers(key, model.channels[key])
+                            receipt["grants"] = managed_guard.reference(managed_guard.private_record(self.route))
+                            helper.evidence.side_effect = OSError("final sample missed")
                         model.close()
+                    if case in ("revision", "identity", "lost-worker", "duplicate"):
+                        altered = managed_guard.private_record(self.route)
+                        if case == "revision":
+                            altered["revision"] = "b" * 16
+                        elif case == "duplicate":
+                            live = altered["servers"][key]["live"]
+                            live["workers"].append(live["workers"][0])
+                            live["coverage"] = "open"
+                        elif case == "lost-worker":
+                            live = altered["servers"][key]["live"]
+                            live["workers"].pop()
+                            live["coverage"] = "unknown"
+                        else:
+                            altered["servers"][key]["authority"]["principal"] = "other/S-1-5-21-1001"
+                        managed_guard.durable_record(self.route, altered)
                     helper.evidence.side_effect = AssertionError("helper unavailable after drain")
                 self.stop.side_effect = drain
                 changes = {key: "neither", new: "local"}
-                if case == "withdraw":
+                if case.endswith("withdraw"):
                     del changes[new]
+                if case == "gap-other":
+                    changes = {keep: "neither"}
                 if case == "add":
                     del changes[key]
                 if case == "stopped":
                     drain(None)
                     self.stop.side_effect = None
-                if case in ("changed", "interrupt"):
-                    if case == "changed":
+                if case in ("changed", "interrupt", "extra", "extra-gap", "revision", "identity", "lost-worker", "duplicate"):
+                    if case in ("revision", "identity", "lost-worker", "duplicate"):
+                        with self.assertRaisesRegex(PermissionError, "review recovery"):
+                            self.apply(changes)
+                    elif case != "interrupt":
                         with self.assertRaisesRegex(PermissionError, "Worker evidence changed"):
                             self.apply(changes)
                     else:
@@ -422,25 +482,33 @@ class AssignmentTest(unittest.TestCase):
                     recovered = managed_guard.private_record(self.route)
                     self.assertFalse(recovered["servers"])
                     proof = recovered["windowsHistory"]["11434"]
-                    if case == "changed":
+                    if case in ("changed", "extra", "extra-gap", "lost-worker"):
                         self.assertIn([777, "222"], proof["workers"])
-                    else:
+                        self.assertIn(["local", "windows", proof["workers"]], recovered["priorWorkers"])
+                        self.assertEqual(proof["complete"], case == "changed")
+                    elif case == "interrupt":
                         self.assertTrue(proof["complete"])
                 else:
                     self.apply(changes)
                     saved = managed_guard.private_record(self.route)
-                    self.assertEqual(saved["servers"][keep], initial["servers"][keep])
-                    self.assertEqual(key in saved["servers"], case == "add")
-                    self.assertEqual(new in saved["servers"], case != "withdraw")
-                    if case != "add":
+                    if case == "gap-other":
+                        self.assertEqual(set(saved["servers"]), {key})
+                        self.assertEqual(saved["servers"][key]["live"]["coverage"], "unknown")
+                    else:
+                        self.assertEqual(saved["servers"][keep], initial["servers"][keep])
+                        self.assertEqual(key in saved["servers"], case == "add")
+                        self.assertEqual(new in saved["servers"], new in changes)
+                    if key in changes:
                         proof = saved["windowsHistory"]["11434"]
-                        self.assertEqual(proof["complete"], case not in ("missing", "unpaired", "detached", "earlier"))
-                        self.assertEqual(proof["workers"], [[556, "200"]])
+                        self.assertEqual(proof["complete"], case in ("combined", "withdraw", "stopped"))
+                        workers = [[556, "200"]] + ([[777, "222"]] if case == "extra-withdraw" else [])
+                        self.assertEqual(proof["workers"], workers)
                         self.assertIn(["local", "windows", proof["workers"]], saved["priorWorkers"])
                     current = json.loads(self.policy.read_bytes())
                     self.assertEqual(current["kanban"], policy["kanban"])
                     self.assertEqual(set(current["providers"]), set(saved["servers"]))
                 self.assertFalse(self.journal.exists())
+                self.assertFalse((service.STATE / service.SESSION_RECORD).exists())
 
     def test_final_worker_observation_covers_both_moves_and_via_neither(self):
         self.guard.lock = service.threading.RLock()
@@ -469,7 +537,10 @@ class AssignmentTest(unittest.TestCase):
             self.apply({key: "local"})
             restart()
             self.apply({key: "local"})
-            for role, destination in (("local", "cloud"), ("cloud", "local")):
+            for role, destination, missed, via_neither in (
+                    ("local", "cloud", False, False), ("cloud", "local", False, True),
+                    ("local", "cloud", True, False), ("cloud", "local", True, False),
+                    ("local", "cloud", True, True), ("cloud", "local", True, True)):
                 session = service.RunningModel(self.guard)
                 session.helper, session.role = helper, role
                 record = managed_guard.private_record(self.route)
@@ -485,7 +556,12 @@ class AssignmentTest(unittest.TestCase):
                     managed_guard.durable_record(service.STATE / service.SESSION_RECORD, receipt)
                     session.work.callback(service.retire_session)
                     with patch.object(service, "session_evidence", return_value=receipt):
+                        if missed:
+                            session.remember_workers(key, channel)
+                            receipt["grants"] = managed_guard.reference(managed_guard.private_record(self.route))
+                            helper.evidence.side_effect = OSError("missed final sample")
                         session.close()
+                        helper.evidence.side_effect = sample
                 self.stop.side_effect = drain
                 write = managed_guard.durable_record
                 recovery = []
@@ -494,7 +570,7 @@ class AssignmentTest(unittest.TestCase):
                         recovery.append(managed_guard.private_record(self.journal)["closed"])
                     write(path, value, *args)
                 with patch.object(managed_guard, "durable_record", side_effect=observe):
-                    self.apply({key: destination if role == "local" else "neither"})
+                    self.apply({key: "neither" if via_neither else destination})
                 self.assertTrue(recovery)
                 for closed in recovery:
                     self.assertFalse(closed["enabled"])
@@ -503,12 +579,14 @@ class AssignmentTest(unittest.TestCase):
                 withdrawn = managed_guard.private_record(self.route)
                 self.assertFalse(withdrawn["enabled"])
                 self.assertIn([777, "222"], withdrawn["priorWorkers"][0][2])
-                if role == "local":
+                if not via_neither:
                     self.assertIn([777, "222"], withdrawn["pendingServers"][key]["processes"])
+                if role == "local":
                     self.assertIn([777, "222"], withdrawn["windowsHistory"]["11434"]["workers"])
-                    self.assertTrue(withdrawn["windowsHistory"]["11434"]["complete"])
+                    self.assertEqual(withdrawn["windowsHistory"]["11434"]["complete"], not missed)
                 else:
-                    self.assertFalse(withdrawn.get("windowsGaps"))
+                    self.assertEqual(bool(withdrawn.get("windowsGaps")), missed)
+                if via_neither:
                     restart()
                     self.apply({key: destination})
                 restart()
@@ -516,6 +594,17 @@ class AssignmentTest(unittest.TestCase):
                     self.apply({key: destination})
                 self.assertFalse(managed_guard.private_record(self.route)["enabled"])
                 state["alive"] = False
+                if missed:
+                    with self.assertRaisesRegex(service.AssignmentRefused, "history is incomplete"):
+                        self.apply({key: destination})
+                    self.assertFalse(managed_guard.private_record(self.route)["enabled"])
+                    self.apply({key: "neither"})
+                    for boot in (1, 2):
+                        helper.compare_workers.return_value = dict(principal=server["principal"], survivor=False,
+                            boot="a"*32 + "/" + str(boot)*32 + f"/{boot}/0")
+                        self.assertEqual(bool(session.settle_windows()), boot == 1)
+                    self.apply({key: destination})
+                    restart()
                 self.apply({key: destination})
                 approved = managed_guard.private_record(self.route)["servers"][key]
                 self.assertEqual(approved["authority"]["role"], destination)
@@ -539,6 +628,11 @@ class AssignmentTest(unittest.TestCase):
                 channel = Mock(assignment=item, revision=record["revision"])
                 channel.target.pairing = helper.code
                 model.channels["old"] = channel
+                channel.fenced = False
+                rows = [dict(id="old", windows=True, role=role, listening=True)]
+                active, = model.assignment_status(rows, record)["localServers"]
+                self.assertTrue(active["active"])
+                self.assertEqual(active.get("historyIncomplete", False), failure in ("legacy", "unknown"))
                 if failure == "interrupt":
                     model.work.callback(Mock(side_effect=InterruptedError()))
                     with self.assertRaises(InterruptedError):
@@ -558,8 +652,12 @@ class AssignmentTest(unittest.TestCase):
                         model.close()
                     self.assertEqual(channel.target.server_record.called, failure not in ("legacy", "unknown"))
                 self.assertEqual(managed_guard.private_record(self.route), record)
+                stopped, = model.assignment_status(rows, record)["localServers"]
+                self.assertFalse(stopped["active"])
+                self.assertTrue(stopped["historyIncomplete"])
                 service.disable_route()
                 withdrawn = managed_guard.private_record(self.route)
+                self.assertTrue(model.assignment_status([], withdrawn)["windowsRecheck"])
                 self.assertEqual(withdrawn["priorWorkers"], [[role, "windows", [[55, "123"]]]])
                 args = ({"new": item}, {}, {"new": destination}, {"new": {"server": {}}})
                 with patch.object(service, "HelperClient", return_value=helper):
@@ -569,6 +667,8 @@ class AssignmentTest(unittest.TestCase):
                         helper.compare_workers.return_value = dict(principal=principal, survivor=False,
                             boot="a"*32 + "/" + str(i)*32 + f"/{i}/0")
                         self.assertEqual(bool(model.settle_windows()), i == 1)
+                        status = model.assignment_status([], managed_guard.private_record(self.route))
+                        self.assertEqual(status["windowsRecheck"], i == 1)
                     cleared = managed_guard.private_record(self.route)
                     self.assertFalse(cleared["enabled"])
                     self.assertEqual(service.assignment_history(cleared, *args), {})

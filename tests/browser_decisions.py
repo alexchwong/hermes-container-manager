@@ -1013,16 +1013,28 @@ def check_session_controls():
                 button("Cancel").click()
                 local["reconnectRequired"] = False
                 for role in ("cloud", "local"):
-                    status["localServers"][0].update(windows=True, role=role, product="Ollama", connectionIssue="check")
+                    status["localServers"][0].update(windows=True, role=role, product="Ollama",
+                                                     historyIncomplete=True, connectionIssue="check")
                     page.reload()
                     button("Configure Local Providers").click()
                     expect(access).to_contain_text("relaunch Hermes to reconnect")
+                    expect(access).to_contain_text("Windows worker history is incomplete")
                     status["localServers"][0].pop("connectionIssue")
                     status["localServers"][0]["active"] = True
                     page.reload()
                     button("Configure Local Providers").click()
                     expect(access).to_contain_text("Active · Model activity")
+                    expect(access).to_contain_text("Windows worker history is incomplete")
                     expect(access).not_to_contain_text("relaunch Hermes to reconnect")
+                    status["localServers"][0].pop("historyIncomplete")
+                    page.reload()
+                    button("Configure Local Providers").click()
+                    expect(access).not_to_contain_text("Windows worker history is incomplete")
+                status["windowsRecheck"] = True
+                page.reload()
+                button("Configure Local Providers").click()
+                expect(access).to_contain_text("Prior Windows use needs a recheck")
+                status.pop("windowsRecheck")
                 page.reload()
                 expect(card).to_contain_text("Local servers")
                 expect(button("Launch Local Hermes")).to_be_visible()
