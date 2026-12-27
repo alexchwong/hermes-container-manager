@@ -1358,7 +1358,7 @@ def phase3d(t):
         findings=[dict(target="local", cause="Server access is closed.", next="Check server status."),
                   dict(target="files", cause="The published copy is stale.", next="Check publication.")])
     reason = protected_engine.FAILURES["assignment-workers"]
-    t.values["report"]["operations"][-1].update(operation="Model server assignments", reason=reason)
+    t.values["report"]["operations"][-1].update(operation="Model server assignments", reason=reason, recovery=True)
     t.click("Activity and diagnostics")
     dialog = t.page.locator("dialog[open]")
     expect(dialog).to_contain_text("Cause unknown")
@@ -1374,7 +1374,7 @@ def phase3d(t):
         t.click("Download report")
     assert save.value.suggested_filename == "hcm-report.json"
     assert "canary" not in save.value.path().read_text()
-    dialog.get_by_text("Review server status").first.click()
+    dialog.locator("article").nth(2).get_by_text("Go to recovery").click()
     assert t.calls == before
     t.values["report"]["operations"][-1].update(
         reason=protected_engine.FAILURES["assignment-storage-full"], recovery=True)

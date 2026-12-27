@@ -101,7 +101,9 @@ class AssignmentTest(unittest.TestCase):
             self.assertNotIn("private-canary", err.getvalue())
             self.assertEqual(service.protected_engine.ASSIGNMENT_EXITS[reason], end.exception.code)
 
-        for reason, error in (("docker-operation", service.managed_runtime.RuntimeRefused("private-canary")),
+        for reason, error in (*[(code, service.protected_engine.EngineRefused("private-canary", code))
+                                for code in ("docker-socket", "docker-policy", "docker-tcp")],
+                              ("docker-operation", service.managed_runtime.RuntimeRefused("private-canary")),
                               ("storage-full", OSError(errno.ENOSPC, "private-canary")),
                               ("cloud-boundary", service.cloud_boundary.BoundaryRefused("private-canary"))):
             with patch.object(self.guard, "check", side_effect=error):
@@ -406,10 +408,12 @@ class AssignmentTest(unittest.TestCase):
         original = managed_guard.private_record(self.route)
         policy = json.loads(self.policy.read_bytes())
         key = service.server_key(self.owner, 11434, "a"*64, "ollama")
+        self.guard.expected["roles"] = {"local": "a"*64, "cloud": "b"*64}
+        self.guard.worker = None
         boot = service.managed_inference.BOOT_ID
         child = [os.getpid(), service.managed_inference.process_start(os.getpid())]
         for role, destination in (("cloud", "local"), ("local", "cloud")):
-            for action in ("withdraw", "interrupt", "other"):
+            for action in ("withdraw", "interrupt", "other", "incident", "legacy", "journal", "policy", "boundary"):
                 with self.subTest(role=role, action=action):
                     record = deepcopy(original)
                     authority = dict(owner=self.owner, source="ollama", role=role, port=11434,
@@ -423,19 +427,46 @@ class AssignmentTest(unittest.TestCase):
                         self.assertTrue(self.journal.exists())
                         live["workers"].append(child)
                         managed_guard.durable_record(self.route, record)
-                        if action == "interrupt":
+                        if action not in ("withdraw", "other"):
                             raise InterruptedError
                     self.stop.side_effect = drain
-                    if action == "interrupt":
+                    if action not in ("withdraw", "other"):
                         with self.assertRaises(InterruptedError):
                             self.apply({key: "neither"})
                         self.stop.side_effect = None
-                        service.recover_servers(self.guard, service.interrupted_change())
+                        intent = service.interrupted_change()
+                        self.guard.blocked = action == "incident"
+                        if self.guard.blocked:
+                            self.guard.incident = service.STATE / "incident.json"
+                            managed_guard.durable_record(self.guard.incident, {"scope": "both"})
+                        if action in ("legacy", "journal", "policy", "boundary"):
+                            write = managed_guard.durable_record
+                            stop_at = {"legacy": self.route, "journal": self.journal, "policy": self.policy,
+                                       "boundary": service.STATE / "boundary.json"}[action]
+                            def interrupt(path, *args):
+                                write(path, *args)
+                                if path == stop_at:
+                                    raise InterruptedError
+                            with patch.object(managed_guard, "durable_record", side_effect=interrupt), self.assertRaises(InterruptedError):
+                                service.recover_servers(self.guard, intent)
+                            if action == "legacy":
+                                # v13 wrote the richer closed record with the original intent still on disk.
+                                write(self.journal, intent)
+                            elif action == "journal":
+                                self.assertIn([role, boot, [child]], service.interrupted_change()["closed"]["priorWorkers"])
+                            else:
+                                self.assertEqual(service.interrupted_change()["closed"], managed_guard.private_record(self.route))
+                        with patch.object(managed_guard, "halt", return_value=True):
+                            service.recover_servers(self.guard, service.interrupted_change())
+                        if self.guard.blocked:
+                            self.assertTrue(self.guard.incident.exists())
+                            self.guard.blocked = False
+                            self.guard.incident.rename(service.STATE / ("reviewed-" + role))
                     else:
                         self.apply({self.keys[0] if action == "other" else key: "neither"})
                     saved = managed_guard.private_record(self.route)
                     self.assertFalse(self.journal.exists())
-                    self.assertEqual(self.keys[1] in saved["servers"], action != "interrupt")
+                    self.assertEqual(self.keys[1] in saved["servers"], action in ("withdraw", "other"))
                     if action == "other":
                         self.assertIn(child, saved["servers"][key]["live"]["workers"])
                         continue
@@ -445,6 +476,37 @@ class AssignmentTest(unittest.TestCase):
                         service.assignment_history(*args)
                     with patch.object(service.managed_inference, "process_start", return_value=None):
                         self.assertNotIn("priorWorkers", service.assignment_history(*args))
+
+    def test_repeated_recovery_keeps_windows_worker_and_gaps(self):
+        self.apply(self.changes)
+        self.stop.side_effect = InterruptedError
+        with self.assertRaises(InterruptedError):
+            self.apply(dict.fromkeys(self.keys, "neither"))
+        self.stop.side_effect = None
+        principal = "host/S-1-5-21-1001"
+        intent = service.interrupted_change()
+        first = [[556, "200"]]
+        both = first + [[777, "222"]]
+        def history(workers):
+            return dict(workerProof=True, priorWorkers=[["local", "windows", workers]],
+                        withdrawnWindows=[11434], windowsHistory={"11434": dict(
+                            principal=principal, workers=workers, complete=False)})
+        intent["closed"].update(history(first))
+        managed_guard.durable_record(self.journal, intent)
+        managed_guard.durable_record(self.route, dict(intent["closed"], **history(both), windowsGaps={principal: {}}))
+        with patch.object(service, "publish_server_boundary", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            service.recover_servers(self.guard, service.interrupted_change())
+        service.recover_servers(self.guard, service.interrupted_change())
+        saved = managed_guard.private_record(self.route)
+        self.assertFalse(saved["servers"])
+        self.assertEqual(saved["windowsGaps"], {principal: {}})
+        for field, value in history(both).items():
+            self.assertEqual(saved[field], value)
+        for role in ("local", "cloud"):
+            with self.assertRaises(service.AssignmentRefused) as refused:
+                service.assignment_history(saved, {"new": {"authority": {"source": "windows-ollama"}}},
+                                           {}, {"new": role}, {"new": {"server": {}}})
+            self.assertEqual(refused.exception.code, "assignment-history")
 
     def test_active_windows_batch_preserves_independent_approvals(self):
         self.guard.lock = service.threading.RLock()
@@ -471,7 +533,16 @@ class AssignmentTest(unittest.TestCase):
         self.stop.assert_not_called()
         helper.disable_cloud.assert_not_called()
         self.assertFalse(self.journal.exists() or self.route.exists())
-        self.apply({key: "local"})
+        with patch.object(service.managed_inference.WindowsNative, "ollama_disabled", return_value=False), \
+                patch("builtins.input", side_effect=["approve", "disable"]), self.assertRaises(service.AssignmentRefused) as outcome:
+            helper.disable_cloud.return_value = False
+            service.review_assignments(self.reference(), {key: "local"}, int(time.monotonic()) + 600)
+        self.assertEqual(outcome.exception.code, "assignment-ollama")
+        helper.disable_cloud.assert_called_once()
+        self.assertFalse(self.journal.exists())
+        saved = managed_guard.private_record(self.route)
+        self.assertIn(key, saved["pendingServers"])
+        self.assertFalse(saved["servers"])
         server.update(pid=556, started="200")
         self.apply({key: "local", keep: "local"})
         initial = managed_guard.private_record(self.route)

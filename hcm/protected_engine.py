@@ -31,6 +31,8 @@ ASSIGNMENT_EXITS = {
     "docker-socket": 60, "docker-policy": 61, "docker-tcp": 62, "cloud-boundary": 63,
     "assignment-docker-operation": 64, "assignment-storage-full": 65,
     "assignment-cloud-boundary": 66, "assignment-saved": 67,
+    "assignment-docker-socket": 68, "assignment-docker-policy": 69,
+    "assignment-docker-tcp": 70, "assignment-ollama": 71,
 }
 ASSIGNMENT_FAILURES = {status: code for code, status in ASSIGNMENT_EXITS.items()}
 
@@ -47,6 +49,12 @@ FAILURES = {
     "assignment-docker-operation": RECOVERY_FIRST + "Docker could not complete the operation. Check Docker and available space.",
     "assignment-storage-full": RECOVERY_FIRST + "Storage is full. Check available space in Ubuntu.",
     "assignment-cloud-boundary": RECOVERY_FIRST + "Cloud network protection could not be verified. Check nftables.",
+    "assignment-docker-socket": RECOVERY_FIRST + "Cannot verify the Docker socket. Check Docker and socket permissions.",
+    "assignment-docker-policy": RECOVERY_FIRST + "Check that Docker is rootful with seccomp and without live restore.",
+    "assignment-docker-tcp": RECOVERY_FIRST + "Docker has a TCP listener. Ask your administrator to disable Docker TCP access.",
+    "assignment-ollama": ("Assignment changes were saved. Windows Ollama access remains closed pending review. "
+                          "HCM could not confirm that Ollama cloud was disabled. Check the Windows setting and "
+                          "helper pairing, restart Ollama if needed, then rescan and review again."),
     "assignment-saved": ("Assignment changes were saved. Service startup could not be confirmed. "
                          "Check service recovery in Agents, then rescan assignments before another review."),
     "assignment-cancelled": "Cancelled. No server assignments changed.",

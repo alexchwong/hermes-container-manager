@@ -1385,6 +1385,8 @@ def write(path, record, *args, **kwargs):
     publish(path, record, *args, **kwargs)
     if path == service.STATE / "pending-policy.json" and stage == "intent":
         os._exit(73)
+    if path == service.MODEL_ROUTE and stage == "recover":
+        os._exit(73)
     if path == service.MODEL_ROUTE and stage == ("grant" if record["enabled"] else "withdrawal"):
         os._exit(73)
 managed_guard.durable_record = write
@@ -1397,7 +1399,10 @@ if stage == "drain":
     service.quiesce = cut(service.quiesce)
 if stage == "acknowledgement":
     service.start_after_review = cut(service.start_after_review)
-service.review_assignments(reference, json.loads(changes), int(time.monotonic()) + 600)
+if stage == "recover":
+    service.maintain(reference, rollback=True)
+else:
+    service.review_assignments(reference, json.loads(changes), int(time.monotonic()) + 600)
 """
 
 
@@ -1444,6 +1449,11 @@ def assignment_recovery(owner, identity):
                 if stage != "acknowledgement":
                     intent = managed_guard.private_record(journal)
                     assert intent["operation"] == "assign-servers" and not intent["closed"]["servers"]
+                    if stage == "drain":
+                        retry = args[:-3] + ["recover", managed_guard.reference(intent), changes]
+                        assert subprocess.run(retry, timeout=240).returncode == 73
+                        intent = managed_guard.private_record(journal)
+                        assert managed_guard.private_record(MODEL_ROUTE) == intent["closed"]
                     subprocess.run(command(owner, "rollback", managed_guard.reference(intent)), timeout=240, check=True)
                 assert not journal.exists() and not managed_guard.private_record(MODEL_ROUTE)["servers"]
                 assert not managed_runtime.inspect("container", identity)["State"]["Running"]

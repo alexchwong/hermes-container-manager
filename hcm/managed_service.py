@@ -5139,17 +5139,21 @@ def review_assignments(reference, changes, deadline):
         if windows_write:
             print("Access is closed. Confirm the account change in the same Windows helper window.")
             client = HelperClient(HELPER_SOCKET)
-            while time.monotonic() < deadline:
-                try:
-                    if client.state() == "connected":
-                        break
-                except HelperClosed:
-                    pass
-                time.sleep(.25)
-            else:
-                raise PermissionError("The Windows helper did not reconnect. Check the pending assignment.")
-            if not client.disable_cloud(windows_write, deadline):
-                raise PermissionError("Access is closed. Check whether Windows Ollama cloud was disabled before reviewing again.")
+            try:
+                while time.monotonic() < deadline:
+                    try:
+                        if client.state() == "connected":
+                            break
+                    except HelperClosed:
+                        pass
+                    time.sleep(.25)
+                else:
+                    raise AssignmentRefused("assignment-ollama")
+                confirmed = client.disable_cloud(windows_write, deadline)
+            except (OSError, ValueError, KeyError):
+                raise AssignmentRefused("assignment-ollama") from None
+            if not confirmed:
+                raise AssignmentRefused("assignment-ollama")
             print("Windows Ollama cloud disabled. The change remains in place after withdrawal or cancellation.")
         if waiting:
             print("Access stays closed until you restart the listed servers and review the assignments again.")
@@ -5158,6 +5162,43 @@ def review_assignments(reference, changes, deadline):
 def publish_server_boundary(guard, journal, before):
     expected = {**before, "files": {**before["files"], **managed_guard.fingerprint([policy_paths()["local"]])}}
     publish_data_boundary(guard, journal, expected)
+
+
+def recovered_history(closed, current):
+    """Reconcile a previously interrupted closed write without importing authority."""
+    merged = dict(closed)
+    for name in ("withdrawnWindows", "withdrawnUbuntu", "cloudPorts"):
+        rows = list(closed.get(name, []))
+        rows.extend(row for row in current.get(name, []) if row not in rows)
+        if rows:
+            merged[name] = rows
+    workers = worker_history({"priorWorkers": [*closed.get("priorWorkers", []), *current.get("priorWorkers", [])]})
+    if workers:
+        merged["priorWorkers"] = workers
+    if current.get("workerProof"):
+        merged["workerProof"] = True
+    gaps = windows_gaps(closed)
+    for key, proof in windows_gaps(current).items():
+        gaps[key] = proof if gaps.get(key, proof) == proof else {}
+    if gaps:
+        merged["windowsGaps"] = gaps
+    history = dict(closed.get("windowsHistory", {}))
+    for port, proof in current.get("windowsHistory", {}).items():
+        previous = history.get(port)
+        if previous == proof:
+            continue
+        if not previous and int(port) not in closed.get("withdrawnWindows", []):
+            history[port] = proof
+            continue
+        previous = previous or {}
+        if previous.get("principal") and previous["principal"] != proof.get("principal"):
+            raise AssignmentRefused("assignment-recovery")
+        pairs = list(previous.get("workers", []))
+        pairs.extend(pair for pair in proof["workers"] if pair not in pairs)
+        history[port] = {"principal": proof.get("principal"), "workers": pairs, "complete": False}
+    if history:
+        merged["windowsHistory"] = history
+    return merged
 
 
 def recover_servers(guard, record):
@@ -5169,39 +5210,49 @@ def recover_servers(guard, record):
     if observed != before:
         raise PermissionError("Protection changed. Keep both environments stopped and review the incident.")
     checked_assignments(record["closed"], guard.runtime.owner)
-    if record["closed"]["enabled"]:
+    if record["closed"]["enabled"] or record["closed"].get("pendingServers"):
         raise PermissionError("An interrupted change cannot restore access. Review recovery.")
     closed = record["closed"]
     # Stop may have published workers before the terminal could refresh
     # its journal. Recover only restrictive evidence, never live grants.
     if MODEL_ROUTE.exists():
         current = managed_guard.private_record(MODEL_ROUTE)
-        if current.get("version") == 2 and current.get("revision") != closed.get("revision"):
+        if current.get("version") == 2 and current != closed:
             checked_assignments(current, guard.runtime.owner)
-            combined = dict(current)
-            for name in ("withdrawnWindows", "windowsHistory", "windowsGaps", "withdrawnUbuntu"):
-                if name in closed:
-                    combined[name] = closed[name]
-            combined["priorWorkers"] = [*current.get("priorWorkers", []), *closed.get("priorWorkers", [])]
-            closed = {**closed, **used_ports(combined)}
-            checked_assignments(closed, guard.runtime.owner)
-            if len(json.dumps(closed).encode()) > 512 * 1024:
-                raise AssignmentRefused("assignment-recovery")
+            if current["revision"] != closed["revision"]:
+                combined = dict(current)
+                for name in ("withdrawnWindows", "windowsHistory", "windowsGaps", "withdrawnUbuntu"):
+                    if name in closed:
+                        combined[name] = closed[name]
+                combined["priorWorkers"] = [*current.get("priorWorkers", []), *closed.get("priorWorkers", [])]
+                closed = {**closed, **used_ports(combined)}
+            elif not current["servers"] and not current.get("pendingServers"):
+                # Older recovery could publish the merged history without refreshing
+                # the journal. Accept only a restrictive extension of its snapshot.
+                closed = recovered_history(closed, current)
+    journal = STATE / "pending-policy.json"
+    if closed != record["closed"]:
+        checked_assignments(closed, guard.runtime.owner)
+        updated = {**record, "closed": closed}
+        if len(json.dumps(updated).encode()) > 512 * 1024:
+            raise AssignmentRefused("assignment-recovery")
+        managed_guard.durable_record(journal, updated)
+        if managed_guard.private_record(journal) != updated:
+            raise AssignmentRefused("assignment-recovery")
     managed_guard.durable_record(MODEL_ROUTE, closed)
     profiles = guard.runtime.profiles(managed_runtime.verify_daemon(guard.runtime.owner), "local")
     managed_guard.durable_record(path, assignment_policy({}, profiles, record["dispatch"]), 0o644)
-    journal = STATE / "pending-policy.json"
     if guard.blocked:
         # A service crash during the drain requires two reviews. Finish only
         # the withdrawal here. The incident still prevents normal operation.
         incident = managed_guard.incident_reference(guard)
         ids = list(before["roles"].values()) + ([guard.worker] if guard.worker else [])
-        closed = {**before, "files": {**before["files"], **managed_guard.fingerprint([path])}}
-        if (not managed_guard.halt(ids) or managed_guard.inventory(guard.runtime, guard.files) != closed
-                or managed_guard.private_record(MODEL_ROUTE) != record["closed"]
+        boundary = {**before, "files": {**before["files"], **managed_guard.fingerprint([path])}}
+        if (not managed_guard.halt(ids) or managed_guard.inventory(guard.runtime, guard.files) != boundary
+                or managed_guard.private_record(MODEL_ROUTE) != closed
                 or managed_guard.incident_reference(guard) != incident):
             raise PermissionError("The stopped installation changed. Preserve the incident and review recovery.")
-        commit_boundary(journal, closed)
+        commit_boundary(journal, boundary)
         print("Server access withdrawn. Review the protection incident before reopening Hermes.")
         return
     publish_server_boundary(guard, journal, before)
@@ -7492,7 +7543,8 @@ def main():
             code = "docker-operation"
         elif args.operation == "assign-servers" and pending_maintenance():
             code = "assignment-recovery"
-        if (args.operation == "assign-servers" and code in ("docker-operation", "storage-full", "cloud-boundary")
+        if (args.operation == "assign-servers" and code in (
+                "docker-operation", "docker-socket", "docker-policy", "docker-tcp", "storage-full", "cloud-boundary")
                 and pending_maintenance()):
             code = "assignment-" + code
         # Never send arbitrary exception text, subprocess output or paths to the caller.

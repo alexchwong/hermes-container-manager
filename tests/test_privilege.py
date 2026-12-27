@@ -188,6 +188,8 @@ class PrivilegeTest(unittest.TestCase):
         from hcm import discovery, managed_service, privilege, protected_engine
 
         for code, status in (("assignment-cancelled", "cancelled"), ("assignment-stale", "refused"),
+                             ("assignment-ollama", "failed"), ("assignment-docker-socket", "failed"),
+                             ("assignment-docker-policy", "failed"), ("assignment-docker-tcp", "failed"),
                              ("assignment-history", "refused"), ("assignment-workers", "failed"),
                              ("assignment-docker-operation", "failed"), ("assignment-storage-full", "failed"),
                              ("assignment-cloud-boundary", "failed"), ("assignment-saved", "failed"),
@@ -240,7 +242,8 @@ class PrivilegeTest(unittest.TestCase):
                 self.assertEqual(row["status"], status)
                 if code:
                     self.assertEqual(row["reason"], discovery.REPORT_REASONS[code])
-                    if code in ("assignment-saved", "assignment-storage-full", "assignment-cloud-boundary",
+                    if code in ("assignment-workers", "assignment-docker-socket", "assignment-docker-policy",
+                                "assignment-docker-tcp", "assignment-saved", "assignment-storage-full", "assignment-cloud-boundary",
                                 "assignment-docker-operation", "assignment-recovery"):
                         self.assertTrue(row["recovery"])
                     self.assertEqual(row["exitCode"], rc)
