@@ -435,7 +435,7 @@ class WindowsHelper:
                 sock.settimeout(max(.001, deadline - time.monotonic()))
                 sock.sendall(data)
             value = json.loads(read_line(sock, 20, deadline=deadline))
-        if deadline is not None:
+        if deadline is not None and ports:
             # Preserve valid positive rows even when another port is missing.
             if not isinstance(value, dict) or not isinstance(value.get("bindings"), dict):
                 raise ModelRefused("Reopen and pair the Windows helper.")

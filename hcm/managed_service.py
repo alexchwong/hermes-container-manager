@@ -4303,14 +4303,14 @@ def product_name(source):
     return "Ollama" if source.endswith("ollama") else "llama.cpp"
 
 
-def windows_candidates(owner, helper):
+def windows_candidates(owner, helper, *, deadline=None):
     if cloud_boundary.network_mode() != "nat":
         return {}
     helper = helper or HelperClient(HELPER_SOCKET)
     try:
         if helper.state() != "connected":
             return {}
-        report = helper.report()
+        report = helper.report() if deadline is None else helper.report(deadline=deadline)
     except (OSError, ValueError):
         return {}
     found = {}
@@ -5606,6 +5606,8 @@ class RunningModel:
         self.observations = {}
         self.previous_exposure = {}
         self.observers = {}
+        self.observation_limits = {}
+        self.starting_desktop = None
         self.probe_owner = None
         self.observation_session = None
         self.helper = WindowsHelper()
@@ -5821,14 +5823,32 @@ class RunningModel:
                     failed = True
         return exposed, failed, False
 
+    def expire_observation(self, host, session, ports):
+        with self.guard.lock:
+            if self.observation_session is not session or self.observation_limits.get(host) is not threading.current_thread():
+                return
+            self.observation_limits.pop(host)
+            self.publish_observation(host, ports, (set(), True, False))
+            if host == "Windows" and self.probe_owner is session:
+                self.withdraw_probe()
+
+    def publish_observation(self, host, ports, result):
+        if result[1]:
+            prior = self.observations.get(host, (set(),))[0] | self.previous_exposure.get(host, set())
+            self.previous_exposure[host] = (prior & set(ports)) - result[0]
+        else:
+            self.previous_exposure.pop(host, None)
+        self.observations[host] = result
+
     def observe(self, host, ports, record, container, session, pairing, deadline):
         try:
             result = self.inspect_host(host, ports, record, container, session, deadline)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             result = (set(), True, False)
         with self.guard.lock:
-            if self.observation_session is not session:
+            if self.observation_session is not session or host not in self.observation_limits:
                 return
+            self.observation_limits.pop(host).cancel()
             try:
                 current = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else {}
             except (OSError, ValueError):
@@ -5837,12 +5857,7 @@ class RunningModel:
             if (current.get("revision") != record.get("revision") or exposure_targets(current).get(host) != ports
                     or host == "Windows" and self.helper.code is not pairing or time.monotonic() >= deadline):
                 result = (set(), True, False)
-            if result[1]:
-                prior = self.observations.get(host, (set(),))[0] | self.previous_exposure.get(host, set())
-                self.previous_exposure[host] = (prior & set(ports)) - result[0]
-            else:
-                self.previous_exposure.pop(host, None)
-            self.observations[host] = result
+            self.publish_observation(host, ports, result)
 
     def recheck_exposure(self, *, startup=False, limited=False):
         with self.guard.lock:
@@ -5854,6 +5869,8 @@ class RunningModel:
                 targets.pop("Windows", None)
             for host in self.observations.keys() - targets.keys():
                 del self.observations[host]
+                if host in self.observation_limits:
+                    self.observation_limits.pop(host).cancel()
                 self.previous_exposure.pop(host, None)
             deadline = time.monotonic() + 4
             for host, ports in targets.items():
@@ -5867,6 +5884,11 @@ class RunningModel:
                         self.observation_session, self.helper.code, deadline)
                 worker = threading.Thread(target=self.observe, args=args, daemon=True)
                 self.observers[host] = worker
+                timer = threading.Timer(max(0, deadline - time.monotonic()), self.expire_observation,
+                                        (host, self.observation_session, ports))
+                self.observation_limits[host] = timer
+                timer.daemon = True
+                timer.start()
                 worker.start()
             return deadline
 
@@ -5944,6 +5966,9 @@ class RunningModel:
 
     def close(self):
         self.observation_session = None
+        for timer in self.observation_limits.values():
+            timer.cancel()
+        self.observation_limits.clear()
         self.observations.clear()
         self.previous_exposure.clear()
         try:
@@ -6357,13 +6382,13 @@ class RunningModel:
                         deadline = self.recheck_exposure(startup=True)
                         # The outer state transaction still excludes concurrent launches.
                         transition.close()
-                        for worker in tuple(self.observers.values()):
-                            worker.join(max(0, deadline - time.monotonic()))
+                        for host in tuple(self.observation_limits):
+                            self.observers[host].join(max(0, deadline - time.monotonic()))
                         transition.enter_context(self.guard.lock)
                         self.guard.check()
-                        for host, worker in self.observers.items():
-                            if worker.is_alive():
-                                self.observations[host] = (set(), True, False)
+                        for host in tuple(self.observation_limits):
+                            self.observation_limits.pop(host).cancel()
+                            self.observations[host] = (set(), True, False)
                     self.start(role, record, fingerprint)
                 try:
                     if self.gateway_token is None:
@@ -6374,16 +6399,21 @@ class RunningModel:
                     if role == "cloud" and not running:
                         # Readiness may take 90 seconds. Supervision and the first
                         # limited check need the guard before the first lease expires.
+                        self.starting_desktop = desktop
                         transition.close()
                         try:
                             desktop.start()
                         finally:
                             transition.enter_context(self.guard.lock)
+                            self.starting_desktop = None
                         if self.desktop is not desktop or self.guard.blocked:
                             raise PermissionError("Cloud stopped during Desktop startup. Review protection before relaunching.")
                     else:
                         desktop.start()
                 except (OSError, ValueError, RuntimeError) as error:
+                    if not running and self.approval is None and not self.guard.blocked:
+                        # A reviewed Stop can complete during readiness.
+                        raise PermissionError("The gateway stopped during startup.") from error
                     self.failures.setdefault(role, "The protected gateway failed to start. Review Checks and reopen Desktop.")
                     print("Desktop gateway readiness failed for " + role + " (" + type(error).__name__ + ").",
                           file=sys.stderr, flush=True)
@@ -6420,6 +6450,14 @@ class RunningModel:
             return "connected" if self.desktop.client_status() == "connected" else "gateway-ready"
         finally:
             self.guard.lock.release()
+
+    def stop_session(self, role, reference):
+        # During readiness the launch transaction already holds the exclusive
+        # state lock. Join it under the guard, before launch can release it.
+        with self.guard.lock:
+            if self.starting_desktop is not None and self.desktop is self.starting_desktop:
+                return self.stop(role, reference)
+        return session_action(self.stop, stopping=True)(role, reference)
 
     def stop(self, role, reference):
         with self.guard.lock:
@@ -6639,10 +6677,25 @@ def serve():
                 folder_issue = "The profile folder assignment is unresolved. Review the original profile assignment in Agents."
 
     def status():
+        # Candidate discovery can wait on a different Windows connection. Never
+        # hold the supervision lock while a UI refresh waits for that window.
         with guard.lock:
-            return read_status()
+            if guard.blocked:
+                return read_status()
+            guard.check()
+            prior = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None
+            pairing = model.helper.code
+            running_cloud = model.role == "cloud"
+        candidates, rows = {}, []
+        if not prior or not prior.get("enabled") or prior.get("version") == 2:
+            candidates = server_candidates(runtime.owner, linux_only=True)
+            limit = time.monotonic() + (2 if running_cloud else 4)
+            candidates.update(windows_candidates(runtime.owner, model.helper, deadline=limit))
+            rows = assignment_rows(prior, candidates, runtime.owner, model.helper)
+        with guard.lock:
+            return read_status(prior, pairing, candidates, rows)
 
-    def read_status():
+    def read_status(prior=None, pairing=None, candidates=None, rows=None):
         if guard.blocked:
             reason = "Both Hermes homes, Library and Safe may have been exposed. Stop using both environments, revoke potentially exposed credentials, review stored files and restore protection before confirming the incident review."
             return {"incident": managed_guard.incident_reference(guard),
@@ -6670,7 +6723,8 @@ def serve():
         evidence["modelReference"] = model_reference(guard.expected, binding)
         if not binding or not binding.get("enabled") or binding.get("version") == 2:
             evidence["serverMode"] = server_mode(binding, runtime.owner)
-            candidates = server_candidates(runtime.owner, model.helper)
+            if binding != prior or model.helper.code is not pairing:
+                raise PermissionError("Server assignments or pairing changed. Refresh Agents.")
             try:
                 active = assignment_session(guard, observed)
                 evidence["serverReview"] = assignment_reference(guard.expected, binding, runtime.owner, candidates, active)
@@ -6678,7 +6732,7 @@ def serve():
                     evidence["serverStop"] = {"role": active["role"], "workers": active["workers"]}
             except (OSError, RuntimeError, ValueError, KeyError):
                 evidence["serverReview"] = None
-            evidence["localServers"] = assignment_rows(binding, candidates, runtime.owner, model.helper)
+            evidence["localServers"] = rows
             for server in evidence["localServers"]:
                 channel = model.channels.get(server["id"])
                 server["active"] = server["listening"] and channel is not None and channel.target is not None and not channel.fenced
@@ -6832,7 +6886,7 @@ def serve():
 
         desktop = session.enter_context(managed_desktop.Broker(
             managed_desktop.SOCKET, configuration["owner"], configuration["key"], session_action(model.desktop_gateway),
-            session_action(model.stop, stopping=True), session_action(model.test_local), check_cloud=model.check_cloud,
+            model.stop_session, session_action(model.test_local), check_cloud=model.check_cloud,
             restart=session_action(model.restart), status=model.desktop_status,
             gated=unverified))
         desktop_thread = threading.Thread(target=desktop.serve_forever, daemon=True)

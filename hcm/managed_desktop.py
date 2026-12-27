@@ -113,6 +113,7 @@ class Gateway:
         self.lock = threading.Lock()
         self.ready = False
         self.started = False
+        self.closed = threading.Event()
 
     @contextmanager
     def connection(self):
@@ -141,11 +142,14 @@ class Gateway:
             run_engine("exec", "--detach", identity, python, "-I", "-c", RELAY, str(PORT), INSIDE)
             self.started = True
         deadline = time.monotonic() + 90
-        while time.monotonic() < deadline:
+        while not self.closed.is_set() and time.monotonic() < deadline:
             try:
                 if self.status(None) == 401 and self.status(self.token) == 200:
-                    self.ready = True
-                    return
+                    with self.lock:
+                        if self.closed.is_set():
+                            break
+                        self.ready = True
+                        return
             except (OSError, HTTPException):
                 pass
             time.sleep(0.25)
@@ -170,6 +174,7 @@ class Gateway:
 
     def close(self):
         with self.lock:
+            self.closed.set()
             self.ready = False
             self.ticket = None
             self.end_lease()

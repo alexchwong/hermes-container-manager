@@ -39,7 +39,16 @@ def ubuntu():
     assert result == 0, "The test helper did not pair"
     helper = service.HelperClient(service.HELPER_SOCKET)
     keys = {row["port"]: key for key, row in service.windows_candidates(owner.pw_uid, helper).items()}
-    assert set(keys) == {11434, 19315, 19316}, "Unexpected Windows listener list"
+    assert set(keys) == {11434, 19315, 19316, 19317}, "Unexpected Windows listener list"
+    from hcm.vendor_model import ModelRefused, HelperClosed
+    try:
+        service.windows_startup(owner.pw_uid, keys[19317], helper)
+    except HelperClosed:
+        raise
+    except ModelRefused:
+        assert keys[19317] not in helper.owned_startups()
+    else:
+        raise AssertionError("Windows preset startup must be refused.")
     for enable in (True, False):
         for port, mode in ((11434, "serve"), (19315, "single"), (19316, "router")):
             key = keys[port]
@@ -84,8 +93,9 @@ def open_console(work):
     console.write("yes\r")
     code = wait(r"Pairing code: ([a-f0-9]{64}\.[A-Za-z0-9_-]{43})")[1]
 
-    def confirm():
-        wait("Press Y to confirm or N to cancel")
+    def confirm(single):
+        prompt = wait("Press Y to confirm or N to cancel")
+        assert ("occupies memory" in prompt.string) == single
         console.write("Y")
     return code, confirm
 
@@ -139,8 +149,11 @@ def windows():
                     "$link.TargetPath = $env:TEST_TARGET; $link.Save()"],
                    env={**os.environ, "TEST_LINK": str(template), "TEST_TARGET": str(launcher)},
                    stdout=subprocess.DEVNULL, check=True)
+    preset = root / "unsupported.ini"
+    preset.write_text("[test]")
     launches = [[program, "serve"], [llama, "--port", "19315", "--model", model],
-                [llama, "--port", "19316", "--offline", "--models-dir", root]]
+                [llama, "--port", "19316", "--offline", "--models-dir", root],
+                [llama, "--port", "19317", "--models-preset", preset]]
     with contextlib.ExitStack() as work:
         children = []
         for args in launches:
@@ -158,8 +171,9 @@ def windows():
                 _, port, key = line.split()
                 assert re.fullmatch("hcm-[a-f0-9]{16}", key)
                 links.add(startup / ("Ollama.lnk" if port == "11434" else key + ".lnk"))
-                confirm()
+                confirm(port == "19315" and not phases)
             elif line.strip() == "ENABLED":
+                assert preset.read_text() == "[test]"
                 assert len(links) == 3 and set(startup.iterdir()) == prior | links
                 assert (startup / "Ollama.lnk").read_bytes() == template.read_bytes()
                 for child in children:

@@ -55,7 +55,7 @@ def reach(container, host, port, token):
     return managed_runtime.run_engine("exec", container, PYTHON, "-I", "-c", CONNECT, host, str(port), token, timeout=20).decode().strip()
 
 
-def exercise(owner, cloud, command, activate, status, image):
+def exercise(owner, cloud, command, activate, status, image, *, paired=False):
     """Block, approval, use, withdrawal, service loss and a killed setup terminal."""
     operation = lambda name: command(owner, name, status(owner)["providerReference"])
     assert len(tables()) == 1, "The installed service holds no single Cloud table."
@@ -78,15 +78,16 @@ def exercise(owner, cloud, command, activate, status, image):
         remote, host = proof.Receiver(("ip", "netns", "exec", "hcmboundary")), proof.Receiver()
 
         activate(owner, "cloud")
-        for name, address, receiver in (("this computer", gateway, host), ("another computer", proof.SERVER, remote)):
-            control = managed_runtime.run_engine("run", "--rm", "--network", "bridge", "--entrypoint", PYTHON, managed_runtime.IMAGE, "-I", "-c",
-                                                 CONNECT, address, str(proof.PORT), "control", timeout=60).decode().strip()
-            found = reach(cloud, address, proof.PORT, "cloud")
-            time.sleep(.3)
-            assert control == "connected" and receiver.got("control"), f"No working control for {name}: {control}"
-            assert found != "connected" and not receiver.got("cloud"), f"Cloud reached {name}."
-        assert reach(cloud, "9.9.9.9", 53, "public") == "connected", "Cloud lost public internet access."
-        print("PASS the installed Cloud role reaches public addresses only, while an ordinary container reaches the rest", flush=True)
+        if not paired:
+            for name, address, receiver in (("this computer", gateway, host), ("another computer", proof.SERVER, remote)):
+                control = managed_runtime.run_engine("run", "--rm", "--network", "bridge", "--entrypoint", PYTHON, managed_runtime.IMAGE, "-I", "-c",
+                                                     CONNECT, address, str(proof.PORT), "control", timeout=60).decode().strip()
+                found = reach(cloud, address, proof.PORT, "cloud")
+                time.sleep(.3)
+                assert control == "connected" and receiver.got("control"), f"No working control for {name}: {control}"
+                assert found != "connected" and not receiver.got("cloud"), f"Cloud reached {name}."
+            assert reach(cloud, "9.9.9.9", 53, "public") == "connected", "Cloud lost public internet access."
+            print("PASS the installed Cloud role reaches public addresses only, while an ordinary container reaches the rest", flush=True)
 
         replace_private(config, json.dumps({"model": {"provider": "custom", "default": "m", "base_url":
                                                       f"http://{proof.SERVER}:{proof.PORT}/v1"}}).encode(), 0o600, managed_runtime.AGENT)
@@ -100,14 +101,45 @@ def exercise(owner, cloud, command, activate, status, image):
         activate(owner, "cloud")
         assert reach(cloud, proof.SERVER, proof.PORT, "approved") == "connected" and reach(cloud, proof.SERVER, proof.CLOSED, "other") != "connected"
         activate(owner, "cloud", endpoint="reachable")
-        time.sleep(17)
-        assert reach(cloud, proof.SERVER, proof.PORT, "renewed") == "connected", "The approved server was not renewed."
+        # Stall replies on the private helper port only on the disposable WSL host.
+        rule = ("INPUT", "-p", "tcp", "-d", "127.0.0.1", "--dport", "12431", "-j", "DROP")
+        if paired:
+            assert not status(owner)["exposureNotice"]
+            proof.run("iptables", "-I", *rule)
+        try:
+            # Hold the same bidirectional connection well past the kernel expiry.
+            managed_runtime.run_engine("exec", cloud, PYTHON, "-I", "-c", """
+import socket, sys, time
+with socket.create_connection((sys.argv[1], int(sys.argv[2])), 5) as stream:
+    stream.sendall(b"renew")
+    for _ in range(20):
+        assert stream.recv(2, socket.MSG_WAITALL) == b"ok"
+        time.sleep(.9)
+        stream.sendall(b"+")
+""", proof.SERVER, str(proof.PORT), timeout=35)
+            assert reach(cloud, proof.SERVER, proof.PORT, "renewed") == "connected", "The approved server was not renewed."
+            if paired:
+                row = status(owner)
+                assert row["running"] and not row.get("launchFailure") and row["exposureNotice"]
+                activate(owner, "cloud", endpoint="stop")
+                assert not status(owner)["running"]
+        finally:
+            if paired:
+                proof.run("iptables", "-D", *rule)
+        if paired:
+            proof_until(lambda: status(owner, "local")["actionReference"], "Helper did not reconnect.", 90)
+            activate(owner, "cloud")
+            proof_until(lambda: not status(owner)["exposureNotice"], "Reconnected report did not clear.")
         code, text = terminal(operation("cloud-withdraw-servers"), [("Type withdraw", "withdraw")])
         assert code == 0, text[-600:]
         activate(owner, "cloud")
         assert reach(cloud, proof.SERVER, proof.PORT, "withdrawn") != "connected" and not remote.got("withdrawn") and not remote.got("unapproved")
         activate(owner, "cloud", endpoint="stop")
         print("PASS one approval opens one server, renews it and closes on withdrawal", flush=True)
+
+        if paired:
+            print("PASS an approved stream survived stalled reports and Stop remained available", flush=True)
+            return
 
         # The table outlives the service in every way it can end.
         record = managed_guard.private_record(STATE / CLOUD_TABLE)
@@ -185,6 +217,7 @@ def windows_helper(owner, command, bind, confirm, activate, status, roles, serve
     activate(owner, "local", endpoint="stop")
     print("PASS the installed service reached LM Studio on Windows 127.0.0.1 through WSL NAT, also after a restart", flush=True)
     server_review(owner, int(port), roles["local"])
+    exercise(owner, roles["cloud"], command, activate, status, managed_runtime.IMAGE, paired=True)
     activate(owner, "cloud")
     assert not status(owner)["exposureNotice"], "A paired helper should leave no exposure notice."
     print("CLOSE-HELPER", flush=True)

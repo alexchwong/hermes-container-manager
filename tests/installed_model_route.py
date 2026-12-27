@@ -873,6 +873,21 @@ def exercise(owner, identity, source, part, reboot=None):
                     assert managed_runtime.inspect("container", cloud)["State"]["Running"]
                     print("PASS a dispatched Local Kanban worker reached the model, survived cancellation "
                           "and stopped on confirmed switch", flush=True)
+                    # A second binding on the same port appears after the reviewed switch.
+                    # Use only the private Docker bridge. Never accept or send data.
+                    import socket
+                    from installed_boundary import proof_until
+                    network = managed_runtime.inspect("network", managed_runtime.CLOUD_NETWORK)
+                    started = managed_runtime.inspect("container", cloud)["State"]["StartedAt"]
+                    prior = managed_guard.private_record(MODEL_ROUTE)
+                    with socket.socket() as competing:
+                        competing.bind((network["IPAM"]["Config"][0]["Gateway"], port))
+                        competing.listen()
+                        proof_until(lambda: str(port) in (role_status(owner)["exposureNotice"] or ""),
+                                    "No warning for the competing Ubuntu listener.")
+                    proof_until(lambda: not role_status(owner)["exposureNotice"], "Repaired warning remained.")
+                    assert managed_runtime.inspect("container", cloud)["State"]["StartedAt"] == started
+                    assert managed_guard.private_record(MODEL_ROUTE) == prior
                     verify_closed_publication(owner, cloud)
                     if os.environ.get("HCM_TEST_OFFICIAL_DESKTOP"):
                         from managed_desktop_e2e import exercise_official_cloud

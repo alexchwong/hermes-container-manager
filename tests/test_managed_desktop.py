@@ -328,6 +328,51 @@ class LocalModelAuthorityTest(unittest.TestCase):
                     session.test_local("a" * 64)
                 self.assertEqual(raised.exception.code, code)
 
+    def test_reviewed_stop_during_cloud_readiness_uses_active_transaction(self):
+        import threading
+        from hcm import managed_service as service
+        from hcm import managed_desktop as desktop
+        guard = Mock(lock=threading.RLock(), blocked=False)
+        session = service.RunningModel(guard)
+        gateway = desktop.Gateway(("id", 2, "start"), "token")
+        gateway.started = True
+        waiting, finish = threading.Event(), threading.Event()
+        def readiness(token):
+            waiting.set()
+            finish.wait(3)
+            return 200 if token else 401
+        gateway.status = readiness
+        def start(*args):
+            session.role, session.approval = "cloud", gateway.approval
+            session.gateway_token, session.desktop = gateway.token, gateway
+        session.start = start
+        session.plan = Mock(return_value=({"actionReference": "launch", "switchReference": None}, {}, None))
+        session.stop_reference = Mock(return_value="current")
+        session.stop_verified = session.close
+        errors = []
+        def launch():
+            try:
+                session.desktop_gateway("cloud", start=True, reference="launch")
+            except PermissionError as error:
+                errors.append(error)
+        with patch.object(service, "MODEL_ROUTE", Path("/nonexistent/route")), patch.object(
+                service, "session_action", side_effect=AssertionError("reentered the state lock")):
+            worker = Thread(target=launch)
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(1))
+                with self.assertRaises(PermissionError):
+                    session.stop_session("cloud", "stale")
+                self.assertIs(session.desktop, gateway)
+                session.stop_session("cloud", "current")
+            finally:
+                finish.set()
+                worker.join(2)
+        self.assertEqual(len(errors), 1)
+        self.assertFalse(gateway.ready)
+        self.assertIsNone(session.approval)
+        self.assertFalse(session.failures)
+
     def test_switch_refuses_drift_or_unproven_stop_in_both_directions(self):
         from hcm import managed_service as service
 

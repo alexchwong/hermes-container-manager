@@ -55,6 +55,24 @@ for port, options in [(19315, ["-m", str(home / "one.gguf")]), (19316, ["--offli
     key = service.server_key(os.getuid(), port, digest, "llama.cpp")
     target = startup.user_target(home, key, "llama.cpp", port, digest, command, {})
     if sys.argv[1] == "install":
+        preset = home / "unsupported.ini"
+        assert not preset.exists()
+        before = set(directory.iterdir())
+        for contents in ("[test]", "[changed]", None):
+            if contents is None:
+                preset.unlink()
+            else:
+                preset.write_text(contents)
+            try:
+                startup.user_target(home, key, "llama.cpp", port, digest,
+                                    command + ["--models-preset", str(preset)], {})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Unexpected preset startup approval")
+            assert set(directory.iterdir()) == before
+            assert (preset.read_text() if preset.exists() else None) == contents
+        assert target.mode == ("single" if port == 19315 else "router")
         target.install()
         ctl("daemon-reload")
         on = target.apply(True, target.observed())

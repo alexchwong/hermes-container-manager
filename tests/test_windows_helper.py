@@ -164,6 +164,45 @@ class ExposureEvidenceTest(unittest.TestCase):
         self.model.observers["Windows"].join(2)
         self.assertFalse(self.model.exposure_notice)
 
+    def test_expired_limited_probe_cannot_delay_renewal_status_or_stop(self):
+        self.running()
+        entered, resume = threading.Event(), threading.Event()
+        def stalled(*args):
+            entered.set()
+            resume.wait(6)
+            return ["answered"]
+        model = self.model
+        self.helper.state.return_value = "closed"
+        self.probe.side_effect = stalled
+        model.guard.blocked = False
+        model.boundary = Mock()
+        peer = ("192.168.1.2", 3456)
+        model.guard.runtime.cloud_servers = {"servers": [peer], "localNames": 0, "unread": 0}
+        with (patch.object(service, "approved_servers", return_value={peer}),
+              patch.object(service, "assess_servers", return_value={peer: ("private", "ollama")}),
+              patch.object(service, "remember_cloud_ports"),
+              patch.object(model, "verify_cloud_provider")):
+            try:
+                model.recheck_exposure(limited=True)
+                self.assertTrue(entered.wait(1))
+                for _ in range(3):
+                    model.renew_servers()
+                    model.check_boundary()
+                    self.assertEqual(model.server_status()["approved"], 1)
+                    model.recheck_exposure()
+                self.assertEqual(model.boundary.permit.call_count, 3)
+                self.assertEqual(model.boundary.check.call_count, 3)
+                self.assertEqual(self.probe.call_count, 1)
+                model.observation_limits["Windows"].join(4.5)
+                self.assertIn("could not check", model.exposure_notice)
+                self.assertFalse(model.failures)
+                with model.guard.lock:
+                    model.close()
+            finally:
+                resume.set()
+                model.observers["Windows"].join(1)
+        self.assertFalse(model.exposure_notice)
+
     def test_progress_cannot_extend_the_helper_deadline(self):
         from hcm.vendor_model import WindowsHelper
         helper = WindowsHelper()

@@ -151,7 +151,7 @@ def installed(directory, reboot=False):
             for line in inside.stdout:
                 print(line, end="", flush=True)
                 if line.strip() == "CLOSE-HELPER":
-                    # Close between checks. Interrupting a paired report must stop Cloud.
+                    # Close between checks to distinguish a known closure from a stalled report.
                     helper.report_sent.clear()
                     if not helper.report_sent.wait(45):
                         inside.stdin.close()

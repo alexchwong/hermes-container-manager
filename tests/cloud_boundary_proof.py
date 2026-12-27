@@ -142,6 +142,11 @@ def one(c):
             data = c.recv(256)
             # HCM's product check sees llama.cpp. Every other request is recorded.
             if data.startswith(b"GET / "): c.sendall(b"HTTP/1.1 200 OK\r\nServer: llama.cpp\r\nContent-Length: 0\r\n\r\n"); return
+            if data == b"renew":
+                for _ in range(20):
+                    c.sendall(b"ok")
+                    if c.recv(1) != b"+": return
+                return
             got("tcp", data); c.sendall(b"ok")
         except OSError: got("tcp", b"")
 if len(sys.argv) > 2: threading.Thread(target=echo, args=(socket.create_server(("0.0.0.0", int(sys.argv[2]))),), daemon=True).start()
