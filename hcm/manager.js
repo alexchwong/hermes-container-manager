@@ -688,7 +688,7 @@
         return lost(entry);
       }
       if (["failed", "interrupted", "cancelled"].includes(result.status))
-        return notice((result.message || result.status) + " Open Recovery options before resuming.");
+        return setupStopped(result, desktop);
       const completed = steps.map((step) => step.operation || step.kind);
       if (!same(result.completed, completed) || result.next?.operation !== "setup") return lost(entry);
       plan = result.next;
@@ -706,6 +706,14 @@
       started = Date.now();
     }
     return stage(plan, null, "setup");
+  }
+  const desktopSetupStopped = (result) => result.current === "desktop" ||
+    result.completed?.some(s => ["managed", "install", "desktop"].includes(s));
+  function setupStopped(result, desktop = false) {
+    if (desktop || desktopSetupStopped(result))
+      return notice("Setup did not finish. " + (result.message || "Check System status.") +
+        " If Desktop is still missing, use Finish Managed Hermes setup.");
+    return notice("Setup interrupted. " + (result.message || "Check System status.") + " Open Recovery options before resuming.");
   }
   function lost(entry) {
     uncertain = entry.family;
@@ -753,8 +761,10 @@
         if (setup && p.next) showSetup(p.next.stage === "complete" ? "Finalising installation…" : "Checking the next installation step…", p);
         if (entry.firstInstall) return p;
         if (setup && p.status === "interrupted") {
+          if (entry.plan?.steps?.some(s => s.kind === "desktop") || desktopSetupStopped(p))
+            return setupStopped(p, true);
           uncertain = entry.family;
-          return notice("Setup interrupted. " + (p.message || "Check System status.") + " Open Recovery options before resuming.");
+          return setupStopped(p);
         }
         if (entry.plan?.steps?.some((s) => s.kind === "hcm") && p.status === "verified") return notice(restart);
         if (!["verified", "paused", "failed", "cancelled", "refused"].includes(p.status)) return lost(entry);
@@ -819,6 +829,8 @@
     if (pending?.stage || pending?.next) stage(pending.next || pending, null);
     else if (pending?.status === "pending")
       foreground(() => monitor({ family: "workflow", title: "Workflow", body: {} }));
+    else if (pending?.status === "interrupted" && pending.operation === "setup" && desktopSetupStopped(pending))
+      setupStopped(pending);
     else if (!pending || pending.status === "interrupted")
       notice("Workflow result unavailable. Verify versions and check recovery.");
     setInterval(() => {
@@ -1666,7 +1678,8 @@
             : d.comparison === "Up to date"
               ? "Same-version repair"
               : "Repair · comparison unavailable";
-    const note = desc(
+    const note = operation === "install" ?
+      desc("Hermes Desktop is not installed. Install official Linux Desktop " + d.latest + " after verifying the download.") : desc(
       title +
         " · " +
         (data.desktopVersion || "Unknown") +
@@ -1781,7 +1794,9 @@
       (desktopUpdate() && direct !== "Desktop" ? "" :
         data.desktopPackageStatus !== "installed" ||
         (official() && offer().comparison !== "Up to date")
-          ? card("<h2>Repair Managed Hermes</h2>" + desktopRepair())
+          ? card((data.desktopPackageStatus === "absent"
+              ? "<h2>Finish Managed Hermes setup</h2>" + desc("Cloud and Local are installed. Both need Hermes Desktop to launch from HCM.")
+              : "<h2>Repair Managed Hermes</h2>") + desktopRepair())
           : official() ? actions(desktopRepair()) : "") +
       (keep()
         ? `<div class="manager-line">${small("One gateway at a time.")}${managed(

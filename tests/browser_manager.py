@@ -372,11 +372,15 @@ def first_install(t):
 
     def desktop(state, step, target):
         done.append("desktop")
+        if download_fails:
+            server.write_record(target, {"status": "failed", "message": "Official Desktop download unavailable."})
+            return
         privilege.progress(target, "Downloading Desktop", 524288, 1048576)
         progress = server.workflow_result(t.app)
         assert progress["bytesDone"] == 524288 and progress["bytesTotal"] == 1048576
         assert progress["current"] == "desktop" and progress["message"] == "Downloading Desktop"
         receipt.update(status="installed", version="1")
+        t.overview.update(desktopPackageStatus="installed", desktopVersion="1")
         server.write_record(target, {"status": "verified"})
         assert server.workflow_result(t.app)["status"] == "pending"
 
@@ -398,11 +402,12 @@ def first_install(t):
         patch.object(desktop_client, "installed_package_evidence", side_effect=lambda _: receipt.copy()),
         patch.object(desktop_client, "check_install_receipt"),
         patch.object(desktop_client, "install_package", side_effect=desktop),
-        patch.object(desktop_client, "installed_version", return_value="1"),
+        patch.object(desktop_client, "installed_version", side_effect=lambda _: receipt.get("version")),
         patch.object(managed_service, "service_version", return_value="current"),
         patch.object(versions, "linux_desktop_release", return_value={"version": "1"}),
     ):
-        for docker, detail in ((True, "absent"), (False, "absent"), (False, "incomplete")):
+        for docker, detail, download_fails in ((True, "absent", False), (False, "absent", False),
+                                               (False, "incomplete", False), (False, "absent", True)):
             done, receipt = [], {"status": "absent"}
             t.calls.clear()
             t.app.workflow, t.app.popup = {"status": "idle"}, None
@@ -420,9 +425,18 @@ def first_install(t):
                 t.focus()
                 expect(dialog).to_have_count(0)
                 assert done == ["inspect-recovery"]
+            elif download_fails:
+                t.see("Official Desktop download unavailable.")
+                assert done == ["inspect-recovery", "managed", "desktop"]
+                t.open()
+                t.see("Official Desktop download unavailable.")
+                expect(t.page.get_by_role("heading", name="Finish Managed Hermes setup")).to_be_visible()
+                expect(t.page.get_by_role("heading", name="Repair Managed Hermes")).to_have_count(0)
+                expect(t.page.locator("#work")).not_to_contain_text("Replace Desktop")
             else:
                 expect(t.page.locator("#outcome")).to_contain_text("Setup complete", timeout=12000)
                 assert done == (["docker", "nftables"] if docker else []) + ["inspect-recovery", "managed", "desktop"]
+                expect(t.page.get_by_role("heading", name="Finish Managed Hermes setup")).to_have_count(0)
             expect(dialog).to_have_count(0)
             applies = [body["code"] for path, body in t.calls if path == "workflow/apply"]
             assert len(set(applies)) == len(applies) == len(done) - int(docker)  # Docker and nftables share one review.

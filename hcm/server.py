@@ -403,6 +403,7 @@ def execute_workflow(server, plan, record):
     from hcm import application_update, desktop_client, managed_service
     state = server.workspace.state
     done = []
+    name = None
     try:
         if workflow_plan(server, plan["operation"], plan["nonce"]) != plan:
             raise ValueError("The reviewed installation or release changed. Rescan and review again.")
@@ -430,9 +431,6 @@ def execute_workflow(server, plan, record):
                     desktop_client.install_package(state, step, target)
                 finally:
                     server.desktop_progress = None
-                write_record(record, {**pending, "message": "Checking the installed Desktop version…"})
-                if desktop_client.installed_version(state) != step["release"]["version"]:
-                    raise ValueError("Desktop verification failed. Inspect its receipt and previous package.")
             else:
                 if current_plan(state, step) != step:
                     raise ValueError("The protected review changed. Rescan before continuing.")
@@ -447,6 +445,10 @@ def execute_workflow(server, plan, record):
             result = json.loads(target.read_text())
             if result["status"] != "verified":
                 raise ValueError(result.get("message", "The operation was interrupted. Inspect recovery before retrying."))
+            if kind == "desktop":
+                write_record(record, {**pending, "message": "Checking the installed Desktop version…"})
+                if desktop_client.installed_version(state) != step["release"]["version"]:
+                    raise ValueError("Desktop verification failed. Inspect its receipt and previous package.")
             done.append(name)
             message = ("Managed Hermes installed. Checking Hermes Desktop…" if name in ("managed", "install") else
                        "Desktop installed. Verifying setup…" if kind == "desktop" else "Checking the next step…")
@@ -455,7 +457,8 @@ def execute_workflow(server, plan, record):
         write_record(record, {"status": "verified" if next_plan["stage"] == "complete" else "paused",
                               "completed": done, "next": next_plan})
     except (ValueError, RuntimeError, OSError, HTTPException, KeyError, TypeError, subprocess.SubprocessError) as error:
-        write_record(record, {"status": "interrupted", "completed": done, "message": operation_error(error)})
+        write_record(record, {"status": "interrupted", "operation": plan["operation"],
+                              "current": name, "completed": done, "message": operation_error(error)})
 
 
 def public_providers(rows):
