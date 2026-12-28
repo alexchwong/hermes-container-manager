@@ -839,16 +839,29 @@ class KeepDataTest(unittest.TestCase):
                 self.interrupt = False
                 raise RuntimeError("lost reply")
         self.engine.side_effect = remove
+        before_cancel = self.engine.call_count
+        with patch.object(managed_service, "confirm_private", return_value=False):
+            with self.assertRaisesRegex(PermissionError, "Deletion cancelled"):
+                managed_service.delete_managed("delete-retained", None)
+        self.assertTrue(all(path.exists() for path in volumes.values()))
+        self.assertEqual(self.engine.call_count, before_cancel)
         with self.assertRaisesRegex(RuntimeError, "lost reply"):
             managed_service.delete_managed("delete-retained", None)
         with patch.dict(self.stores, {"safe": {"data": [77]}}), self.assertRaises(protected_engine.EngineRefused):
             managed_service.delete_managed("delete-retained", None)
-        managed_service.delete_managed("delete-retained", None)
+        with patch.object(managed_service, "owner_configuration", return_value={}):
+            receipt = managed_service.delete_managed("delete-retained", None)
         record = managed_service.retention_record()
+        self.assertEqual(receipt, {"state": "backups-only", "reference": managed_service.removal_reference(record)})
         self.assertFalse(record["removed"])
         self.assertFalse(self.assignments.exists())
         self.assertTrue(all(not path.exists() for path in volumes.values()))
         self.assertEqual(record["mode"], "backups-only")
+        with patch.object(managed_service, "owner_configuration", return_value={}):
+            self.assertEqual(managed_service.completed_purge_reference(), receipt["reference"])
+        with patch.object(managed_service, "inspect_records", return_value={"state": "maintenance"}):
+            with self.assertRaises(protected_engine.EngineRefused):
+                managed_service.completed_purge_reference()
         managed_service.begin_reinstall(self.runtime, record, archive["id"], managed_service.removal_reference(record))
         for key, path in volumes.items():
             path.mkdir(parents=True, mode=0o700)

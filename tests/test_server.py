@@ -14,6 +14,30 @@ from hcm import desktop_client as desk, privilege as priv
 from hcm.server import LocalServer
 
 
+class SetupEvidenceTest(unittest.TestCase):
+    def test_discovery_distinguishes_inaccessible_from_missing(self):
+        from hcm import inventory, managed_service, server
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            app = SimpleNamespace(workspace=SimpleNamespace(state=state), popup=None)
+            (state / "managed-update.json").touch()
+            with patch.object(inventory.discovery, "query", side_effect=["private-id", None, ""]) as query:
+                evidence = inventory.setup_evidence(state)
+            self.assertEqual(evidence["update marker"], "present")
+            self.assertEqual(evidence["retention marker"], "missing")
+            self.assertEqual(evidence["HCM-labeled Docker containers"], "present")
+            self.assertEqual(evidence["HCM-labeled Docker volumes"], "unknown")
+            self.assertEqual(evidence["HCM-labeled Docker networks"], "missing")
+            self.assertNotIn("private-id", str(evidence))
+            self.assertTrue(all(call.args[0][0] == "/usr/bin/docker" for call in query.call_args_list))
+            (state / "managed-update.json").unlink()
+            with patch.object(managed_service, "STATE", state / "blocked"), \
+                    patch.object(Path, "lstat", side_effect=[FileNotFoundError, FileNotFoundError, PermissionError]):
+                self.assertEqual(server.setup_decision(app, "Missing"), {"mode": "check"})
+
+
 class LocalSessionTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -478,7 +502,9 @@ class LocalSessionTest(unittest.TestCase):
                 launch.assert_called_once()
 
     def test_install_preview_does_not_inspect_owner_docker_access(self):
-        with (patch("hcm.server.shutil.which", return_value="/usr/bin/xterm"),
+        with (patch("hcm.server.inventory.managed_installation", return_value="Missing"),
+              patch("hcm.managed_service.STATE", self.home / "missing-service"),
+              patch("hcm.server.shutil.which", return_value="/usr/bin/xterm"),
               patch("os.getgrouplist", return_value=[100, 101]) as groups,
               patch("hcm.server.subprocess.Popen") as popup):
             status, reply = self.request("/api/managed/plan", "POST", {"operation": "install"}, **self.auth())
@@ -487,7 +513,7 @@ class LocalSessionTest(unittest.TestCase):
             groups.assert_not_called()
             popup.assert_not_called()
 
-    @patch("hcm.server.sudo_terminal", new=lambda: "/usr/bin/xterm")
+    @patch("hcm.server.launcher_terminal", new=lambda: True)
     def test_workflow_client_reads_only_verified_storage(self):
         from workflow_client import WorkflowClient
 
@@ -767,6 +793,28 @@ class LocalSessionTest(unittest.TestCase):
             terminal.assert_called_once()
             self.assertEqual(post("apply", {"code": latest["code"]})[0], 409)
             terminal.assert_called_once()
+
+    def test_storage_never_uses_xterm(self):
+        with (patch("hcm.server.sudo_terminal") as xterm,
+              patch("hcm.server.subprocess.Popen") as process,
+              patch("hcm.server.launcher_terminal", return_value=False) as tty):
+            self.addCleanup(setattr, self.server, "popup", None)
+            for op in ("inspect-storage", "portable-create", "delete-retained"):
+                with self.subTest(operation=op):
+                    tty.return_value = False
+                    status, plan = self.request("/api/managed/plan", "POST", {"operation": op}, **self.auth())
+                    self.assertEqual(status, 200, plan)
+                    status, error = self.request("/api/managed/apply", "POST", {"code": plan["code"]}, **self.auth())
+                    self.assertEqual(status, 409)
+                    self.assertIn("No popup was opened", error["error"])
+                    xterm.assert_not_called()
+                    process.assert_not_called()
+            tty.return_value = True
+            status, plan = self.request("/api/managed/plan", "POST", {"operation": "inspect-storage"}, **self.auth())
+            self.assertEqual(status, 200)
+            self.assertEqual(self.request("/api/managed/apply", "POST", {"code": plan["code"]}, **self.auth())[0], 202)
+            self.assertEqual(process.call_args.args[0][1:3], ["-m", "hcm.privilege"])
+            xterm.assert_not_called()
 
     def test_missing_xterm_explains_install_at_preview_and_apply(self):
         request = {"operation": "restore", "backup": "a" * 32, "reference": "b" * 64}

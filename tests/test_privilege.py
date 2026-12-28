@@ -393,6 +393,8 @@ class LifecyclePlanTest(unittest.TestCase):
                 ("install", {"reference": None}, 1, "HCM-FAILURE:setup-conflict\n", "", "failed", None),
                 ("remove-managed", {"mode": "delete"}, 1, "HCM-FAILURE:removal-changed\n", "", "failed", None),
                 ("remove-managed", {"mode": "delete"}, 1, "HCM-FAILURE:removal-incomplete\n", "", "failed", "removing"),
+                ("remove-managed", {"mode": "keep"}, 0, "", "HCM-KEPT:" + "b" * 64 + "\n", "verified", "retained"),
+                ("remove-managed", {"mode": "keep"}, 1, "HCM-FAILURE:removal-incomplete\n", "", "failed", "removing"),
                 ("remove-managed", {"mode": "backup"}, 0, "", "", "verified", "retained"),
                 ("inspect-recovery", {"reference": None}, 0, "", '{"state": "removing", "mode": "delete"}', "verified", "removing")):
             with self.subTest(operation=operation, rc=rc, stderr=stderr):
@@ -417,6 +419,11 @@ class LifecyclePlanTest(unittest.TestCase):
                     self.assertEqual(saved["operation"], operation)
                 marker = self.state / "managed-retained.json"
                 self.assertEqual(json.loads(marker.read_text())["status"] if marker.exists() else None, hint)
+                receipt = self.state / "managed-reuse.json"
+                if options.get("mode") == "keep" and rc == 0:
+                    self.assertEqual(json.loads(receipt.read_text()), {"reference": "b" * 64})
+                else:
+                    self.assertFalse(receipt.exists())
 
 
     @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")

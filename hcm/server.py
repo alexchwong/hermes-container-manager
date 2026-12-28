@@ -28,7 +28,18 @@ from hcm.privilege import DOCKER_REMOVAL_RETIRED, agent_sandbox_plan, code_for, 
 from hcm.workspace import Workspace, private_directory
 
 
+LIFECYCLE = {"install", "remove-managed", "resume-removal", "reinstall", "inspect-recovery", "install-after-purge"}
+STORAGE_TERMINAL = {"inspect-storage", "portable-create", "portable-export", "delete-retained", "delete-all",
+                    "delete-backup", "delete-backups"}
 DELETE_CONFIRMATION_SECONDS = 120
+
+
+def purge_install_candidate(evidence):
+    present = {"service files", "protected state directory"}
+    missing = {"systemd unit", "retention marker", "update marker", "HCM-labeled Docker containers",
+               "HCM-labeled Docker volumes", "HCM-labeled Docker networks"}
+    return (all(evidence.get(key) == "present" for key in present)
+            and all(evidence.get(key) == "missing" for key in missing))
 MANAGED_REVIEW_SECONDS = 600
 
 
@@ -57,6 +68,20 @@ def retention_request(request, job):
     return bound
 
 
+def kept_layout(installation, marker):
+    """Recognise the empty service directories kept by uninstall, for display only."""
+    if marker != {"status": "retained", "mode": "keep"}:
+        return False
+    if installation != "Incomplete":
+        return installation == "Missing"
+    from hcm import managed_service, protected_engine
+    try:
+        managed_service.check_keep_directories(empty=True)
+    except (OSError, protected_engine.EngineRefused):
+        return False
+    return True
+
+
 def recovery_overview(installation, marker, result):
     """Project the last inspection for display only. A hint alone requests another inspection."""
     review = ("Review required", None, None)
@@ -81,6 +106,20 @@ def recovery_overview(installation, marker, result):
             or mode not in (None, "backup", "delete", "keep")):
         return review
     return installation, status, mode if mode in ("backup", "delete") else None
+
+
+def launcher_terminal():
+    try:
+        return all(os.isatty(fd) and os.tcgetpgrp(fd) == os.getpgrp() for fd in (0, 1, 2))
+    except OSError:
+        return False
+
+
+def lifecycle_command(state, code, terminal=None):
+    runner = [sys.executable, "-m", "hcm.privilege", str(state), code]
+    if terminal is None and launcher_terminal():
+        return runner
+    return [terminal or sudo_terminal(), "-T", "Hermes Container Manager", "-e", *runner]
 
 
 def sudo_terminal():
@@ -184,7 +223,7 @@ def setup_decision(server, installation):
 
     state = server.workspace.state
     check = {"mode": "check"}
-    if any(os.path.lexists(state / name) for name in ("managed-retained.json", "managed-update.json")):
+    if any(inventory.setup_marker(state / name) != "missing" for name in ("managed-retained.json", "managed-update.json")):
         return check
     job = server.popup
     if job and job[0] and job[0].poll() is not None:
@@ -211,7 +250,7 @@ def setup_decision(server, installation):
                 return check
         except (AttributeError, KeyError, TypeError, ValueError, OSError):
             return check
-    if installation == "Missing" and not os.path.lexists(managed_service.STATE):
+    if installation == "Missing" and inventory.setup_marker(managed_service.STATE) == "missing":
         return {"mode": "clean"}
     if installation == "Installed":
         return {"mode": "installed"}
@@ -246,6 +285,17 @@ def review_deadline(plan):
 def workflow_result(server):
     current = server.workflow
     result = json.loads(current.read_text()) if isinstance(current, Path) else current
+    if result.get("status") == "pending" and result.get("current") == "desktop":
+        active = getattr(server, "desktop_progress", None)
+        if active and active[0] == current:
+            try:
+                detail = json.loads(active[1].read_text())
+            except (OSError, ValueError):
+                return result
+            if detail.get("status") == "pending":
+                result.update({k: detail[k] for k in ("message", "bytesDone", "bytesTotal") if k in detail})
+            elif detail.get("status") == "verified":
+                result["message"] = "Checking the installed Desktop version…"
     plan = result.get("next") or result
     if plan.get("operation") == "setup" and plan.get("stage") == "review":
         approved = server.plans.get("workflow")
@@ -359,7 +409,8 @@ def execute_workflow(server, plan, record):
         for step in plan["steps"]:
             kind = step["kind"]
             name = step.get("operation", kind)
-            write_record(record, {"status": "pending", "completed": done, "current": name})
+            pending = {"status": "pending", "operation": plan["operation"], "completed": done, "current": name}
+            write_record(record, {**pending, "message": "Checking installation requirements…"})
             if kind == "hcm":
                 server.restart_required = True
                 committed = application_update.install(server.workspace.home, step, record)
@@ -374,7 +425,12 @@ def execute_workflow(server, plan, record):
                 if managed_service.service_version() != "current":
                     raise ValueError("Verify the service update before installing Desktop.")
                 desktop_client.check_install_receipt(state, step)
-                desktop_client.install_package(state, step, target)
+                server.desktop_progress = (record, target)
+                try:
+                    desktop_client.install_package(state, step, target)
+                finally:
+                    server.desktop_progress = None
+                write_record(record, {**pending, "message": "Checking the installed Desktop version…"})
                 if desktop_client.installed_version(state) != step["release"]["version"]:
                     raise ValueError("Desktop verification failed. Inspect its receipt and previous package.")
             else:
@@ -383,14 +439,18 @@ def execute_workflow(server, plan, record):
                 code = code_for(step)
                 target = state / f"privilege-{code}.json"
                 write_record(target, {"status": "pending", "plan": step})
-                process = subprocess.Popen([sudo_terminal(), "-T", "Hermes Container Manager",
-                                            "-e", sys.executable, "-m", "hcm.privilege", str(state), code])
+                terminal = None if plan["operation"] == "setup" else sudo_terminal()
+                process = subprocess.Popen(lifecycle_command(state, code, terminal))
                 server.popup = (process, target)
+                write_record(record, {**pending, "message": "Check the Ubuntu terminal where you started HCM." if terminal is None and launcher_terminal() else "Follow any prompts in the private terminal."})
                 process.wait()
             result = json.loads(target.read_text())
             if result["status"] != "verified":
                 raise ValueError(result.get("message", "The operation was interrupted. Inspect recovery before retrying."))
             done.append(name)
+            message = ("Managed Hermes installed. Checking Hermes Desktop…" if name in ("managed", "install") else
+                       "Desktop installed. Verifying setup…" if kind == "desktop" else "Checking the next step…")
+            write_record(record, {**pending, "current": "checking", "message": message})
         next_plan = review_workflow(server, plan["operation"])
         write_record(record, {"status": "verified" if next_plan["stage"] == "complete" else "paused",
                               "completed": done, "next": next_plan})
@@ -736,7 +796,19 @@ class Handler(BaseHTTPRequestHandler):
             latest = result or {}
             pending = latest.get("plan")
             scan = latest.get("storage")
-            keep_hint = (managed_installation == "Missing" and marker == {"status": "retained", "mode": "keep"}
+            kept = kept_layout(managed_installation, marker)
+            # Display only: the protected service binds reuse to the exact record and volumes.
+            landing = kept and not job and inventory.setup_marker(state / "managed-update.json") == "missing"
+            reuse = None
+            if kept and (landing or (latest.get("status") == "verified" and latest.get("detailState") == "removed"
+                                     and latest.get("removalMode") == "keep")):
+                try:
+                    ref = json.loads(private_text(state / "managed-reuse.json", 128))["reference"]
+                    if isinstance(ref, str) and re.fullmatch("[a-f0-9]{64}", ref):
+                        reuse = ref
+                except (KeyError, OSError, TypeError, ValueError):
+                    pass
+            keep_hint = (kept
                          and ((latest.get("status") == "pending" and isinstance(pending, dict)
                                and pending.get("operation") in ("inspect-storage", "inspect-recovery"))
                               or (latest.get("status") == "verified" and isinstance(scan, dict)
@@ -755,6 +827,23 @@ class Handler(BaseHTTPRequestHandler):
             if managed_installation == "Missing" and os.path.lexists(STATE) and marker is None and mode != "fresh":
                 managed_installation = "Review required"
             managed_installation, retained, removal_mode = recovery_overview(managed_installation, marker, result)
+            if kept and retained == "retained" and managed_installation == "Incomplete" and mode != "resume":
+                managed_installation = "Missing"
+            # A restart-safe UI hint, not authority to install. The fresh
+            # reinstall command must verify the reference and protected state.
+            post_purge = None
+            if (mode == "check" and marker is None and managed_installation == "Incomplete"
+                    and desktop["status"] == "absent" and inventory.setup_marker(state / "managed-update.json") == "missing"):
+                try:
+                    hint = json.loads(private_text(state / "managed-post-purge.json", 128))
+                    ref = hint["reference"]
+                    if isinstance(ref, str) and re.fullmatch(r"[a-f0-9]{64}", ref):
+                        post_purge = ref
+                except (KeyError, OSError, TypeError, ValueError):
+                    pass
+            evidence = inventory.setup_evidence(state) if mode == "check" and not kept else {}
+            verify_on_install = (managed_installation == "Incomplete" and desktop["status"] == "absent"
+                                 and not post_purge and purge_install_candidate(evidence))
             desktop_display = display_state(os.environ)
             self.reply(200, {
                 "platform": self.server.platform,
@@ -776,6 +865,12 @@ class Handler(BaseHTTPRequestHandler):
                 "managedServiceInstalled": managed_installation == "Installed",
                 "managedInstallation": managed_installation,
                 "setupMode": mode,
+                "setupEvidence": evidence,
+                "verifyPurgeOnInstall": verify_on_install,
+                "retainedLanding": landing,
+                "reuseReference": reuse,
+                "postPurgeReference": post_purge,
+                "launcherTerminal": launcher_terminal(),
                 "setupExpires": int(1000 * (time.time() + decision["deadline"] - time.monotonic()))
                                 if "deadline" in decision else None,
                 "setupFailure": failure,
@@ -847,7 +942,8 @@ class Handler(BaseHTTPRequestHandler):
                     if proof and proof != setup_decision(self.server, inventory.managed_installation()):
                         raise ValueError("Setup changed. Check the previous installation again.")
                     record = self.server.workspace.state / ("workflow-" + approved[0] + ".json")
-                    write_record(record, {"status": "pending"})
+                    write_record(record, {"status": "pending", "operation": approved[1]["operation"],
+                                          "message": "Verifying the reviewed installation and release…"})
                     self.server.workflow = record
                     worker = threading.Thread(target=execute_workflow, args=(self.server, approved[1], record))
                     self.server.vendor_job = (worker, record)
@@ -1321,8 +1417,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, {"confirmation": token})
             elif self.path in ("/api/managed/plan", "/api/docker/plan", "/api/wsl/plan", "/api/wsl-restore/plan",
                                "/api/ssh/plan", "/api/prerequisite/plan", "/api/agent-sandbox/plan", "/api/ssh-remove/plan", "/api/legacy-gateway-migrate/plan"):
-                sudo_terminal()
                 kind = self.path.split("/")[2]
+                if not (kind == "managed" and request.get("operation") in STORAGE_TERMINAL) and not (
+                        kind == "managed" and request.get("operation") in LIFECYCLE and launcher_terminal()):
+                    sudo_terminal()
                 nonce = secrets.token_hex(16)
                 if kind == "managed":
                     if request.get("operation") in {"inspect-storage", "inspect-cloud"} and set(request) != {"operation"}:
@@ -1411,14 +1509,22 @@ class Handler(BaseHTTPRequestHandler):
                     current = current_plan(self.server.workspace.state, plan)
                 if current != plan:
                     raise ValueError(plan_change(plan, current))
-                terminal = sudo_terminal()
+                storage_terminal = kind == "managed" and plan.get("operation") in STORAGE_TERMINAL
+                if storage_terminal and not launcher_terminal():
+                    raise ValueError("Storage still uses protected system records. Close this HCM session and start "
+                                     "./hermes-config-manager in a visible Ubuntu terminal, then review the operation again. "
+                                     "No popup was opened.")
+                terminal = None if kind == "managed" and (storage_terminal or (
+                    plan.get("operation") in LIFECYCLE and launcher_terminal())) else sudo_terminal()
                 state = self.server.workspace.state
                 record = state / f"privilege-{code}.json"
                 write_record(record, {"status": "pending", "plan": plan})
                 try:
-                    process = subprocess.Popen([terminal, "-T", "Hermes Container Manager",
-                                                "-e", sys.executable, "-m", "hcm.privilege", str(state), code])
+                    process = subprocess.Popen([sys.executable, "-m", "hcm.privilege", str(state), code]
+                                               if storage_terminal else lifecycle_command(state, code, terminal))
                 except OSError:
+                    if storage_terminal:
+                        raise ValueError("Could not start the storage operation in the launcher terminal. Restart HCM from Ubuntu and review again.") from None
                     raise ValueError("Could not launch xterm. Test xterm from your Ubuntu desktop terminal. "
                                      "On WSL2 check WSLg, then review a new plan.") from None
                 managed_started = kind == "managed"

@@ -165,7 +165,21 @@ def publish_file(directory, name, data, mode, owner=(0, 0)):
             os.unlink(staged.name)
 
 
-def install(owner_state, *, reinstall=False, choice=None, reviewed=None, preparing=None, review_until=0):
+def completed_purge_reference():
+    """Called under the exclusive setup lock, before any setup writes."""
+    names = {role["name"] for role in managed_runtime.ROLES.values()}
+    if (os.path.lexists(UNIT_PATH) or names.intersection(containers_present().values())
+            or managed_runtime.CLOUD_NETWORK in managed_networks()
+            or any(os.path.lexists(STATE / name) for name in (CLEANUP, "pending-folder.json"))):
+        protected_engine.refuse("setup-conflict")
+    record = inspect_records()
+    if record["state"] != "backups-only" or record.get("choice") is not None:
+        protected_engine.refuse("setup-maintenance")
+    return record["reference"]
+
+
+def install(owner_state, *, reinstall=False, choice=None, reviewed=None, preparing=None, review_until=0,
+            after_purge=False):
     account = pwd.getpwuid(int(os.environ.get("SUDO_UID", "0")))
     if account.pw_uid <= 0:
         raise PermissionError("Run setup in the existing password-required terminal.")
@@ -187,7 +201,8 @@ def install(owner_state, *, reinstall=False, choice=None, reviewed=None, prepari
         info = os.fstat(owner_dir)
         if info.st_uid != account.pw_uid or stat.S_IMODE(info.st_mode) != 0o700:
             raise PermissionError("The owner state directory is not private. Verify the private HCM directory is owned by the original user, mode 700 and inside their Linux home without links.")
-        root_directory(STATE, 0o700)
+        if not after_purge:
+            root_directory(STATE, 0o700)
         if preparing:
             state, preparation = preparing
             verify_portable_lock(state, preparation)
@@ -199,6 +214,9 @@ def install(owner_state, *, reinstall=False, choice=None, reviewed=None, prepari
             raise protected_engine.EngineRefused(protected_engine.FAILURES["setup-maintenance"], "setup-maintenance")
         if review_until and time.monotonic() >= review_until:
             protected_engine.refuse("recovery-changed")
+        if after_purge:
+            reviewed = completed_purge_reference()
+            reinstall, choice = True, "fresh"
         try:
             configuration = owner_configuration()
             existing_owner = True
@@ -1510,8 +1528,10 @@ def remove_recorded(runtime, record):
     if keep:
         originals()
         check_keep_directories(empty=True)
-    managed_guard.durable_record(RETAINED, {**record, "removed": not keep, "phase": "kept" if keep else "removed",
-                                           "policies": new_policy})
+    finished = {**record, "removed": not keep, "phase": "kept" if keep else "removed", "policies": new_policy}
+    managed_guard.durable_record(RETAINED, finished)
+    if keep:
+        print("HCM-KEPT:" + removal_reference(finished), flush=True)
 
 
 def retire_package(directory, modules=(), *, preserve_directory=False):
@@ -2001,6 +2021,12 @@ def delete_managed(scope, selection):
         os.fsync(fd)
         inventory_path.unlink()
         os.fsync(fd)
+        if scope in PURGES:
+            # Verify the setup state under the same lock and sudo invocation.
+            recovery = inspect_records()
+            if recovery["state"] != "backups-only" or recovery["choice"] is not None:
+                protected_engine.refuse("recovery-changed")
+            return {"state": recovery["state"], "reference": recovery["reference"]}
 
 
 def inspect_storage():
@@ -7539,7 +7565,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=("install", "serve", "backup", "dispatch", "credentials", "remove-profile", "recheck", "update",
                                               "restore", "migrate-storage", "migrate-image", "review-recovery", "recover-transaction", "rollback",
-                                              "remove-managed", "resume-removal", "reinstall", "repair-service",
+                                              "remove-managed", "resume-removal", "reinstall", "install-after-purge", "repair-service",
                                               *DELETE_PHRASES, "portable-handoff", "portable-inspect", "portable-restore", "portable-recover",
                                               "portable-create", "portable-export", "inspect-cloud", "inspect-storage", "inspect-recovery", "recover-update", "uninstall-update",
                                               *CLOUD_WRITES, *CLOUD_SERVERS, "cloud-settings-recover", "assign-servers", "windows-startup", "system-startup", "model-stop", "recover-writer", "cloud-provider", "cloud-provider-online", "helper-pair", "helper-unpair"))
@@ -7567,6 +7593,8 @@ def main():
                 install(args.owner_state, reviewed=args.reference, choice=args.choice, review_until=args.review_until)
             else:
                 install(args.owner_state)
+        elif args.operation == "install-after-purge" and args.owner_state is not None:
+            install(args.owner_state, after_purge=True)
         elif args.operation == "reinstall" and args.owner_state is not None:
             if args.choice is not None and args.choice not in {"fresh", "reuse"} and not managed_backup.ARCHIVE_ID.fullmatch(args.choice):
                 raise ValueError("Choose a fresh installation or one saved ZIP.")
@@ -7574,7 +7602,9 @@ def main():
         elif args.operation == "portable-handoff" and args.state_fd is not None:
             portable_handoff(args.state_fd, args.input_fd, args.reference)
         elif args.operation in DELETE_PHRASES:
-            delete_managed(args.operation, args.backup)
+            receipt = delete_managed(args.operation, args.backup)
+            if receipt is not None:
+                print(json.dumps(receipt))
         elif args.operation == "portable-recover" and args.owner_state:
             recover_portable(args.owner_state)
         elif args.operation in {"portable-inspect", "portable-restore"} and args.owner_state and args.backup:

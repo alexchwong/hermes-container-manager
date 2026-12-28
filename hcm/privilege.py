@@ -514,6 +514,14 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         raise ValueError("Review supported Local server assignments. Single-model approvals are retired.")
 
     from hcm.managed_service import DELETE_PHRASES, PURGES
+    if operation == "install-after-purge":
+        if any(x is not None for x in (mode, reference, choice, environment, profiles, keys, profile, backup, model, model_vendor, setup)):
+            raise ValueError("Review fresh setup without supplying recovery evidence.")
+        entry = Path(__file__).resolve().with_name("managed_service.py")
+        args = ["/usr/bin/python3", "-I", str(entry), operation, str(state)]
+        return {**with_sudo([args], "Verify prior deletion, then install with empty homes and stores. Existing backups stay."),
+                "kind": "managed", "operation": operation, "nonce": nonce, "target": "Managed Hermes",
+                "warnings": ["Setup stops if protected records do not verify completed deletion."], "settings": []}
     if operation in DELETE_PHRASES:
         from hcm.desktop_client import desktop_removal_target
         if (any(x is not None for x in (mode, reference, choice, environment, profiles, keys, profile))
@@ -1166,8 +1174,13 @@ def run(state, code):
         if current != plan:
             raise ValueError(plan_change(plan, current))
         operation = plan.get("operation")
+        if plan["kind"] == "managed" and operation not in {"inspect-recovery", "inspect-storage", "inspect-cloud", "portable-inspect", "portable-export"}:
+            (state / "managed-post-purge.json").unlink(missing_ok=True)
         if plan["kind"] == "managed" and operation in UNINSTALL_OPERATIONS:
+            (state / "managed-reuse.json").unlink(missing_ok=True)
             recovery_hints(state, removal=("removing", plan.get("removalMode")))
+        if operation == "reinstall":
+            (state / "managed-reuse.json").unlink(missing_ok=True)
         if operation in {"update", "repair-service", "recover-update"}:
             recovery_hints(state, updating=True)
         if plan["kind"] == "wsl":
@@ -1191,7 +1204,7 @@ def run(state, code):
                 migration_started = True
             if plan["kind"] == "ssh":
                 started = True
-            timeout = 3600 if operation in {"restore", "migrate-storage", "migrate-image", "reinstall", "update",
+            timeout = 3600 if operation in {"restore", "migrate-storage", "migrate-image", "reinstall", "install-after-purge", "update",
                                             "repair-service", "recover-update", *UNINSTALL_OPERATIONS} else 900
             if operation in {"portable-create", "portable-restore", "portable-recover", "delete-backup",
                              "delete-backups", "delete-retained", "delete-all"}:
@@ -1221,7 +1234,7 @@ def run(state, code):
             else:
                 process = invoke([SUDO, "-n", "--", *action],
                                  capture=not stream_install and not interactive and operation != "portable-recover",
-                                 stream_stdout=stream_managed, timeout=timeout)
+                                 stream_stdout=stream_managed and plan.get("removalMode") != "keep", timeout=timeout)
             if operation in PROVIDER_OPERATIONS and process.returncode in protected_engine.PROVIDER_RESULTS:
                 raise ProviderOutcome(process.returncode)
             outstanding = operation in {"update", "recover-update", "repair-service"} and process.returncode == UPDATE_CLEANUP_EXIT
@@ -1291,6 +1304,15 @@ def run(state, code):
                 message = "The reviewed deletion finished. Rescan protected storage to check survivors."
                 if operation in {"delete-retained", "delete-all"}:
                     recovery_hints(state, {"state": "review-required"})
+                    try:
+                        receipt = json.loads(process.stdout)
+                        reference = receipt["reference"]
+                        if receipt["state"] != "backups-only" or not re.fullmatch(r"[a-f0-9]{64}", reference):
+                            raise ValueError
+                    except (KeyError, TypeError, ValueError):
+                        raise ValueError("Deletion finished, but setup could not be verified. Check the protected recovery records before installing.") from None
+                    write_record(state / "managed-post-purge.json", {"reference": reference})
+                    message = "Deletion and setup readiness verified. You can install Managed Hermes with empty homes and stores."
             if operation == "portable-inspect":
                 message = "Portable ZIP inspected. No data was replaced."
             if operation in {"portable-restore", "portable-recover"}:
@@ -1347,6 +1369,10 @@ def run(state, code):
                     result["failure"] = "client-retirement"
                     raise ValueError("Both environments were removed, but Desktop cleanup is incomplete. Close managed Desktop, "
                                      "check permissions on the user applications directory, then resume the uninstall.") from None
+                if plan.get("removalMode") == "keep":
+                    receipt = re.search(r"(?:^|\n)HCM-KEPT:([a-f0-9]{64})\n?\Z", process.stdout or "")
+                    if receipt:
+                        write_record(state / "managed-reuse.json", {"reference": receipt[1]})
                 recovery_hints(state, removal=("retained", plan.get("removalMode")), updating=False)
                 result["detailState"] = "removed" if plan.get("removalMode") else "legacy-removed"
                 result["removalMode"] = plan.get("removalMode")
@@ -1357,12 +1383,15 @@ def run(state, code):
                 }.get(plan.get("removalMode"), "Managed software removed. Both homes, all stores and private backups are retained.")
             if operation == "reinstall":
                 (state / "managed-retained.json").unlink(missing_ok=True)
+                (state / "managed-reuse.json").unlink(missing_ok=True)
                 message = "Retained data verified and the protected service reinstalled. Review Desktop and model setup before launching."
             if operation == "recover-transaction":
                 message = "The interrupted operation returned to the saved state. Review service status before reopening either environment."
             if operation == "reinstall" and plan.get("choice") not in (None, "reuse"):
                 message = ("Hermes reinstalled with new homes. " if plan["choice"] == "fresh" else
                            "Hermes reinstalled and both homes restored. The ZIP was kept. ") + "Dispatch is off. Review Desktop and model setup before launching."
+            if operation == "install-after-purge":
+                message = "Managed Hermes installed with empty homes and stores. Existing backups were preserved. Review Desktop and model setup before launching."
             if operation == "repair-service":
                 message = "The protected service and stored data are verified. Launch each gateway from Agents when needed."
             if operation == "system-startup":

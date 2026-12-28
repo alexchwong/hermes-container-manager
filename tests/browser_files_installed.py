@@ -345,11 +345,16 @@ if __name__ == "__main__":
                     assert status["managedInstallation"] == "Incomplete" and not status["managedServiceInstalled"]
                     expect(page.get_by_role("button", name="Resume installation", exact=True)).to_have_count(0)
                     expect(page.get_by_role("button", name="Review protected setup", exact=True)).to_have_count(0)
-                    with page.expect_response("**/api/managed/plan") as response:
-                        page.get_by_role("button", name="Check recovery records", exact=True).first.click()
+                    with page.expect_response("**/api/overview"):
+                        page.get_by_role("button", name="Rescan installation", exact=True).click()
+                    expect(page.locator("#scan-result")).to_contain_text("Scan complete")
+                    page.get_by_text("Recovery options", exact=True).click()
+                    page.route("**/api/managed/apply", lambda route: route.abort())
+                    with page.expect_request("**/api/managed/apply") as apply, page.expect_response("**/api/managed/plan") as response:
+                        page.get_by_role("button", name="Check recovery as administrator", exact=True).first.click()
                     assert response.value.ok and response.value.json()["operation"] == "inspect-recovery"
-                    page.get_by_role("button", name="Cancel", exact=True).first.click()
-                    print("PASS interrupted setup required protected inspection and cancelled before execution")
+                    assert apply.value.post_data_json == {"code": response.value.json()["code"]}
+                    print("PASS interrupted setup requested protected inspection; execution intercepted")
                     raise SystemExit(0)
                 if args.queue:
                     print(json.dumps(move_selection(page, address)))

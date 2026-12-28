@@ -21,6 +21,33 @@ def component(paths, status=None, **fields):
     return {"paths": paths, "status": status or ("Installed" if paths else "Not detected"), **fields}
 
 
+def setup_marker(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unknown"
+    return "present"
+
+
+def setup_evidence(state):
+    """Display only. Neither a marker nor a Docker label proves ownership."""
+    from hcm import managed_runtime, managed_service
+
+    paths = {"service files": managed_service.CODE, "systemd unit": managed_service.UNIT_PATH,
+             "protected state directory": managed_service.STATE,
+             "retention marker": state / "managed-retained.json", "update marker": state / "managed-update.json"}
+    evidence = {label: setup_marker(path) for label, path in paths.items()}
+    for kind in ("container", "volume", "network"):
+        flags = ["--all"] if kind == "container" else []
+        rows = discovery.query([managed_runtime.DOCKER, "--host", "unix:///run/docker.sock", kind, "ls",
+                                *flags, "--filter", "label=" + managed_runtime.LABEL, "--quiet"],
+                               env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C"})
+        evidence[f"HCM-labeled Docker {kind}s"] = "unknown" if rows is None else "present" if rows else "missing"
+    return evidence
+
+
 def managed_installation():
     from hcm.managed_service import CODE, UNIT_PATH
 
