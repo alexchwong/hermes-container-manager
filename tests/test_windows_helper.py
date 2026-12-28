@@ -36,6 +36,10 @@ class SettlementTraceTest(unittest.TestCase):
         self.assertFalse(trace["after"]["router"]["complete"])
         for value in ("private", "777", "10101", "10102", "updated"):
             self.assertNotIn(value, json.dumps(trace))
+        partial = settlement_trace([10101, 10102], before, after,
+                                   "Still reserved: 10101. Could not finish checking: 10102 private")
+        self.assertEqual(partial["outcome"], "incomplete")
+        self.assertNotIn("private", json.dumps(partial))
         changed = settlement_trace([10101, 10102], before, before, "The session or pairing changed.")
         self.assertEqual(changed["outcome"], "changed")
         self.assertFalse(changed["revisionChanged"])
@@ -96,6 +100,8 @@ class ExposureEvidenceTest(unittest.TestCase):
             self.assertNotIn(CODE, output.getvalue())
             self.assertNotIn("connection failed", output.getvalue())
             forget.assert_not_called()
+            self.assertNotIn("private-canary", output.getvalue())
+            return output.getvalue()
         for role in ("local", "cloud"):
             self.model.role = role
             pair("Stop both environments")
@@ -122,6 +128,39 @@ class ExposureEvidenceTest(unittest.TestCase):
         helper.compare_workers.return_value["survivor"] = False
         pair("No access was granted", ["recheck"])
         self.assertEqual(managed_guard.private_record(self.route), {"role": "local", "enabled": False})
+        exited = helper.compare_workers.return_value
+        survivor = dict(exited, survivor=True)
+        proof = json.loads(saved)["windowsHistory"]["1235"]
+        self.reserve(dict(version=2, role="local", revision="a"*16, enabled=False, servers={},
+                          withdrawnWindows=[1235, 1236, 1237, 1238],
+                          windowsHistory={str(port): proof for port in (1235, 1236, 1237)}))
+        helper.compare_workers.side_effect = [exited, OSError("private-canary"), survivor, exited]
+        text = pair("Could not finish checking: 1236", ["recheck"])
+        self.assertIn("Still reserved: 1237", text)
+        self.assertIn("1238", text)
+        self.assertIn("pair again", text)
+        current = managed_guard.private_record(self.route)
+        self.assertEqual(current["withdrawnWindows"], [1236, 1237, 1238])
+        self.assertFalse(current["enabled"] or current["servers"])
+
+        helper.compare_workers.reset_mock()
+        helper.compare_workers.side_effect = None
+        with patch.object(service, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = [0, 30, 31, 32]
+            text = pair("Could not finish checking: 1236 1237 1238", ["recheck"])
+        helper.compare_workers.assert_not_called()
+        self.assertNotIn("Stop prior workers", text)
+        self.assertIn("remain reserved", text)
+        self.assertEqual(managed_guard.private_record(self.route), current)
+        pair("Still reserved: 1238", ["recheck"])
+        self.assertEqual(managed_guard.private_record(self.route)["withdrawnWindows"], [1238])
+        self.reserve(json.loads(saved))
+        helper.compare_workers.side_effect = HelperClosed("private-canary")
+        text = pair("Could not finish checking: 1235", ["recheck"])
+        self.assertNotIn("restart", text.lower())
+        self.assertNotIn("Prior Windows use ended", text)
+        helper.compare_workers.side_effect = None
+        pair("No access was granted", ["recheck"])
         helper.report.side_effect = HelperClosed("Window closed.")
         with self.assertRaisesRegex(HelperClosed, "Window closed"):
             pair("connected")

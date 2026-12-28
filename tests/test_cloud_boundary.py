@@ -266,7 +266,8 @@ class PrivateServerTest(BoundaryCase):
         managed_guard.durable_record(self.route, record)
         for failure in (ValueError(), OSError()):
             compare.side_effect = failure
-            self.assertEqual(self.model.settle_windows(), [8080, 11434])
+            self.assertEqual(self.model.settle_windows(), {"incomplete": [8080, 11434], "reserved": []})
+            self.assertEqual(managed_guard.private_record(self.route), record)
         for answer in (*(dict(initial, boot=str(legacy + offset)) for offset in (0, -10, 1, 10, 10000000)),
                        dict(initial, boot=None), initial, initial, dict(initial, principal="foreign", boot=following),
                        dict(initial, boot=following.replace(host, "e"*32)), dict(initial, boot=following[:-1] + "1"),

@@ -1750,6 +1750,7 @@ def windows_concurrency(owner, identity, serving, ports, studio):
 def settlement_trace(ports, before, after, output):
     """Summarise existing observations without logging private records or terminal text."""
     outcomes = {
+        "Could not finish checking:": "incomplete",
         "Still reserved:": "reserved",
         "Prior Windows use ended": "released",
         "The session or pairing changed": "changed",

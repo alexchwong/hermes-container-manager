@@ -508,7 +508,43 @@ class AssignmentTest(unittest.TestCase):
                                            {}, {"new": role}, {"new": {"server": {}}})
             self.assertEqual(refused.exception.code, "assignment-history")
 
-    def test_active_windows_batch_preserves_independent_approvals(self):
+    def test_recovery_checks_combined_journal_before_replacing_evidence(self):
+        self.apply(self.changes)
+        self.stop.side_effect = InterruptedError
+        with self.assertRaises(InterruptedError):
+            self.apply(dict.fromkeys(self.keys, "neither"))
+        self.stop.side_effect = None
+        intent = service.interrupted_change()
+
+        def snapshot(port, count, principal):
+            proof = dict(principal=principal, complete=False,
+                         workers=[[i + 2, "123456789012345678"] for i in range(count)])
+            return dict(intent["closed"], withdrawnWindows=[port], windowsHistory={str(port): proof},
+                        cloudPorts=[port + 2], withdrawnUbuntu=[[port + 4, "a"*36, 10, "100"]])
+
+        for case, count in (("overflow", 9000), ("account", 1), ("merge", 7000)):
+            with self.subTest(case=case):
+                closed = snapshot(1235, count, "pc/S-1-5-21-1001")
+                current = (snapshot(1235, count, "pc/S-1-5-21-1002") if case == "account"
+                           else snapshot(1236, count, "pc/S-1-5-21-1001"))
+                managed_guard.durable_record(self.journal, dict(intent, closed=closed))
+                managed_guard.durable_record(self.route, current)
+                if case != "merge":
+                    before = {p: p.read_bytes() for p in (self.journal, self.route, self.policy)}
+                    for _ in range(2):
+                        with self.assertRaises(service.AssignmentRefused) as refusal:
+                            service.recover_servers(self.guard, service.interrupted_change())
+                        self.assertEqual(refusal.exception.code, "assignment-recovery")
+                        self.assertTrue(all(p.read_bytes() == data for p, data in before.items()))
+                    continue
+                service.recover_servers(self.guard, service.interrupted_change())
+                saved = managed_guard.private_record(self.route)
+                self.assertFalse(saved["enabled"] or saved["servers"] or self.journal.exists())
+                self.assertEqual(saved["windowsHistory"], closed["windowsHistory"] | current["windowsHistory"])
+                for field in ("withdrawnWindows", "cloudPorts", "withdrawnUbuntu"):
+                    self.assertEqual(saved[field], closed[field] + current[field])
+
+    def windows_ollama(self):
         self.guard.lock = service.threading.RLock()
         helper = Mock(lock=service.threading.RLock(), code=object())
         helper.state.return_value = "connected"
@@ -525,6 +561,40 @@ class AssignmentTest(unittest.TestCase):
         self.enterContext(patch.object(service, "HelperClient", return_value=helper))
         self.enterContext(patch.object(service.managed_inference.WindowsNative, "ollama_disabled", return_value=True))
         self.enterContext(patch.object(service.managed_inference.WindowsNative, "listing", return_value={"models": []}))
+        return helper, server, key
+
+    def test_windows_ollama_confirmation_after_publication(self):
+        helper, _, key = self.windows_ollama()
+        keep = self.keys[0]
+        self.apply({keep: "local"})
+        initial = managed_guard.private_record(self.route)
+        for case in ("expired", "error", "confirmed"):
+            with self.subTest(case=case), patch.object(service, "time", wraps=time) as clock, \
+                    patch.object(service.managed_inference.WindowsNative, "ollama_disabled", return_value=False), \
+                    patch("builtins.input", side_effect=["approve", "disable"]):
+                managed_guard.durable_record(self.route, initial)
+                helper.disable_cloud.reset_mock()
+                helper.disable_cloud.side_effect = OSError("private-canary") if case == "error" else None
+                helper.disable_cloud.return_value = True
+                deadline = int(time.monotonic()) + 600
+                self.start.side_effect = (lambda: setattr(clock.monotonic, "return_value", deadline)) if case == "expired" else None
+                if case == "confirmed":
+                    service.review_assignments(self.reference(), {key: "local"}, deadline)
+                else:
+                    with self.assertRaises(service.AssignmentRefused) as outcome:
+                        service.review_assignments(self.reference(), {key: "local"}, deadline)
+                    self.assertEqual(outcome.exception.code, "assignment-ollama")
+                self.assertEqual(helper.disable_cloud.call_count, int(case != "expired"))
+                saved = managed_guard.private_record(self.route)
+                self.assertEqual(saved["pendingServers"][key]["role"], "local")
+                self.assertEqual(saved["servers"], initial["servers"])
+                self.assertEqual(list(json.loads(self.policy.read_bytes())["providers"]), [keep])
+                self.assertFalse(self.journal.exists())
+                self.assertNotIn("private-canary", self.output.getvalue())
+
+    def test_active_windows_batch_preserves_independent_approvals(self):
+        helper, server, key = self.windows_ollama()
+        sample = helper.evidence.side_effect
         keep, new = self.keys
         with (patch.object(service.managed_inference.WindowsNative, "ollama_disabled", return_value=False),
               self.assertRaises(service.AssignmentRefused) as refusal):

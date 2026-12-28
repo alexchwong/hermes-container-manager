@@ -1,5 +1,7 @@
 # Development
 
+- Windows rechecks identify unfinished checks and explain how to retry while affected ports stay reserved.
+
 - Repeated server recovery preserves worker history. Activity explains interrupted reviews and pending Windows Ollama changes.
 - Server withdrawals preserve independent approvals when workers change during Stop.
 - Server reviews distinguish cancelled prompts, interrupted operations and saved changes awaiting service checks.

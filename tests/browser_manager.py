@@ -1376,6 +1376,19 @@ def phase3d(t):
     assert "canary" not in save.value.path().read_text()
     dialog.locator("article").nth(2).get_by_text("Go to recovery").click()
     assert t.calls == before
+    reason = protected_engine.FAILURES["assignment-ollama"]
+    t.values["report"]["operations"][-1].update(reason=reason, recovery=False, exitCode=71)
+    t.click("Activity and diagnostics")
+    row = t.page.locator("dialog[open] article").nth(2)
+    expect(row).to_contain_text(reason)
+    expect(row).not_to_contain_text("Go to recovery")
+    with t.page.expect_download() as save:
+        t.click("Download report")
+    report = save.value.path().read_text()
+    assert reason in report and "canary" not in report
+    row.get_by_text("Review server status").click()
+    expect(t.page.locator("h2.local")).to_be_focused()
+    assert t.calls == before
     t.values["report"]["operations"][-1].update(
         reason=protected_engine.FAILURES["assignment-storage-full"], recovery=True)
     t.click("Activity and diagnostics")

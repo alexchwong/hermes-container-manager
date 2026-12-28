@@ -246,6 +246,9 @@ class PrivilegeTest(unittest.TestCase):
                                 "assignment-docker-tcp", "assignment-saved", "assignment-storage-full", "assignment-cloud-boundary",
                                 "assignment-docker-operation", "assignment-recovery"):
                         self.assertTrue(row["recovery"])
+                    if code == "assignment-ollama":
+                        self.assertEqual(rc, 71)
+                        self.assertFalse(row.get("recovery"))
                     self.assertEqual(row["exitCode"], rc)
                 else:
                     self.assertNotIn("reason", row)

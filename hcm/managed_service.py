@@ -5651,13 +5651,20 @@ def pair_helper(operation):
     if record.get("withdrawnWindows") or windows_gaps(record):
         reason = helper.simple("settle-ready")
         if reason == "ready":
-            print("Incomplete history requires a full Windows restart after recording this boot.")
+            if windows_gaps(record) or incomplete_windows_ports(record):
+                print("Incomplete history requires a full Windows restart after recording this boot.")
             if input("Type recheck to record this PC and check prior use: ").strip() == "recheck":
                 reason = helper.simple("settle")
+                if isinstance(reason, dict) and "incomplete" in reason:
+                    print("Could not finish checking:", *reason["incomplete"],
+                          "These entries remain reserved. Keep both environments stopped. Check the Windows "
+                          "helper window, reopen it if needed, then pair again and recheck.")
+                    reason = reason["reserved"] or None
                 if isinstance(reason, list):
                     if reason:
-                        print("Still reserved:", *reason, "Stop prior workers. For incomplete history, withdraw "
-                              "pending moves, recheck, choose Restart in Windows, then reopen and pair the updated "
+                        print("Still reserved:", *reason, "Stop prior workers. Withdraw pending moves or assignments "
+                              "before rechecking. For incomplete history, "
+                              "recheck, choose Restart in Windows, then reopen and pair the updated "
                               "helper on this PC to recheck. Otherwise use another port.")
                     else:
                         print("Prior Windows use ended. No access was granted.")
@@ -5957,15 +5964,18 @@ class RunningModel:
         if preview:
             return "ready" if gaps or set(record["withdrawnWindows"]) - busy else "busy"
         limit = time.monotonic() + 30
+        incomplete = set()
 
-        def proved(prior, principal=None):
+        def proved(prior, entry, principal=None):
             if time.monotonic() >= limit or self.helper.code is not pairing:
+                incomplete.add(entry)
                 return False
             workers = prior.get("workers", [])
             try:
                 # Large overlapping histories always need the restart route.
                 answer = self.helper.compare_workers(workers if len(workers) <= 64 else [])
             except (OSError, ValueError, RuntimeError):
+                incomplete.add(entry)
                 return False
             if (not pairing or prior.get("principal") not in (None, answer["principal"])
                     or principal not in (None, "legacy", answer["principal"])):
@@ -5987,7 +5997,7 @@ class RunningModel:
             if port in busy:
                 continue
             prior = dict(record["windowsHistory"].get(str(port), {"workers": []}))
-            if proved(prior):
+            if proved(prior, port):
                 release_windows_port(record, port)
                 record.setdefault("windowsHistory", {})
                 record.setdefault("withdrawnWindows", [])
@@ -5996,7 +6006,7 @@ class RunningModel:
         remaining = {}
         for principal, baseline in gaps.items():
             prior = dict(baseline)
-            if not proved(prior, principal):
+            if not proved(prior, "prior Windows use", principal):
                 remaining[principal] = prior
         if remaining:
             record["windowsGaps"] = remaining
@@ -6023,7 +6033,11 @@ class RunningModel:
                 managed_guard.durable_record(MODEL_ROUTE, record)
                 if managed_guard.private_record(MODEL_ROUTE) != record:
                     raise PermissionError("Keep both environments stopped and review recovery.")
-        return record.get("withdrawnWindows", []) + (["prior Windows use"] if remaining else [])
+        reserved = record.get("withdrawnWindows", []) + (["prior Windows use"] if remaining else [])
+        if incomplete:
+            return {"incomplete": [item for item in reserved if item in incomplete],
+                    "reserved": [item for item in reserved if item not in incomplete]}
+        return reserved
 
     def windows_targets(self):
         record = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else {}
