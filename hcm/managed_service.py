@@ -2082,14 +2082,19 @@ def inspect_storage():
                 "backups": items, "backupLocation": str(STATE / "backups"), "online": True}
 
 
-def verify_absence(owner, root, *, conflict="recovery-changed"):
+def verify_absence(owner, root, *, inspecting=False):
     """Missing owner metadata alone cannot authorise a new installation."""
     def listing(kind, template, *flags):
         return set(managed_runtime.run_engine(kind, "ls", *flags, "--format", template).decode().splitlines())
 
-    if (owner <= 0 or any(os.path.lexists(path) for path in (CODE, UNIT_PATH))
-            or (os.path.lexists(STATE) and (STATE.is_symlink() or any(STATE.iterdir())))):
+    if owner <= 0 or any(os.path.lexists(path) for path in (CODE, UNIT_PATH)):
         protected_engine.refuse("recovery-changed")
+    if os.path.lexists(STATE):
+        if STATE.is_symlink():
+            protected_engine.refuse("recovery-changed")
+        if any(STATE.iterdir()):
+            protected_engine.refuse("setup-missing" if inspecting else "recovery-changed")
+    conflict = "setup-conflict" if inspecting else "recovery-changed"
     volumes = listing("volume", "{{.Name}}")
     containers = listing("container", "{{.Names}}", "--all")
     names = {managed_runtime.COPIER, *(item["name"] for item in managed_runtime.ROLES.values())}
@@ -2258,7 +2263,7 @@ def inspect_records(target=None):
         if os.path.lexists(CODE) or os.path.lexists(UNIT_PATH):
             protected_engine.refuse("setup-missing")
         try:
-            verify_absence(owner, managed_runtime.verify_daemon(owner), conflict="setup-conflict")
+            verify_absence(owner, managed_runtime.verify_daemon(owner), inspecting=True)
         except managed_runtime.RuntimeRefused:
             protected_engine.refuse("setup-unavailable")
         return {"state": "absent"}

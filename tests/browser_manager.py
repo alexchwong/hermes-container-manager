@@ -242,6 +242,30 @@ def partial_setup(t):
         expect(t.button("Set up Hermes containers")).to_have_count(0)
     assert not any(path.startswith(("managed/", "workflow/")) for path, _ in t.calls)
 
+    # Only protected state remains. Use overview's actual footprint projection.
+    write = live_overview(t)
+    state = t.app.workspace.state / "private-fixture"
+    (state / "backups").mkdir(parents=True)
+    t.overview.update(managedInstallation="Missing")
+    with patch.object(managed_service, "STATE", state):
+        for width in (420, 1340):
+            t.page.set_viewport_size({"width": width, "height": 760})
+            write(dict(status="failed", operation="inspect-recovery", failure="setup-missing"))
+            t.open()
+            t.focus()
+            t.see("Owner record missing. Preserve the files for administrator review.")
+            expect(t.page.locator("body")).not_to_contain_text(str(state))
+            expect(t.button("Resume installation")).to_have_count(0)
+            expect(t.button("Set up Hermes containers")).to_have_count(0)
+            assert not any(path.startswith(("managed/", "workflow/")) for path, _ in t.calls)
+            t.button("Check previous installation").press("Enter")
+            expect(t.button("Cancel")).to_be_visible()
+            assert t.calls[-1] == ("managed/plan", {"operation": "inspect-recovery"})
+            t.click("Cancel")
+            expect(t.button("Check previous installation")).to_be_focused()
+            t.calls.clear()
+    t.app.popup = None
+
 
 def A3(t):
     t.overview.update(managedInstallation="Incomplete", managedServiceInstalled=False, commands={"docker": None})
@@ -1134,11 +1158,52 @@ def keep_choices(t):
         route.fulfill(json={"status": "pending"})
 
     t.values["managed/apply"] = apply
-    write({})
-    t.open()
-    t.click("Remove Managed Hermes")
-    t.values["managed/result"] = dict(status="verified", detailState="removed", removalMode="keep")
-    t.click("Remove Hermes")
+    installed = t.overview.copy()
+
+    def remove_keep():
+        marker.unlink(missing_ok=True)
+        t.overview.update(installed)
+        write({})
+        t.open()
+        t.click("Remove Managed Hermes")
+        t.values["managed/result"] = dict(status="verified", detailState="removed", removalMode="keep")
+        t.click("Remove Hermes")
+
+    for width, refresh, failed in ((1340, False, False), (420, True, False), (1340, True, True)):
+        t.page.set_viewport_size({"width": width, "height": 760})
+        remove_keep()
+        before = len(t.calls)
+        t.button("Reinstall Hermes").press("Enter")
+        expect(t.button("Check storage")).to_have_count(0)
+        t.values["managed/result"] = dict(status="pending", plan={"operation": "inspect-recovery"})
+        t.click("Check recovery records")
+        t.click("Apply")
+        if refresh:
+            t.focus()
+        t.see("Selected")
+        expect(t.button("Review reinstall")).to_have_count(0)
+        result = (dict(status="failed", operation="inspect-recovery") if failed else
+                  dict(status="verified", detailState="legacy-removed",
+                       recovery=dict(state="legacy-removed", mode="keep", phase="kept", reference=REF)))
+        write(result)
+        t.values["managed/result"] = result
+        if failed:
+            expect(t.button("Check previous installation")).to_be_visible()
+            expect(t.page.locator("body")).not_to_contain_text("Selected")
+            expect(t.button("Review reinstall")).to_have_count(0)
+        else:
+            expect(t.button("Review reinstall")).to_be_enabled()
+            t.see("Selected")
+        assert t.calls[before:] == [("managed/plan", {"operation": "inspect-recovery"}),
+                                   ("managed/apply", {"code": "synthetic"})]
+        if not failed:
+            assert t.page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            t.click("Review reinstall")
+            assert t.calls[-1] == ("managed/plan", dict(operation="reinstall", choice="reuse", reference=REF))
+            t.page.keyboard.press("Escape")
+            expect(t.button("Review reinstall")).to_be_focused()
+
+    remove_keep()
     t.click("Back up data")
     scan(t, inventory("retained"))
     t.see("Selected")

@@ -344,8 +344,15 @@ class ServiceUpdateTest(unittest.TestCase):
                 managed_service.recovery_records()
             self.assertEqual(unavailable.exception.code, "setup-unavailable")
             (self.state / "backups").mkdir()
-            with self.assertRaises(protected_engine.EngineRefused):
+            engine.reset_mock()
+            with self.assertRaises(protected_engine.EngineRefused) as missing:
                 managed_service.recovery_records()
+            self.assertEqual(missing.exception.code, "setup-missing")
+            with self.assertRaises(protected_engine.EngineRefused) as changed:
+                managed_service.verify_absence(1000, self.state)
+            self.assertEqual(changed.exception.code, "recovery-changed")
+            engine.assert_not_called()
+            self.assertEqual(os.listdir(self.state), ["backups"])
 
     def test_unknown_removal_never_uses_legacy_or_empty_projection(self):
         for record in ({"schema": 3, "removed": True}, {"schema": 2, "mode": "unknown", "removed": True},

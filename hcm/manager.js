@@ -489,9 +489,9 @@
           entry.submitting = false;
           return refuse(error);
         }
-        if (keepScreen && entry.body.operation === "inspect-storage") {
-          keepScreen.scanned = true;
-          recovery = storage = null;
+        if (keepScreen && ["inspect-storage", "inspect-recovery"].includes(entry.body.operation)) {
+          keepScreen.checking = true;
+          if (entry.body.operation === "inspect-storage") recovery = storage = null;
         }
         closeReview();
         try {
@@ -1176,8 +1176,8 @@
     data.desktopPackageStatus === "absent" && !data.managedUpdatePending && !data.hcmRestartRequired &&
     !uncertain && !boundary?.incident;
   const publicKeep = () => keepContext() && data.managedInstallation === "Missing" && data.managedRetained === "retained";
-  // The marker can carry an existing choice across our scan, never establish removal or authorise review.
-  const showKeep = () => publicKeep() || (keepContext() && keepScreen?.scanned && data.retainedKeepHint);
+  // The marker can carry an existing choice across our check, never establish removal or authorise review.
+  const showKeep = () => publicKeep() || (keepContext() && keepScreen?.checking && data.retainedKeepHint);
 
   function keepChoices() {
     const choices = [

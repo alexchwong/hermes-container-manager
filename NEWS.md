@@ -1,5 +1,8 @@
 # Development
 
+- Setup directs you to administrator review when state files remain without an owner record.
+- Reinstall Hermes stays selected when you return during the recovery check.
+
 - Verified installations keep Stop and maintenance controls after an unsuccessful recovery check.
 - Setup distinguishes conflicting Docker resources from unavailable Docker checks.
 - Backup and deletion choices stay visible during storage checks. Recovery still requires confirmation.
