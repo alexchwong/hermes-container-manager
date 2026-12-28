@@ -754,17 +754,8 @@ class Lifecycle:
                 if b"Review: 1) Every path" in buffer:
                     os.write(fd, b"2\n")
                     buffer = b""
-                elif b"Show next page? [y/N]" in buffer:
-                    os.write(fd, b"y\n")
-                    buffer = b""
-                elif answers and answers[0] == "CONTROLS" and b"Choose an export [Enter cancels]:" in buffer:
-                    answers.pop(0)
-                    os.write(fd, b"2\n")
-                    buffer = b""
-                elif answers and answers[0] in {"STOP", "CREATE", "EXPORT", "TRUST", "RESTORE", "ENABLE",
-                                                "CANCEL", "RECOVER", "SETUP", "DELETE"} and b"Proceed? [y/N]" in buffer:
-                    answers.pop(0)
-                    os.write(fd, b"y\n")
+                elif answers and b"Choose an action [Enter cancels]:" in buffer:
+                    os.write(fd, b"2\n" if answers.pop(0) == "CONTROLS" else b"1\n")
                     buffer = b""
             else:
                 raise TimeoutError("Private terminal did not finish " + args[0])
@@ -797,10 +788,10 @@ class Lifecycle:
             with archive.open("rb") as data:
                 digest = self.backup.file_digest(data.fileno())
             operation = ["portable-restore", self.state]
-            self.approve_private(operation, ["TRUST", "RESTORE"], archive, cut="prepare")
+            self.approve_private(operation, ["RESTORE"], archive, cut="prepare")
             assert not self.active() and self.records()["phase"] == "preparing"
             self.call("install", self.state, failure="setup-maintenance")
-            self.approve_private(operation, ["TRUST", "RESTORE"], archive)
+            self.approve_private(operation, ["RESTORE"], archive)
             status = self.status()
             assert not any(item["running"] for item in status["environments"])
             for store, role in self.service.managed_folders.ROLES.items():
@@ -929,7 +920,7 @@ class Lifecycle:
             import hashlib
             with tempfile.TemporaryFile() as transfer:
                 self.approve_private(["portable-export", "--backup", item["id"]],
-                                     ["CONTROLS", "EXPORT"], output=transfer)
+                                     ["CONTROLS"], output=transfer)
                 transfer.seek(0)
                 digest = transfer.readline().strip().decode()
                 assert hashlib.sha256(transfer.read()).hexdigest() == digest
@@ -945,20 +936,20 @@ class Lifecycle:
             for role in ("cloud", "local"):
                 (self.home(role) / "transfer-marker").write_text("newer")
             prior = self.policies()
-            for phase, approval in (("prepared", "CANCEL"), ("staging", "RECOVER")):
-                self.approve_private(["portable-restore", self.state], ["TRUST", "RESTORE"], archive, cut=phase)
+            for phase, approval in (("prepared", "CANCEL"), ("staging", None)):
+                self.approve_private(["portable-restore", self.state], ["RESTORE"], archive, cut=phase)
                 assert not self.active() and self.records()["phase"] == phase
-                self.approve_private(["portable-recover", self.state], [approval])
+                self.approve_private(["portable-recover", self.state], [approval] if approval else [])
                 assert self.active() and [self.backup.identity(path) for path in roots] == identities
                 assert not any(item["running"] for item in self.status()["environments"])
-            self.approve_private(["portable-restore", self.state], ["TRUST", "RESTORE"], archive, cut=True)
+            self.approve_private(["portable-restore", self.state], ["RESTORE"], archive, cut=True)
             journal = self.guard.private_record(PROTECTED / self.service.DATA_JOURNAL)
             assert journal["phase"] == "switching" and len(journal["exchanged"]) == 2
             assert sum(self.backup.identity(path) != old for path, old in zip(roots, identities, strict=True)) == 3
             assert self.records()["resume"] == "portable-recover" and not self.active()
             assert subprocess.run(["systemctl", "start", SERVICE], timeout=190).returncode != 0
             assert not self.active()
-            self.approve_private(["portable-recover", self.state], ["RECOVER"])
+            self.approve_private(["portable-recover", self.state], [])
             assert [self.backup.identity(path) for path in roots] == identities and self.policies() == prior
             assert all((self.home(role) / "transfer-marker").read_text() == "newer" for role in ("cloud", "local"))
             assert all(not item["running"] for item in self.status()["environments"])
@@ -968,7 +959,7 @@ class Lifecycle:
                                     capture_output=True, timeout=30)
             assert replay.returncode != 0 and self.active() and self.records()["state"] == "installed"
             assert not any(list(path.parent.glob(".hcm-*")) for path in roots)
-            self.approve_private(["portable-restore", self.state], ["TRUST", "RESTORE"], archive)
+            self.approve_private(["portable-restore", self.state], ["RESTORE"], archive)
             assert not (PROTECTED / self.service.DATA_JOURNAL).exists()
             assert all(self.backup.identity(path) != old for path, old in zip(roots, identities, strict=True))
             current = self.status()
@@ -1000,7 +991,7 @@ class Lifecycle:
             self.approve_private(["portable-create"], ["STOP", "CREATE"])
             repeated, = self.records()["portable"]
             second, _ = self.backup.portable_record(PROTECTED, repeated["id"])
-            self.approve_private(["portable-restore", self.state], ["TRUST", "RESTORE"], second)
+            self.approve_private(["portable-restore", self.state], ["RESTORE"], second)
             for role in ("cloud", "local"):
                 assert not (self.home(role) / "ran-imported").exists()
             self.approve_private(["delete-backup", "--backup", repeated["id"]], ["DELETE"])
@@ -1040,7 +1031,7 @@ class Lifecycle:
         report = json.loads(self.call("inspect-storage"))
         assert report["detailState"] == "backups-only" and not report["locations"]
         self.approve_private(["reinstall", self.state, "--choice", identifier, "--reference", record["reference"]],
-                             ["SETUP"])
+                             [])
         assert self.backups() == saved and all(path.exists() for path in paths)
         assert not any(item["running"] for item in self.status()["environments"])
         for role in ("cloud", "local"):
@@ -1095,7 +1086,7 @@ class Lifecycle:
             purge("delete-retained")
             assert self.backups() == saved
             self.approve_private(["reinstall", self.state, "--choice", "fresh", "--reference",
-                                  self.records()["reference"]], ["SETUP"])
+                                  self.records()["reference"]], [])
             assert self.backups() == saved and not any(path.exists() for path in markers)
             boundary = self.guard.private_record(PROTECTED / "boundary.json")
             record = self.backup.backup_record(PROTECTED, snapshot)
@@ -1105,7 +1096,7 @@ class Lifecycle:
             assert saved == {row["environment"]: row["dispatch"] for row in self.status()["environments"]}
             expect_markers()
             purge("delete-retained")
-            self.approve_private(["portable-restore", self.state], ["TRUST", "RESTORE", "SETUP"], external)
+            self.approve_private(["portable-restore", self.state], ["RESTORE"], external)
             expect_markers()
             self.archive()
             self.approve_private(["delete-backups"], ["DELETE"])
@@ -1117,7 +1108,7 @@ class Lifecycle:
             with external.open("rb") as source:
                 assert self.backup.file_digest(source.fileno()) == receipt["digest"]
             self.approve_private(["reinstall", self.state, "--choice", "fresh", "--reference",
-                                  self.records()["reference"]], ["SETUP"])
+                                  self.records()["reference"]], [])
             assert not any(path.exists() for path in markers)
             self.status()
 

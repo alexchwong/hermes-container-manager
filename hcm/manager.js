@@ -1318,10 +1318,11 @@
         button(label, () => {
           if (op !== "reuse") {
             const note = op === "delete-retained"
-              ? desc("Permanently delete retained homes and stores. Existing backups remain. Review the exact inventory in the terminal and answer y to delete.")
+              ? desc("Permanently delete retained homes and stores. Existing backups remain. Review the exact inventory in the terminal and select the named deletion action.")
               : desc("Create a verified, unencrypted portable ZIP. Existing data and backups remain.");
             return request({ title: label, family: "managed", body: {operation: op},
               destructive: op === "delete-retained", current: showKeep,
+              confirm: op === "delete-retained" ? "Review deletion in terminal" : undefined,
               note: note + desc("This installation still uses protected storage. Use the Ubuntu terminal where you started HCM for authentication and private review. No popup will open.") });
           }
           keepScreen ||= {};
@@ -4469,7 +4470,7 @@
         source +
         msg(loss, "note") +
         desc(
-          "No automatic undo. External copies and independent software remain. This does not guarantee secure erasure or revoke credentials. Cancel and verify an independent export first if needed. Review exact losses and survivors in the terminal and answer y to delete.",
+          "No automatic undo. External copies and independent software remain. This does not guarantee secure erasure or revoke credentials. Cancel and verify an independent export first if needed. Review exact losses and survivors in the terminal and select the named deletion action.",
         );
     } else if (operation === "portable-create") {
       title = "Create backup";
@@ -4504,7 +4505,7 @@
       managed(title, operation, fields, {
       ...(resuming ? inspected(record, current) : { current }),
       note,
-      confirm: operation === "delete-backup" ? "Delete this backup" : style ? title : undefined,
+      confirm: Object.hasOwn(scopes, operation) ? "Review deletion in terminal" : undefined,
     }, style);
   }
   function restoreButton() {

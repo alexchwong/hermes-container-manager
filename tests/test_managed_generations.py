@@ -17,14 +17,14 @@ from hcm.privilege import current_plan, managed_plan
 
 
 class PrivateConfirmationTest(unittest.TestCase):
-    def confirm(self, answer, **kwargs):
+    def confirm(self, answer, options=("Delete retained data",), **kwargs):
         with patch.object(managed_service, "open", side_effect=[io.StringIO(), io.StringIO(answer)], create=True):
-            return managed_service.confirm_private("Private review", **kwargs)
+            return managed_service.choose_private("Private review", options, **kwargs)
 
     def test_proceed_requires_affirmative_input(self):
         for answer in ("", "\n", "n\n", "STOP\n", "DELETE RETAINED DATA\n"):
             self.assertIs(self.confirm(answer), False)
-        self.assertIs(self.confirm("Y\n"), True)
+        self.assertEqual(self.confirm("1\n"), 1)
 
     def test_numbered_choices_cancel_on_empty_or_invalid_input(self):
         options = ("Full backup", "Inactive controls only")
@@ -32,7 +32,24 @@ class PrivateConfirmationTest(unittest.TestCase):
         self.assertIs(self.confirm("\n", options=options), False)
         self.assertIs(self.confirm("3\n", options=options), False)
         self.assertIs(self.confirm("2\n", details=["private path"]), False)
-        self.assertIs(self.confirm("1\ny\n", details=["private path"]), True)
+        self.assertEqual(self.confirm("1\n1\n", details=["private path"]), 1)
+
+    def test_portable_review_shows_readable_details_without_pagination(self):
+        class TerminalOutput(io.StringIO):
+            def close(self):
+                pass
+
+        output = TerminalOutput()
+        paths = {f"private-{i}": "warn" for i in range(30)}
+        paths["bad\x1b[2J"] = "exclude"
+        with patch.object(managed_service, "open", side_effect=[output, io.StringIO("1\n1\n")], create=True):
+            self.assertEqual(managed_service.review_portable(
+                {"name": "Backup", "size": 1024}, {"Cloud home": paths}, "Save portable backup"), 1)
+        text = output.getvalue()
+        self.assertIn("Cloud home / private-29 — May contain private data", text)
+        self.assertIn(r"bad\x1b[2J", text)
+        self.assertNotIn("\x1b", text)
+        self.assertIn("1) Save portable backup", text)
 
 
 class GenerationTest(unittest.TestCase):
@@ -480,7 +497,7 @@ class HomeArchiveTest(unittest.TestCase):
         self.enterContext(patch.object(managed_service, "owner_runtime", return_value=(self.binding, runtime)))
         self.enterContext(patch.object(managed_runtime, "verify_daemon", return_value=self.state))
         self.enterContext(patch.object(managed_guard, "inventory", return_value=boundary))
-        review = self.enterContext(patch.object(managed_service, "confirm_private", return_value=False))
+        review = self.enterContext(patch.object(managed_service, "choose_private", return_value=False))
         operation = ("delete-backup", first["id"])
         journal = self.state / managed_service.DATA_JOURNAL
         with self.assertRaises(PermissionError):
@@ -507,7 +524,7 @@ class HomeArchiveTest(unittest.TestCase):
         self.assertTrue(managed_backup.archive_paths(self.state, second)[0].exists())
         managed_service.delete_managed("delete-backups", None)
         self.assertIn("Permanent deletion", review.call_args.args[0])
-        self.assertTrue(review.call_args.args[1])
+        self.assertTrue(review.call_args.args[2])
         self.assertFalse(list((self.state / "backups").iterdir()))
 
     def test_permanent_review_binds_side_record_and_preserves_survivors(self):
@@ -852,7 +869,7 @@ class KeepDataTest(unittest.TestCase):
         for key in managed_runtime.ORIGINAL_VOLUMES:
             (volumes[key] / ".staging").mkdir()
         self.enterContext(patch.object(managed_service, "root_directory"))
-        self.enterContext(patch.object(managed_service, "confirm_private", return_value=True))
+        self.enterContext(patch.object(managed_service, "choose_private", return_value=True))
         self.interrupt = True
         def remove(kind, action, name, timeout):
             self.assertEqual((kind, action), ("volume", "rm"))
@@ -863,7 +880,7 @@ class KeepDataTest(unittest.TestCase):
                 raise RuntimeError("lost reply")
         self.engine.side_effect = remove
         before_cancel = self.engine.call_count
-        with patch.object(managed_service, "confirm_private", return_value=False):
+        with patch.object(managed_service, "choose_private", return_value=False):
             with self.assertRaisesRegex(PermissionError, "Deletion cancelled"):
                 managed_service.delete_managed("delete-retained", None)
         self.assertTrue(all(path.exists() for path in volumes.values()))
@@ -1026,7 +1043,7 @@ class PortableSwitchTest(unittest.TestCase):
         for name, value in dict(CONFIG=config).items():
             self.enterContext(patch.object(service, name, value))
         for name, value in dict(owner_runtime=({}, self.guard.runtime), installed_payload_matches=True,
-                                confirm_private=True, removal_review=("review", None)).items():
+                                choose_private=True, removal_review=("review", None)).items():
             self.enterContext(patch.object(service, name, return_value=value))
         self.enterContext(patch.object(managed_guard, "Guard", return_value=self.guard))
         self.enterContext(patch.object(service.subprocess, "run"))
@@ -1052,7 +1069,7 @@ class PortableSwitchTest(unittest.TestCase):
         marker = self.state / managed_service.PORTABLE_ENABLE
         managed_guard.durable_record(marker, {"boundary": self.guard.expected, "ownerState": managed_backup.identity(self.root),
                                              "auth": managed_guard.reference(auth)})
-        self.enterContext(patch.object(managed_service, "confirm_private", return_value=True))
+        self.enterContext(patch.object(managed_service, "choose_private", return_value=True))
         self.enterContext(patch.object(managed_service, "owner_runtime", return_value=({}, self.guard.runtime)))
         self.enterContext(patch.object(managed_service, "installed_payload_matches", return_value=True))
         self.enterContext(patch.object(managed_guard, "Guard", return_value=self.guard))

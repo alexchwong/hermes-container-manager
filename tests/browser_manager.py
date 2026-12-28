@@ -1407,7 +1407,7 @@ def A11(t):
         assert t.calls[-1][1] == dict(operation=op)
         expect(t.button("Cancel")).to_be_focused()
         expect(t.page.locator("dialog input")).to_have_count(0)
-        expect(t.page.locator("dialog").get_by_role("button", name=label, exact=True)).to_have_class("hc-btn hc-danger")
+        expect(t.page.locator("dialog").get_by_role("button", name="Review deletion in terminal", exact=True)).to_have_class("hc-btn hc-danger")
         t.see("External copies")
         t.click("Cancel")
     t.click("Managed Hermes")
