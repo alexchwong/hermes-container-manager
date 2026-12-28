@@ -326,7 +326,8 @@ def current_plan(state, plan):
                             plan.get("environment"), plan.get("profiles"), plan.get("profile"), plan.get("keys"),
                             plan.get("backup"), model=plan.get("model"), generation=plan.get("generation"),
                             model_vendor=plan.get("modelVendor"), mode=plan.get("removalMode"), choice=plan.get("choice"),
-                            assignments=plan.get("assignments"), review_until=plan.get("reviewUntil"))
+                            assignments=plan.get("assignments"), review_until=plan.get("reviewUntil"),
+                            setup=plan.get("setup"))
         return current
     if plan.get("kind") == "docker":
         return {**docker_plan(), "nonce": plan.get("nonce")}
@@ -494,7 +495,7 @@ def server_assignment_plan(state, nonce, reference, changes, deadline):
 
 def managed_plan(state, nonce, operation="install", reference=None, environment=None, profiles=None,
                  profile=None, keys=None, backup=None, *, model=None, generation=None, model_vendor=None, mode=None, choice=None,
-                 assignments=None, review_until=None):
+                 assignments=None, review_until=None, setup=None):
     from hcm.managed_runtime import IMAGE, VOLUMES
     from hcm.managed_service import CODE, DATA_OPERATIONS, MODULES, SERVICE
 
@@ -771,9 +772,17 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
     source = Path(__file__).resolve().parent
     fingerprints = {name: hashlib.sha256((source / (name + ".py")).read_bytes()).hexdigest() for name in MODULES}
     action = ["/usr/bin/python3", "-I", str(source / "managed_service.py"), "install", str(state)]
+    if setup:
+        action.extend(["--choice", setup["mode"]])
+        if setup.get("deadline"):
+            if time.monotonic() >= setup["deadline"]:
+                raise ValueError("Setup verification expired. Check the previous installation again.")
+            action.extend(["--review-until", str(setup["deadline"])])
+        if setup["mode"] == "resume":
+            action.extend(["--reference", setup["reference"]])
     effect = "Prepare the protected Cloud and Local containers, persistent stores and owner file service."
     return {
-        **with_sudo([action], effect),
+        **with_sudo([action], effect), **({"setup": setup} if setup else {}),
         "kind": "managed", "nonce": nonce, "sourceDigests": fingerprints, "target": str(CODE),
         "settings": ["Image " + IMAGE, "Service " + SERVICE, *VOLUMES.values(),
                      "Apply folder guidance for each role, taking precedence over personal environment hints."],
@@ -814,7 +823,7 @@ def lifecycle_plan(state, nonce, operation, reference, mode, choice):
         arguments = [str(package), operation]
         effect = "Measure managed storage and verify backup contents. Running services stay active."
     elif operation == "inspect-recovery":
-        arguments = [str(package), operation]
+        arguments = [str(package), operation, str(state)]
         effect = "Read the protected recovery records. This changes nothing."
     elif operation == "recover-update":
         arguments = [str(package), operation, reference]
@@ -1132,6 +1141,8 @@ def run(state, code):
         return 1
     result = {"status": "failed", "completed": [], "remaining": list(plan["actions"]),
               "message": "Batch interrupted or refused. Check terminal output and rescan before repeating any step."}
+    if plan.get("operation") == "inspect-recovery":
+        result["operation"] = "inspect-recovery"
     if plan.get("operation") == "assign-servers":
         result["plan"] = {"kind": "managed", "operation": "assign-servers"}
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
@@ -1306,6 +1317,8 @@ def run(state, code):
                 recovery = json.loads(process.stdout)
                 if not isinstance(recovery, dict) or not isinstance(recovery.get("state"), str):
                     raise ValueError("The protected recovery records could not be read. Check Activity before retrying.")
+                result.update(inspection=plan["nonce"], inspectedAt=time.monotonic(), setupTarget=str(state),
+                              setupReference=recovery.pop("setupReference", None), footprint=recovery.pop("footprint", None))
                 result["detailState"] = recovery.get("detailState", recovery["state"])
                 if recovery["state"] in {"removed", "removing", "legacy-removed", "legacy-removing",
                                          "unstarted", "update", "cleanup", "maintenance", "incident",

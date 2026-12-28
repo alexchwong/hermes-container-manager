@@ -165,7 +165,7 @@ def publish_file(directory, name, data, mode, owner=(0, 0)):
             os.unlink(staged.name)
 
 
-def install(owner_state, *, reinstall=False, choice=None, reviewed=None, preparing=None):
+def install(owner_state, *, reinstall=False, choice=None, reviewed=None, preparing=None, review_until=0):
     account = pwd.getpwuid(int(os.environ.get("SUDO_UID", "0")))
     if account.pw_uid <= 0:
         raise PermissionError("Run setup in the existing password-required terminal.")
@@ -197,10 +197,14 @@ def install(owner_state, *, reinstall=False, choice=None, reviewed=None, prepari
             state = stack.enter_context(state_lock())
         if (not preparing and pending_maintenance()) or os.path.lexists(STATE / "incident.json"):
             raise protected_engine.EngineRefused(protected_engine.FAILURES["setup-maintenance"], "setup-maintenance")
+        if review_until and time.monotonic() >= review_until:
+            protected_engine.refuse("recovery-changed")
         try:
             configuration = owner_configuration()
+            existing_owner = True
         except FileNotFoundError:
-            if reinstall:
+            existing_owner = False
+            if reinstall or reviewed or choice in {"resume", "installed"}:
                 protected_engine.refuse("recovery-changed")
             if not preparing:
                 verify_absence(account.pw_uid, docker_root)
@@ -218,6 +222,18 @@ def install(owner_state, *, reinstall=False, choice=None, reviewed=None, prepari
         retained = retention_record() if os.path.lexists(RETAINED) else None
         kept = retained is not None and retained.get("mode") == "keep"
         removed = retained is not None and retained.get("schema") == REMOVAL_SCHEMA and not kept
+        if not reinstall and not preparing:
+            if choice == "fresh" and existing_owner:
+                protected_engine.refuse("recovery-changed")
+            if existing_owner and not retained and not os.path.lexists(boundary):
+                if not reviewed or choice == "installed":
+                    protected_engine.refuse("recovery-changed")
+                proof = inspect_records(owner_state)
+                if (proof.get("state") != "incomplete" or proof.get("setupReference") != reviewed
+                        or (review_until and time.monotonic() >= review_until)):
+                    protected_engine.refuse("recovery-changed")
+            elif reviewed or (os.path.lexists(boundary) and not boundary.is_file()):
+                protected_engine.refuse("recovery-changed")
         if kept:
             if not reinstall or choice not in (None, "reuse"):
                 protected_engine.refuse("recovery-changed")
@@ -2123,10 +2139,100 @@ def retention_record():
     return record
 
 
-def recovery_records():
+def partial_resources(runtime):
+    """Read only. A missing name is safe only after a successful listing."""
+    def names(kind, label=None):
+        flags = ["--all"] if kind == "container" else []
+        if label:
+            flags.extend(["--filter", "label=" + label])
+        template = "{{.Names}}" if kind == "container" else "{{.Name}}"
+        return set(managed_runtime.run_engine(kind, "ls", *flags, "--format", template).decode().splitlines())
+
+    def conflict():
+        protected_engine.refuse("setup-conflict")
+
+    try:
+        root = managed_runtime.verify_daemon(runtime.owner)
+        volumes = names("volume")
+        containers = names("container")
+        networks = names("network")
+        roles = managed_runtime.ROLES
+        cloud = managed_runtime.CLOUD_NETWORK
+        if managed_runtime.COPIER in containers or any(managed_runtime.ARCHIVED_ROLE.fullmatch(n) for n in containers):
+            conflict()
+        for kind, listed, reserved in (
+            ("volume", volumes, set(managed_runtime.VOLUMES.values())),
+            ("container", containers, {r["name"] for r in roles.values()}),
+            ("network", networks, {cloud}),
+        ):
+            present = listed & reserved
+            if names(kind, managed_runtime.LABEL) != present or (present and names(kind, runtime.label()) != present):
+                conflict()
+        keys = []
+        for key, name in managed_runtime.VOLUMES.items():
+            if name in volumes:
+                keys.append(key)
+            elif os.path.lexists(root / "volumes" / name):
+                conflict()
+        stores = runtime.volume_inventory(root, keys)
+        for key in keys:
+            volume = root / "volumes" / managed_runtime.VOLUMES[key] / "_data"
+            with descriptor(volume, DIRECTORY) as fd:
+                info = os.fstat(fd)
+                if key in managed_runtime.ORIGINAL_VOLUMES:
+                    if info.st_uid or info.st_mode & 0o022:
+                        conflict()
+                    if os.listdir(fd):
+                        runtime.prepare_file_volume(volume, reuse=True)  # validation only
+                elif (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (
+                        *managed_runtime.AGENT, 0o755 if key == "copy" else 0o700):
+                    if info.st_uid or info.st_mode & 0o022 or os.listdir(fd):
+                        conflict()
+        network = runtime.network() if cloud in networks else None
+        ids = {}
+        for role, spec in roles.items():
+            if spec["name"] in containers:
+                item = runtime.role(role, runtime.image())
+                if item["State"]["Running"] or any(key not in stores for key in spec["volumes"]):
+                    conflict()
+                ids[role] = item["Id"]
+        if set(runtime.holders(root, managed_runtime.VOLUMES)) - set(ids.values()):
+            conflict()
+        return stores, network, ids
+    except managed_runtime.RuntimeRefused as error:
+        raise protected_engine.EngineRefused(protected_engine.FAILURES["setup-unavailable"], "setup-unavailable") from error
+    except (KeyError, TypeError, OSError, ValueError):
+        protected_engine.refuse("setup-unavailable")
+
+
+def partial_reference(config, runtime, target):
+    def identity(path, directory):
+        info = path.lstat()
+        if (info.st_uid or info.st_gid or info.st_mode & 0o022
+                or (directory and (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o755))
+                or (not directory and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                                       or stat.S_IMODE(info.st_mode) != 0o644 or path.read_bytes() != UNIT.encode()))):
+            protected_engine.refuse("setup-invalid")
+        return info.st_dev, info.st_ino, info.st_ctime_ns
+
+    code = identity(CODE, True)
+    try:
+        unit = identity(UNIT_PATH, False)
+    except FileNotFoundError:
+        unit = None
+    owner = CONFIG.lstat()
+    proof = managed_guard.reference([config, owner.st_dev, owner.st_ino, owner.st_ctime_ns,
+                                     str(target), code, unit, partial_resources(runtime)])
+    return {"setupReference": proof, "footprint": "Installed" if unit else "Incomplete"}
+
+
+def recovery_records(target=None):
     """Keep the frozen client on known states. Never pass uncertainty to its empty fallback."""
     with state_lock(shared=True) if os.path.lexists(STATE) else nullcontext():
-        result = inspect_records()
+        try:
+            result = inspect_records(target)
+        except (ValueError, OSError):
+            protected_engine.refuse("setup-invalid")
     detail = result["state"]
     if detail in {"incomplete", "backups-only"}:
         # The old records panel has no incomplete branch. Return actionable guidance separately.
@@ -2134,7 +2240,7 @@ def recovery_records():
     return {**result, "detailState": detail}
 
 
-def inspect_records():
+def inspect_records(target=None):
     try:
         config = owner_configuration()
     except FileNotFoundError:
@@ -2147,9 +2253,14 @@ def inspect_records():
                     or pending.get("origin") != "clean" or pending.get("phase") != "preparing"):
                 protected_engine.refuse("recovery-changed")
             return {"state": "maintenance", "resume": "portable-restore", "phase": "preparing"}
+        if os.path.lexists(CODE) or os.path.lexists(UNIT_PATH):
+            protected_engine.refuse("setup-missing")
         verify_absence(owner, managed_runtime.verify_daemon(owner))
         return {"state": "absent"}
-    config, runtime = owner_runtime()
+    try:
+        config, runtime = owner_runtime()
+    except PermissionError:
+        protected_engine.refuse("setup-owner")
     result = {"state": "installed" if (STATE / "boundary.json").exists() else "incomplete",
               **managed_backup.archive_inventory(STATE, runtime.installation, runtime.owner, RUNTIMES)}
     if os.path.lexists(STATE / "incident.json"):
@@ -2213,8 +2324,9 @@ def inspect_records():
         return {**result, "state": "maintenance"}
     if result["state"] == "incomplete":
         if (result["archives"] or result["snapshots"] or result["unverified"] or result["temporary"]
-                or not CODE.is_dir() or CODE.is_symlink() or os.path.lexists(UNIT_PATH)):
-            protected_engine.refuse("recovery-changed")
+                or not CODE.is_dir() or os.path.lexists(STATE / "boundary.json")):
+            protected_engine.refuse("setup-invalid")
+        result.update(partial_reference(config, runtime, target))
     return result
 
 
@@ -7441,7 +7553,10 @@ def main():
         raise SystemExit("The protected service operation requires the system installer. Launch protected setup from Agents as the original owner.")
     try:
         if args.operation == "install" and args.owner_state is not None:
-            install(args.owner_state)
+            if args.reference or args.choice:
+                install(args.owner_state, reviewed=args.reference, choice=args.choice, review_until=args.review_until)
+            else:
+                install(args.owner_state)
         elif args.operation == "reinstall" and args.owner_state is not None:
             if args.choice is not None and args.choice not in {"fresh", "reuse"} and not managed_backup.ARCHIVE_ID.fullmatch(args.choice):
                 raise ValueError("Choose a fresh installation or one saved ZIP.")
@@ -7470,8 +7585,8 @@ def main():
             print(json.dumps(inspect_cloud()))
         elif args.operation == "inspect-storage" and args.owner_state is None:
             print(json.dumps(inspect_storage()))
-        elif args.operation == "inspect-recovery" and args.owner_state is None:
-            print(json.dumps(recovery_records()))
+        elif args.operation == "inspect-recovery":
+            print(json.dumps(recovery_records(args.owner_state)))
         elif args.operation == "recover-update" and args.owner_state:
             recover_update(str(args.owner_state))
         elif args.operation == "uninstall-update" and args.owner_state and args.mode == "delete":

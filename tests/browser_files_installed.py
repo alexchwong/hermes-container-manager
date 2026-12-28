@@ -343,11 +343,13 @@ if __name__ == "__main__":
                     print("Setup before resume:", {key: status[key] for key in
                           ("managedInstallation", "managedServiceInstalled", "clientIsolation", "desktopDisplay")}, flush=True)
                     assert status["managedInstallation"] == "Incomplete" and not status["managedServiceInstalled"]
+                    expect(page.get_by_role("button", name="Resume installation", exact=True)).to_have_count(0)
+                    expect(page.get_by_role("button", name="Review protected setup", exact=True)).to_have_count(0)
                     with page.expect_response("**/api/managed/plan") as response:
-                        page.get_by_role("button", name="Resume installation", exact=True).click()
-                    assert response.value.ok and response.value.json()["actions"][0][-2] == "install"
-                    expect(page.get_by_role("button", name="Continue in terminal")).to_be_visible()
-                    print("PASS interrupted setup opened the packaged installer review as the original owner")
+                        page.get_by_role("button", name="Check recovery records", exact=True).first.click()
+                    assert response.value.ok and response.value.json()["operation"] == "inspect-recovery"
+                    page.get_by_role("button", name="Cancel", exact=True).first.click()
+                    print("PASS interrupted setup required protected inspection and cancelled before execution")
                     raise SystemExit(0)
                 if args.queue:
                     print(json.dumps(move_selection(page, address)))

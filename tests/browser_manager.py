@@ -1,6 +1,8 @@
 """Disposable browser contracts for the three-tab entry. No privileged execution."""
 
 import os
+import json
+import time
 import shutil
 import sys
 import tempfile
@@ -96,7 +98,11 @@ class Screen:
         return self.page.get_by_role("button", name=name, exact=True)
 
     def click(self, name):
-        self.button(name).first.click()
+        dialog = self.page.locator("dialog[open]")
+        if dialog.get_by_role("button", name=name, exact=True).count():
+            dialog.get_by_role("button", name=name, exact=True).first.click()
+        else:
+            self.button(name).first.click()
         self.page.wait_for_timeout(130)
         assert not self.errors, self.errors
 
@@ -132,10 +138,10 @@ def A1(t):
     t.click("Cancel")
     assert t.calls[-1] == ("workflow/cancel", {"code": "fresh"})
 
-    t.overview.update(managedInstallation="Incomplete", managedServiceInstalled=False)
+    t.overview.update(managedInstallation="Incomplete", managedServiceInstalled=False, commands={"docker": None})
     t.values["workflow/plan"] = dict(successor(), operation="setup", steps=[dict(kind="docker")])
     t.focus()
-    t.click("Resume installation")
+    t.click("Repair prerequisites")
     t.page.clock.fast_forward(601000)
     expect(t.button("Apply")).to_be_disabled()
     t.click("Cancel")
@@ -189,9 +195,9 @@ def A2(t):
 def main():
     groups = {
         "foundation": ["A1", "A2", "deadlines", "loss", "workflow_refusals"],
-        "managed": ["A3", "first_install", "setup_guards", "setup_successor", "A4", "A5", "phase3a", "A6", "offline_recovery", "A7", "permissions", "desktop", "handoff", "private_servers", "phase3b", "phase3c", "phase3d", "windows_helper"],
+        "managed": ["partial_setup", "A3", "first_install", "setup_guards", "setup_successor", "A4", "A5", "phase3a", "A6", "offline_recovery", "A7", "permissions", "desktop", "handoff", "private_servers", "assignment_results", "phase3b", "phase3c", "phase3d", "windows_helper"],
         "files": ["A8"],
-        "storage": ["A9", "A10", "A11"],
+        "storage": ["keep_choices", "A9", "A10", "A11"],
         "package": ["A12"],
     }
     names = [n for arg in sys.argv[1:] for n in groups.get(arg, [arg])] or sum(groups.values(), [])
@@ -210,8 +216,34 @@ def main():
         browser.close()
 
 
+def partial_setup(t):
+    t.overview.update(managedInstallation="Incomplete", managedServiceInstalled=False, serviceVersion=None)
+    for width in (420, 1340):
+        t.page.set_viewport_size({"width": width, "height": 760})
+        t.open()
+        t.focus()
+        expect(t.button("Resume installation")).to_have_count(0)
+        expect(t.button("Set up Hermes containers")).to_have_count(0)
+        assert not any(path.startswith(("managed/", "workflow/")) for path, _ in t.calls)
+        t.click("Check previous installation")
+        assert t.calls[-1] == ("managed/plan", {"operation": "inspect-recovery"})
+        t.click("Cancel")
+        t.calls.clear()
+    for reason, message in (("setup-owner", "original owner"), ("setup-missing", "Owner record missing"),
+                            ("setup-invalid", "Records unreadable"), ("setup-conflict", "Conflicting Docker"),
+                            ("setup-unavailable", "Docker access"), ("recovery-changed", "installation changed"),
+                            ("unknown", "Verification is inconclusive")):
+        t.overview.update(setupMode="check", setupFailure=reason)
+        t.open()
+        t.see(message)
+        expect(t.button("Check previous installation")).to_be_visible()
+        expect(t.button("Resume installation")).to_have_count(0)
+        expect(t.button("Set up Hermes containers")).to_have_count(0)
+    assert not any(path.startswith(("managed/", "workflow/")) for path, _ in t.calls)
+
+
 def A3(t):
-    t.overview.update(managedInstallation="Incomplete", managedServiceInstalled=False)
+    t.overview.update(managedInstallation="Incomplete", managedServiceInstalled=False, commands={"docker": None})
     t.values["workflow/plan"] = dict(
         operation="setup", stage="review", steps=[{"kind": "docker"}, {"kind": "bubblewrap"}], code="setup"
     )
@@ -223,7 +255,7 @@ def A3(t):
             assert t.page.evaluate("document.documentElement.scrollWidth<=innerWidth")
     expect(t.page.locator("nav button")).to_have_count(3)
     expect(t.button("Managed Hermes")).to_have_attribute("aria-current", "page")
-    t.click("Resume installation")
+    t.click("Repair prerequisites")
     t.see("1. docker")
     t.see("2. bubblewrap")
     t.click("Cancel")
@@ -232,13 +264,20 @@ def A3(t):
     t.values["workflow/plan"] = dict(operation="setup", stage="review", steps=[{"kind": "nftables"}], code="setup")
     t.focus()
     t.see("Cloud Hermes needs Ubuntu's nftables package")
-    t.click("Resume installation")
+    t.rows[0]["launchFailure"] = ("Install nftables before launching Cloud Hermes. Use Resume installation in Managed Hermes, "
+                                  "or run sudo apt install nftables in Ubuntu. Local Hermes works without it.")
+    t.focus()
+    t.see("Use Repair prerequisites in Managed Hermes")
+    t.click("Read log")
+    expect(t.page.get_by_role("dialog")).to_contain_text("Activity and diagnostics")
+    t.page.keyboard.press("Escape")
+    t.click("Repair prerequisites")
     t.see("1. nftables")
     t.click("Cancel")
-    t.overview.update(managedInstallation="Incomplete", managedServiceInstalled=False, cloudFirewall=True)
+    t.overview.update(managedInstallation="Incomplete", managedServiceInstalled=False, cloudFirewall=True, commands={"docker": None})
     t.focus()
     t.values["workflow/plan"] = dict(operation="setup", stage="inspect", reason="Check Docker")
-    t.click("Resume installation")
+    t.click("Repair prerequisites")
     t.see("Components → Docker")
     assert not any(p.endswith("/apply") for p, b in t.calls)
 
@@ -252,7 +291,7 @@ def first_install(t):
 
     state = t.app.workspace.state
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    label = "Set up Local and Cloud Hermes"
+    label = "Set up Hermes containers"
     dialog = t.page.get_by_role("dialog")
     for path in ("workflow/plan", "workflow/apply", "workflow/result", "managed/result"):
         t.values[path] = lambda route, body: route.continue_()
@@ -275,7 +314,7 @@ def first_install(t):
             nft.touch(mode=0o700)
         result = {"status": "verified"}
         if op == "inspect-recovery":
-            result.update(detailState=detail)
+            result.update(detailState=detail, operation=op, inspection=step["nonce"], setupTarget=str(state), inspectedAt=time.monotonic())
             if detail == "absent":
                 result["recovery"] = {"state": "absent"}
         if op == "managed":
@@ -321,12 +360,11 @@ def first_install(t):
             t.button(label).evaluate("b => { b.click(); b.click() }")
             t.focus()
             if detail == "incomplete":
-                t.see("Incomplete setup")
+                t.see("Check the previous installation")
                 assert done == ["inspect-recovery"]
                 t.open()
-                expect(dialog).to_contain_text("Install Managed Hermes")
                 t.focus()
-                t.click("Cancel")
+                expect(dialog).to_have_count(0)
                 assert done == ["inspect-recovery"]
             else:
                 expect(t.page.locator("#outcome")).to_contain_text("Setup complete", timeout=12000)
@@ -337,7 +375,7 @@ def first_install(t):
 
 
 def setup_guards(t):
-    label = "Set up Local and Cloud Hermes"
+    label = "Set up Hermes containers"
     t.overview.update(managedInstallation="Missing", managedServiceInstalled=False, serviceVersion=None,
                       desktopPackageStatus="absent", desktopVersion=None)
     plan = dict(operation="setup", installation="Missing", stage="review", code="fresh",
@@ -416,13 +454,20 @@ def setup_successor(t):
             patch.object(server, "NFT", "/bin/true"),
             patch.object(desktop_client, "BWRAP", "/bin/true"),
             patch.object(desktop_client, "display_problem", return_value=None),
-            patch.object(confinement, "private_text", return_value='{"status":"verified","detailState":"' + detail + '"}'),
+            patch.object(confinement, "private_text", return_value=json.dumps(dict(
+                status="verified", detailState=detail, recovery=dict(state=detail), setupTarget=str(t.app.workspace.state),
+                operation="inspect-recovery", inspection="probe", footprint=installation, setupReference=REF, inspectedAt=time.monotonic()))),
             patch.object(t.app, "popup", None),
         ):
             initial = server.workflow_plan(t.app, "setup", "probe")
             t.app.popup = (terminal, None)
             successor_plan = server.workflow_plan(t.app, "setup", "probe")
-        assert initial["steps"][0]["operation"] == "inspect-recovery"
+        if installation == "Incomplete":
+            assert initial["stage"] == "inspect"
+            t.overview.update(setupMode="resume", setupExpires=time.time()*1000+500000)
+            initial = dict(initial, stage="review", steps=[dict(kind="managed", operation="inspect-recovery")])
+        else:
+            assert initial["steps"][0]["operation"] == "inspect-recovery"
         assert successor_plan["steps"][0]["kind"] == "managed"
         assert "operation" not in successor_plan["steps"][0]
         initial["code"] = "inspect"
@@ -539,7 +584,7 @@ def handoff(t):
     )
     t.values["workflow/apply"] = lambda route, body: route.abort()
     t.open()
-    t.click("Upgrade Managed Hermes")
+    t.click("Update HCM")
     t.see("same distro")
     t.click("Update HCM")
     t.see("Unconfirmed result")
@@ -595,7 +640,7 @@ def A5(t):
     t.click("Apply")
     t.see("No visible entries")
     t.click("Done")
-    t.click("Configure Local Providers")
+    t.click("Configure model servers")
     for report in ("configured", "stale", None):
         t.values["inventory"] = {"windows": report}
         t.focus()
@@ -603,7 +648,7 @@ def A5(t):
         t.see("-WhatIf")
     expect(t.page.locator("input")).to_have_count(0)
     t.click("Choose Local")
-    t.click("Review assignments")
+    t.click("Apply")
     assert t.calls[-1][1]["assignments"] == {key: "local"}
     t.click("Cancel")
 
@@ -618,7 +663,7 @@ def phase3a(t):
         dict(id=key, port=1234 + index, windows=bool(index), listening=True, role="neither")
         for index, key in enumerate(keys)])
     t.open()
-    t.click("Configure Local Providers")
+    t.click("Configure model servers")
     for vendor in ("Linux", "Windows"):
         expect(t.button(f"Connect {vendor} llmster")).to_have_count(0)
         expect(t.button(f"Connect {vendor} LM Studio")).to_have_count(0)
@@ -632,12 +677,13 @@ def phase3a(t):
             response.status = 200
             request.return_value = response
             t.button("Choose Local").nth(index).click()
-            t.click("Review assignments")
+            t.click("Apply")
             plan = t.app.plans["managed"][1]
             assert plan["operation"] == "assign-servers" and plan["assignments"] == {key: "local"}
             assert "--local-only" not in plan["actions"][0]
             t.click("Cancel")
-            t.click("Discard changes")
+            t.click("Exit without saving")
+            t.click("Configure model servers")
     assert not any(path.endswith("/apply") for path, _ in t.calls)
 
 
@@ -670,7 +716,7 @@ def A6(t):
     t.click("Apply")
     t.feeds["hcm"] = dict(status="Update available", latest="2")
     t.click("Check again")
-    t.click("Upgrade Managed Hermes")
+    t.click("Update HCM")
     t.see("chmod go-w")
     expect(t.button("Review service update")).to_have_count(0)
     t.values["workflow/plan"] = dict(
@@ -680,15 +726,15 @@ def A6(t):
         components={"hcm": {"eligible": True}},
         steps=[{"kind": "hcm", "release": {"version": "2"}}],
     )
-    t.click("Upgrade Managed Hermes")
+    t.click("Update HCM")
     t.see("new address")
     t.click("Cancel")
     for installation, compatibility in (("Installed", "incompatible"), ("Missing", None)):
         t.overview.update(managedInstallation=installation, serviceVersion=compatibility,
                           managedServiceInstalled=installation == "Installed")
         t.focus()
-        t.click("Upgrade Managed Hermes")
-        expect(t.button("Update HCM")).to_be_visible()
+        t.click("Update HCM")
+        expect(t.page.locator("dialog [data-confirm]")).to_have_text("Update HCM")
         t.click("Cancel")
     t.overview.update(managedInstallation="Installed", serviceVersion="different", managedServiceInstalled=True)
     t.feeds["hcm"] = {"status": "No update available", "latest": "1"}
@@ -856,7 +902,10 @@ def A7(t):
     )
     t.focus()
     inspect(t, "legacy-removed", mode="keep", reference=REF)
-    t.click("Reinstall Hermes with retained data")
+    t.see("Managed Hermes is uninstalled")
+    t.click("Reinstall Hermes")
+    expect(t.button("Check storage")).to_have_count(0)
+    t.click("Review reinstall")
     assert t.calls[-1][1] == dict(operation="reinstall", choice="reuse", reference=REF)
     t.click("Cancel")
     inspect(t, "legacy-removed", mode="keep", phase="reinstalling", reference=OTHER)
@@ -879,10 +928,10 @@ def A7(t):
             ("removed", {"reinstallChoice": "archive"}),
         ):
             inspect(t, state, mode=mode, reference=REF, **fields)
-            expect(t.button("Start fresh")).to_have_count(0)
+            expect(t.button("Create empty Hermes environments")).to_have_count(0)
         inspect(t, "removed", mode=mode, reference=OTHER, archives=[{"compatible": True}])
         t.see("Compatible uninstall ZIPs")
-        t.click("Start fresh")
+        t.click("Create empty Hermes environments")
         assert t.calls[-1][1] == dict(operation="reinstall", choice="fresh", reference=OTHER)
         t.click("Cancel")
     assert not any(p == "managed/confirm-delete" for p, b in t.calls)
@@ -995,12 +1044,13 @@ def A10(t):
     t.open()
     t.click("Storage & Backups")
     scan(t, inventory())
-    t.click("Restore")
+    t.button("Replace current data from backup").nth(1).click()
+    expect(t.page.get_by_role("dialog")).to_be_visible()
     assert t.calls[-1][1] == dict(operation="portable-restore", backup=ID)
     t.see("Cloud may need fresh sign-in")
     t.see("Kanban dispatch resets")
     t.page.keyboard.press("Escape")
-    t.click("Restore from ZIP")
+    t.click("Replace current data from backup")
     assert t.calls[-1][1] == dict(operation="portable-restore")
     expect(t.page.locator("dialog input")).to_have_count(0)
     t.values["managed/result"] = dict(status="verified")
@@ -1019,6 +1069,30 @@ def A10(t):
         t.click("Cancel")
 
 
+def keep_choices(t):
+    t.overview.update(managedServiceInstalled=False, managedInstallation="Missing", managedRetained="retained",
+                      desktopPackageStatus="absent")
+    t.open()
+    inspect(t, "legacy-removed", mode="keep", phase="kept", reference=REF)
+    for label, op, review in (("Back up data", "portable-create", "Create backup"),
+                              ("Delete data permanently", "delete-retained", "Delete retained data")):
+        before = len(t.calls)
+        t.click(label)
+        assert len(t.calls) == before
+        if t.button("Check storage").count():
+            scan(t, inventory("retained"))
+            t.see("Managed Hermes is uninstalled")
+            t.see("Selected")
+            expect(t.button(review)).to_have_count(0)
+            inspect(t, "legacy-removed", mode="keep", phase="kept", reference=REF)
+        t.click(review)
+        assert t.calls[-1] == ("managed/plan", {"operation": op})
+        t.click("Cancel")
+    t.overview["managedRetained"] = "removing"
+    t.focus()
+    expect(t.button("Delete data permanently")).to_have_count(0)
+
+
 def A11(t):
     t.overview.update(
         managedServiceInstalled=False,
@@ -1033,6 +1107,7 @@ def A11(t):
     scan(t, s)
     expect(t.button("Delete")).to_have_count(0)
     inspect(t, "legacy-removed", mode="keep", reference=REF)
+    expect(t.button("Delete")).to_have_count(2)
     t.click("Delete")
     assert t.calls[-1][1] == dict(operation="delete-backup", backup=ID)
     t.see(SECOND[:8])
@@ -1059,12 +1134,15 @@ def A11(t):
     t.click("Cancel")
     t.overview.update(managedInstallation="Review required", managedRetained=None)
     t.focus()
-    inspect(t, "backups-only", reference=OTHER)
+    t.values["managed/result"] = dict(status="verified", detailState="backups-only",
+                                      backupSetup=dict(state="backups-only", reference=OTHER))
+    t.click("Check previous installation")
+    t.click("Apply")
     t.click("Storage & Backups")
     scan(t, dict(inventory("backups-only"), logicalBytes=0, actions=[], backups=[], categories={}))
     t.see("No managed data")
     expect(t.page.locator("summary")).to_have_count(0)
-    t.click("Start fresh")
+    t.click("Create empty Hermes environments")
     assert t.calls[-1][1] == dict(operation="reinstall", choice="fresh", reference=OTHER)
     t.click("Cancel")
 
@@ -1186,14 +1264,14 @@ def permissions(t):
         for directory in (target, target.parent, target.parent.parent):
             directory.chmod(0o775)
             try:
-                t.click("Upgrade Managed Hermes")
+                t.click("Update HCM")
                 t.see("Access denied")
                 t.see("chmod go-w")
                 assert not t.app.plans
             finally:
                 directory.chmod(0o700)
         t.click("Check again")
-        t.click("Upgrade Managed Hermes")
+        t.click("Update HCM")
         t.see("1. Update HCM")
         expect(t.page.get_by_role("dialog")).to_contain_text("Pinned version:")
         expect(t.page.get_by_role("dialog")).not_to_contain_text("Unknown · Pinned, unchanged")
@@ -1404,7 +1482,7 @@ def phase3c(t):
     t.status.update(serverReview=REF, localServers=[dict(id=key, port=11434, role="neither",
                                                         product="Ollama", listening=True)])
     t.open()
-    t.click("Configure Local Providers")
+    t.click("Configure model servers")
     t.click("Provider startup")
     before = list(t.calls)
     for width in (420, 1340):
@@ -1442,6 +1520,50 @@ def phase3c(t):
     assert not any(path.endswith("/apply") for path, _ in t.calls)
 
 
+def assignment_results(t):
+    row = dict(id="hcm-" + "d"*16, port=11434, product="Ollama", listening=True, role="local", active=True)
+    t.status.update(serverReview=REF, localServers=[row])
+    t.open()
+    t.click("Configure model servers")
+    expect(t.button("Apply")).to_be_disabled()
+    t.click("Choose Cloud")
+    t.click("Undo change")
+    expect(t.button("Apply")).to_be_disabled()
+
+    def apply(role, pending):
+        def complete(route, body):
+            row.update(role=role, pending=pending, restarted=False, active=False)
+            t.status["serverReview"] = OTHER if t.status["serverReview"] == REF else REF
+            route.fulfill(json={"status": "pending"})
+        t.values["managed/apply"] = complete
+        t.click("Apply")
+        t.click("Apply")
+
+    t.click("Choose Cloud")
+    apply("cloud", True)
+    t.see("Access has not transferred")
+    expect(t.button("Exit without saving")).to_be_visible()
+    row.update(restarted=True)
+    t.focus()
+    t.click("Finish review")
+    apply("cloud", False)
+    expect(t.button("Configure model servers")).to_be_visible()
+    t.click("Configure model servers")
+    t.click("Choose Neither")
+    apply("neither", False)
+    t.click("Configure model servers")
+    t.click("Choose Local")
+    t.values["managed/apply"] = lambda route, _: route.abort()
+    t.click("Apply")
+    t.click("Apply")
+    t.see("Unconfirmed result")
+    t.click("Exit without saving")
+    t.see("cannot cancel submitted work")
+    t.click("Configure model servers")
+    expect(t.button("Apply")).to_be_disabled()
+    assert len([p for p, _ in t.calls if p == "managed/apply"]) == 4
+
+
 def phase3b(t):
     local_servers(t)
     key = "hcm-" + "e" * 16
@@ -1455,16 +1577,16 @@ def phase3b(t):
     t.focus()
     t.see("Applying changes stops Cloud Hermes, its sessions and 2 active Kanban tasks")
     t.click("Choose Cloud")
-    t.click("Review assignments")
+    t.click("Apply")
     t.status.update(serverReview=REF, serverStop={"role": "cloud", "workers": 3})
     t.focus()
-    expect(t.button("Apply")).to_be_disabled()
+    expect(t.page.locator("dialog [data-confirm]")).to_be_disabled()
     t.click("Cancel")
     cloud["running"] = False
     t.status.pop("serverStop")
     t.focus()
-    t.click("Choose Cloud")
-    t.click("Review assignments")
+    expect(t.button("Undo change")).to_be_visible()
+    t.click("Apply")
     assert t.calls[-1][1]["assignments"] == {key: "cloud"}
     t.click("Cancel")
     for role in ("cloud", "local"):
@@ -1495,7 +1617,7 @@ def phase3b(t):
     t.status.update(serverReview=REF)
     t.focus()
     t.click("Finish review")
-    t.click("Review assignments")
+    t.click("Apply")
     assert t.calls[-1][1]["assignments"] == {key: "cloud"}
     reason = protected_engine.FAILURES["assignment-history"]
     t.values["managed/result"] = dict(status="refused", message=reason)
@@ -1510,7 +1632,7 @@ def local_servers(t):
         dict(id=first, port=1234, listening=False, role="local"),
         dict(id=second, port=1235, listening=True, role="neither")])
     t.open()
-    t.click("Configure Local Providers")
+    t.click("Configure model servers")
     t.see("withdraw it while offline")
     t.see("Cloud access is unavailable for LM Studio")
     expect(t.button("Choose Cloud")).to_have_count(0)
@@ -1520,17 +1642,23 @@ def local_servers(t):
     expect(t.button("Copy address")).to_have_count(1)
     expect(t.button("Review assignments")).to_have_count(0)
     t.click("Choose Local")
-    t.click("Discard changes")
+    t.click("Exit without saving")
+    t.click("Configure model servers")
     expect(t.button("Review assignments")).to_have_count(0)
     t.click("Choose Neither")
     t.click("Choose Local")
-    t.click("Review assignments")
+    t.click("Apply")
     assert t.calls[-1] == ("managed/plan", dict(operation="assign-servers", reference=REF,
                                                 assignments={first: "neither", second: "local"}))
     t.click("Cancel")
     t.status["serverReview"] = OTHER
     t.focus()
-    expect(t.button("Review assignments")).to_have_count(0)
+    expect(t.button("Undo change")).to_have_count(2)
+    t.status["localServers"][1]["listening"] = False
+    t.status["serverReview"] = REF
+    t.focus()
+    expect(t.button("Undo change")).to_have_count(1)
+    t.see("Discarded changed or unavailable selections")
     assert not any(path.endswith("/apply") for path, _ in t.calls)
 
 
@@ -1619,11 +1747,11 @@ def windows_helper(t):
     t.status.update(serverReview=REF, localServers=[
         dict(id=key, port=1234, product="LM Studio", windows=True, role="neither", listening=True)])
     t.focus()
-    t.click("Configure Local Providers")
+    t.click("Configure model servers")
     t.see("LM Studio · Windows")
     expect(t.button("Choose Cloud")).to_have_count(0)
     t.click("Choose Local")
-    t.click("Review assignments")
+    t.click("Apply")
     assert t.calls[-1][1]["assignments"] == {key: "local"}
     t.click("Cancel")
 

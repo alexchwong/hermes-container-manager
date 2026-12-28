@@ -1,7 +1,9 @@
 // Both interfaces submit only changes bound to the same protected observation.
 function createAssignmentEditor() {
   "use strict";
-  let draftReview, draftRoles = {};
+  let draftReview, draftRoles = {}, previous = [], advice = "";
+  const identity = row => JSON.stringify([row.id, row.product, row.windows, row.port, row.role,
+    row.pending, row.restarted, row.listening, row.historyIncomplete, row.connectionIssue]);
   let startupOpen = false, helpOpen = false, snapshot, sequence = 0;
   function startup(ui) {
     const {api, data, available, paint, button, desc, line, managed, userStartup} = ui;
@@ -79,10 +81,22 @@ function createAssignmentEditor() {
     const {data, boundary, available, currentReview, desc, line, button, copy,
       esc, paint, actions, managed, refresh} = ui;
     const ref = boundary.serverReview;
-    if (draftReview !== ref) {
-      draftReview = ref;
-      draftRoles = {};
+    if (!ui.exit && draftReview !== ref) draftRoles = {};
+    if (ui.exit && Object.keys(draftRoles).length) {
+      const dropped = [];
+      for (const id of Object.keys(draftRoles)) {
+        const before = previous.find(row => row.id === id);
+        const now = boundary.localServers.find(row => row.id === id);
+        if (!before || !now || !ref || identity(before) !== identity(now)) {
+          dropped.push(before ? (before.product || "LM Studio") + " on port " + before.port : id);
+          delete draftRoles[id];
+        }
+      }
+      if (dropped.length) advice = "Discarded changed or unavailable selections: " + dropped.join(", ") + ". Review again.";
+      else if (draftReview !== ref) advice = "Server evidence changed. Review the remaining choices again.";
     }
+    draftReview = ref;
+    if (ui.exit) previous = boundary.localServers.map(row => ({ ...row }));
     const current = () => available() && data.serviceVersion === "current" &&
       typeof ref === "string" && /^[a-f0-9]{64}$/.test(ref) && currentReview() === ref &&
       ["local", "cloud"].every((role) => {
@@ -145,10 +159,18 @@ function createAssignmentEditor() {
         if (saved || row.pending) html += select("neither", "Choose Neither");
       }
     }
+    const options = { current, note: desc("The service pauses. Both gateways will be stopped. Enter any token only in the private terminal.") };
+    if (ui.exit) {
+      const apply = current() && Object.keys(draftRoles).length
+        ? managed("Apply", "assign-servers", { reference: ref, assignments: { ...draftRoles } }, options, "hc-primary")
+        : '<button class="hc-btn hc-primary" disabled>Apply</button>';
+      return html + button("Rescan servers", () => { snapshot = undefined; sequence++; return refresh(); }, "scan") +
+        startup(ui) + (advice ? desc(advice) : "") + ui.footer(apply);
+    }
     if (current() && Object.keys(draftRoles).length)
       html += actions(managed("Review assignments", "assign-servers",
         { reference: ref, assignments: { ...draftRoles } },
-        { current, note: desc("The service pauses. Both gateways will be stopped. Enter any token only in the private terminal.") },
+        options,
         "hc-primary"),
         button("Discard changes", () => { draftRoles = {}; paint(); }));
     return html + button("Rescan servers", () => { snapshot = undefined; sequence++; return refresh(); }, "scan") + startup(ui);
@@ -159,5 +181,5 @@ function createAssignmentEditor() {
       snapshot = undefined;
     }
   }
-  return { render, applied, reset() { draftRoles = {}; snapshot = undefined; sequence++; } };
+  return { render, applied, reset() { previous = []; advice = ""; draftRoles = {}; snapshot = undefined; sequence++; } };
 }

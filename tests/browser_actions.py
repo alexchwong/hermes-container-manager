@@ -364,6 +364,7 @@ with TemporaryDirectory() as d, sync_playwright() as pw:
                 installation = package_state.get("installation", "Installed")
                 route.fulfill(json={**response.json(), "managedServiceInstalled": installation == "Installed",
                                     "managedInstallation": installation, "managedRetained": package_state.get("retained"),
+                                    "setupMode": "resume" if package_state.get("resume") else "check", "setupExpires": 4102444800000,
                                     "managedRemovalMode": None, "cloudFirewall": package_state.get("firewall", True),
                                     "managedDesktop": package_state["installed"], "clientIsolation": True, "serviceVersion": "current",
                                     "desktopDisplay": "wayland", "x11IsolationRequired": False})
@@ -380,7 +381,7 @@ with TemporaryDirectory() as d, sync_playwright() as pw:
                 p.reload()
                 expect(p.get_by_role("heading", name="Protected service status is unavailable")).to_be_visible()
                 expect(p.get_by_role("button", name="Resume installation")).to_have_count(0)
-                test("Review protected setup", "managed")
+                test("Check recovery records", "managed", operation="inspect-recovery")
                 package_state["installation"] = "Review required"
                 click("Rescan")
                 expect(p.get_by_role("button", name="Resume installation")).to_have_count(0)
@@ -402,6 +403,10 @@ with TemporaryDirectory() as d, sync_playwright() as pw:
                 expect(p.get_by_role("button", name="Resume installation")).to_have_count(0)
                 test("Review nftables installation", "prerequisite", kind="nftables")
                 package_state["firewall"] = True
+                click("Rescan")
+                expect(p.get_by_role("button", name="Resume installation")).to_have_count(0)
+                test("Check recovery records", "managed", operation="inspect-recovery")
+                package_state["resume"] = True
                 click("Rescan")
                 test("Resume installation", "managed")
                 expect(p.get_by_role("button", name="Resume installation")).to_be_visible()

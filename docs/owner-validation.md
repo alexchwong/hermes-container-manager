@@ -1,5 +1,11 @@
 # HCM 0.1.0 owner validation
 
+## Guided workflows
+
+On disposable Ubuntu and WSL2 installations, check both interfaces after stopping setup before and after service file publication. Verify that only the original owner can resume after checking. Cancel, reload and let the review expire. Confirm each stale offer disappears and no installation starts automatically. Verify the same owner, files and volumes after completion.
+
+Use the keyboard at wide and narrow widths. Check update warnings, progress, launch logs, assignment changes and exit without saving. On disposable copies, exercise all three retained data choices, backup selection, empty homes, folder archive and upload recheck. Confirm preserved backups and verify restored contents independently.
+
 ## Pending provider and manager qualification
 
 These checks require the owner’s separate qualification session. Use new disposable accounts and the same candidate digest. Keep credentials, endpoint details, prompts and private documents out of shared evidence.

@@ -156,7 +156,11 @@ else
             systemctl stop "$unit"
             ;;
     esac
-    SUDO_UID=$(id -u "$owner") python3 -I "$installer/hcm/managed_service.py" install "$state"
+    if [ "$part" = files ]; then
+        SUDO_UID=$(id -u "$owner") python3 tests/interrupt_install.py --finish-disposable "$installer" "$state"
+    else
+        SUDO_UID=$(id -u "$owner") python3 -I "$installer/hcm/managed_service.py" install "$state"
+    fi
     if [ -f "$fixture/owner-before" ]; then
         test "$(cat "$fixture/owner-before")" = "$(stat -c %i "$protected/owner.json")"
         safe=$(docker volume inspect --format '{{.Mountpoint}}' hcm-local-safe)

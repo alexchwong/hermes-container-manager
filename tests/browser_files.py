@@ -107,7 +107,8 @@ def exercise(browser, fixture, width):
             for key, ticket in fixture.broker.tickets.items():
                 fixture.broker.tickets[key] = (0, *ticket[1:])
         replace.click()
-        review_again = page.get_by_role("button", name="Review destination", exact=True)
+        recheck_label = "Recheck and continue upload" if files_label == "File System" else "Review destination"
+        review_again = page.get_by_role("button", name=recheck_label, exact=True)
         expect(review_again).to_be_visible()
         assert (fixture.cloud / "profiles/researcher/imports/note.md").read_bytes().startswith(b"# Synthetic heading\n")
         review_again.click()
@@ -524,8 +525,9 @@ def direct_upload(browser, fixture, width):
         expect(page.get_by_role("button", name="Confirm upload")).to_be_enabled()
         page.route("**/api/files/upload?*", swap, times=1)
         click("Confirm upload")
-        expect(page.get_by_role("button", name="Review destination")).to_be_visible()
-        click("Review destination")
+        recheck_label = "Recheck and continue upload" if files_label == "File System" else "Review destination"
+        expect(page.get_by_role("button", name=recheck_label, exact=True)).to_be_visible()
+        click(recheck_label)
         expect(panel).to_contain_text("Nothing was sent")
         assert not list(root.rglob("later.txt"))
         click("Close")
@@ -761,7 +763,7 @@ def folder_lifecycle(browser, fixture, width):
             expect(page.locator(f'[data-status="{status}"]')).to_be_visible()
         badge = page.locator('[data-status="retained"]')
         badge.click()
-        button("Archive").click()
+        button("Archive and remove folder" if files_label == "File System" else "Archive").click()
         button("Confirm archive").click()
         button("Archives (1)").click()
         assert not original.exists()

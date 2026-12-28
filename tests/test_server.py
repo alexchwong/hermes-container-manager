@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -399,6 +400,82 @@ class LocalSessionTest(unittest.TestCase):
         self.assertEqual(self.request("/api/desktop/result", **self.auth())[1]["status"], "interrupted")
         record.write_text('{"status": "verified", "message": "Installed"}')
         self.assertEqual(self.request("/api/desktop/result", **self.auth())[1]["status"], "verified")
+
+    @patch("hcm.server.sudo_terminal", new=lambda: "/usr/bin/xterm")
+    @patch("hcm.inventory.managed_installation", return_value="Incomplete")
+    def test_partial_setup_requires_current_inspection(self, inventory):
+        for body in ({}, {"operation": "install"}, {"operation": "install", "reference": "a"*64}):
+            status, _ = self.request("/api/managed/plan", "POST", body, **self.auth())
+            self.assertEqual(status, 409)
+
+    @patch("hcm.server.sudo_terminal", new=lambda: "/usr/bin/xterm")
+    @patch("hcm.inventory.managed_installation", return_value="Incomplete")
+    def test_setup_inspection_bound_to_both_review_routes(self, inventory):
+        from types import SimpleNamespace
+        from hcm import server
+        state = self.server.workspace.state
+        record = state / "privilege-test.json"
+        completed = SimpleNamespace(poll=lambda: 0)
+        evidence = dict(operation="inspect-recovery", status="verified", inspection="test", setupTarget=str(state),
+                        inspectedAt=time.monotonic()-500, detailState="incomplete", footprint="Incomplete",
+                        setupReference="a"*64)
+        self.server.popup = completed, record
+
+        def post(path, body):
+            return self.request("/api/" + path, "POST", body, **self.auth())
+
+        with (patch("hcm.discovery.docker_evidence", return_value={"socketState": "valid"}),
+              patch("hcm.discovery.docker_absence", return_value="present"),
+              patch("hcm.desktop_client.display_problem", return_value=None),
+              patch("hcm.desktop_client.BWRAP", "/bin/true"), patch.object(server, "NFT", "/bin/true"),
+              patch("hcm.server.subprocess.Popen") as launch):
+            for public in ("Incomplete", "Installed"):
+                inventory.return_value = public
+                evidence.update(footprint=public)
+                for family, request in (("managed", {}), ("managed", {"operation": "install"}),
+                                        ("workflow", {"operation": "setup"})):
+                    priv.write_record(record, evidence)
+                    status, overview = self.request("/api/overview", **self.auth())
+                    self.assertEqual(overview["setupMode"], "resume")
+                    self.assertNotIn(evidence["setupReference"], json.dumps(overview))
+                    status, plan = post(family + "/plan", request)
+                    self.assertEqual(status, 200, plan)
+                    self.assertLessEqual(self.server.managed_deadline, evidence["inspectedAt"] + 600)
+                    priv.write_record(record, dict(evidence, setupReference="b"*64))
+                    status, _ = post(family + "/apply", {"code": plan["code"]})
+                    self.assertEqual(status, 409)
+            inventory.return_value = "Incomplete"
+            evidence.update(footprint="Incomplete")
+            for change in (dict(operation="inspect-storage"), dict(setupTarget="/other"), dict(footprint="Installed"),
+                           dict(inspectedAt=time.monotonic()-700), dict(detailState="absent"), dict(status="failed")):
+                priv.write_record(record, {**evidence, **change})
+                self.assertEqual(post("managed/plan", {})[0], 409)
+            priv.write_record(record, evidence)
+            _, plan = post("workflow/plan", {"operation": "setup"})
+            self.assertEqual(post("workflow/cancel", {"code": plan["code"]})[0], 200)
+            self.assertEqual(post("managed/plan", {})[0], 409)
+            launch.assert_not_called()
+            self.server.popup = completed, record
+            status, plan = post("managed/plan", {})
+            self.assertEqual(status, 200)
+            self.assertEqual(post("managed/apply", {"code": plan["code"]})[0], 202)
+            launch.assert_called_once()
+            self.server.popup = None
+            self.assertEqual(post("managed/plan", {})[0], 409)
+
+            inventory.return_value = "Missing"
+            with patch("hcm.managed_service.STATE", state):
+                self.assertEqual(post("managed/plan", {})[0], 409)
+                self.server.popup = completed, record
+                priv.write_record(record, dict(evidence, detailState="absent", recovery={"state": "absent"},
+                                               setupReference=None, footprint=None))
+                _, overview = self.request("/api/overview", **self.auth())
+                self.assertEqual(overview["setupMode"], "fresh")
+                _, plan = post("workflow/plan", {"operation": "setup"})
+                self.assertEqual(plan["steps"][0]["setup"]["mode"], "fresh")
+                inventory.return_value = "Incomplete"
+                self.assertEqual(post("workflow/apply", {"code": plan["code"]})[0], 409)
+                launch.assert_called_once()
 
     def test_install_preview_does_not_inspect_owner_docker_access(self):
         with (patch("hcm.server.shutil.which", return_value="/usr/bin/xterm"),

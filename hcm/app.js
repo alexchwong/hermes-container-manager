@@ -302,6 +302,15 @@
       ...inventory,
       wsl: overview.platform.includes("WSL2"),
     };
+    if (data.setupExpires) {
+      const snapshot = data;
+      setTimeout(() => {
+        if (snapshot !== data) return;
+        data.setupMode = "check";
+        if (review?.plan?.setup?.deadline) cancelReview();
+        else render();
+      }, Math.max(0, data.setupExpires - Date.now()));
+    }
     detailCache = {};
   }
   function sectionRoute() {
@@ -466,6 +475,10 @@
   }, "folder");
 
   function cancelReview() {
+    if (review.plan?.setup?.deadline) {
+      data.setupMode = "check";
+      void api("managed/confirm-delete", { cancel: true }).catch(() => {});
+    }
     const {draft, returnFocus} = review;
     opened = review.opened;
     review = null;
@@ -1226,7 +1239,11 @@
       return reviewBtn("Review installation", "managed", {}, "shield");
     return btn("Check again", scan, "scan");
   }
+  const resumeReady = () => data.setupMode === "resume" && data.setupExpires > Date.now();
+  const installedChecked = () => data.setupMode === "installed" && data.setupExpires > Date.now();
   function protectedSetupAction() {
+    if ((data.managedInstallation === "Incomplete" && !resumeReady()) ||
+        (data.managedServiceInstalled && !detailCache[managedStatusRoute]?.reference && !installedChecked())) return checkRecords();
     if (data.managedInstallation === "Review required") return checkRecords();
     if (data.managedServiceInstalled || data.managedInstallation === "Incomplete")
       return reviewBtn("Review protected setup", "managed", {}, "shield");
@@ -1985,14 +2002,14 @@
       const docker = data.parts.docker;
       const incomplete = data.managedInstallation === "Incomplete" && !verified && !data.managedRetained;
       const needsReview = data.managedInstallation === "Review required";
-      if (!data.managedRetained && (needsReview || (evidence.error && data.managedServiceInstalled))) {
+      if (!data.managedRetained && (needsReview || (evidence.error && data.managedServiceInstalled && !installedChecked()))) {
         return '<h2 tabindex="-1">Protected service status is unavailable</h2>' +
           info(["Independent Hermes", data.assets.hermes?.length ? "Detected · Leave in place" : "Not detected"],
             ["Managed service", "Unreachable"], ["Installation records", "Present"], ["Protected storage", "Unverified"]) +
           msg(needsReview ? "Installation records could not be verified. Review recovery before continuing."
               : "The service could not be reached. Review recovery to repair it or finish protected setup.", "note") +
           actions(primary("Rescan", scan, "scan"), btn("Review recovery", go(1, 3, "cloud"), "shield"),
-            needsReview ? "" : reviewBtn("Review protected setup", "managed", {}, "shield"));
+            needsReview ? "" : checkRecords());
       }
       if (verified && !data.managedRetained && !data.managedDesktop && data.clientIsolation && !data.x11IsolationRequired && !wslDisplayMissing) {
         const failed = result?.operation === "desktop-install" && result.status !== "verified";
@@ -2017,6 +2034,7 @@
             ? primary("Continue to model", () => showSetup("model"), "right")
           : data.cloudFirewall === false
             ? reviewBtn("Review nftables installation", "prerequisite", { kind: "nftables" }, "shield")
+          : (incomplete && !resumeReady()) || (data.managedServiceInstalled && !installedChecked()) ? checkRecords()
           : incomplete || data.managedServiceInstalled
             ? reviewBtn(incomplete ? "Resume installation" : "Check installation", "managed", {}, "shield")
             : freshDockerAction();

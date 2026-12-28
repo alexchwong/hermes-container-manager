@@ -177,6 +177,85 @@ def workflow_status(server):
     return status
 
 
+def setup_decision(server, installation):
+    """Pair public discovery with the latest completed private inspection only."""
+    from hcm import managed_service
+    from hcm.confinement import private_text
+
+    state = server.workspace.state
+    check = {"mode": "check"}
+    if any(os.path.lexists(state / name) for name in ("managed-retained.json", "managed-update.json")):
+        return check
+    job = server.popup
+    if job and job[0] and job[0].poll() is not None:
+        try:
+            result = json.loads(private_text(job[1], 512 * 1024))
+            if result.get("inspection") and result.get("operation") == "inspect-recovery":
+                when = result["inspectedAt"]
+                deadline = int(when + MANAGED_REVIEW_SECONDS)
+                if (result.get("status") != "verified" or result.get("setupTarget") != str(state)
+                        or not when <= time.monotonic() < deadline or job is getattr(server, "cancelled_setup", None)):
+                    return check
+                detail = result.get("detailState")
+                proof = {"inspection": result["inspection"], "deadline": deadline}
+                if detail == "absent" and installation == "Missing" and result.get("recovery", {}).get("state") == "absent":
+                    return dict(proof, mode="fresh")
+                if (detail == "incomplete" and installation in ("Incomplete", "Installed")
+                        and installation == result.get("footprint")
+                        and re.fullmatch("[a-f0-9]{64}", result.get("setupReference") or "")):
+                    return dict(proof, mode="resume", reference=result["setupReference"])
+                if detail != "installed" or installation != "Installed":
+                    return check
+                return dict(proof, mode="installed")
+            if result.get("detailState") in ("absent", "incomplete") or result.get("operation") == "inspect-recovery":
+                return check
+        except (AttributeError, KeyError, TypeError, ValueError, OSError):
+            return check
+    if installation == "Missing" and not os.path.lexists(managed_service.STATE):
+        return {"mode": "clean"}
+    if installation == "Installed":
+        return {"mode": "installed"}
+    return check
+
+
+def setup_plan(server, nonce, decision):
+    mode = decision["mode"]
+    if mode == "check":
+        raise ValueError("Check the previous installation before reviewing setup.")
+    if mode == "installed" and "inspection" not in decision:
+        workflow_status(server)
+    if mode == "clean":
+        decision = {"mode": "fresh"}
+    return managed_plan(server.workspace.state, nonce, setup=decision)
+
+
+def setup_step(plan):
+    return next((step["setup"] for step in plan.get("steps", [plan]) if step.get("setup")), None)
+
+
+def invalidate_setup(server, plan):
+    if setup_step(plan):
+        server.cancelled_setup = server.popup
+
+
+def review_deadline(plan):
+    limit = time.monotonic() + MANAGED_REVIEW_SECONDS
+    return min(limit, (setup_step(plan) or {}).get("deadline", limit))
+
+
+def workflow_result(server):
+    current = server.workflow
+    result = json.loads(current.read_text()) if isinstance(current, Path) else current
+    plan = result.get("next") or result
+    if plan.get("operation") == "setup" and plan.get("stage") == "review":
+        approved = server.plans.get("workflow")
+        proof = setup_step(plan)
+        if (not approved or plan.get("code") != approved[0] or time.monotonic() >= server.managed_deadline
+                or (proof and proof != setup_decision(server, inventory.managed_installation()))):
+            return {"status": "interrupted"}
+    return result
+
+
 def workflow_plan(server, operation, nonce):
     from hcm import application_update, desktop_client, discovery, managed_service, managed_runtime
     home, state = server.workspace.home, server.workspace.state
@@ -212,22 +291,14 @@ def workflow_plan(server, operation, nonce):
             steps.append({**prerequisite_plan("nftables"), "nonce": nonce})
         if steps:
             return result
-        if installation != "Installed":
-            if installation == "Review required":
-                return pause("Inspect recovery records before setup.")
-            job = server.popup
-            detail = None
-            if job and job[0].poll() is not None:
-                from hcm.confinement import private_text
-                prior = json.loads(private_text(job[1], 512 * 1024))
-                if prior.get("status") == "verified":
-                    detail = prior.get("detailState")
-            if detail in {"absent", "incomplete"}:
-                steps.append(managed_plan(state, nonce, "install"))
-            elif detail:
-                return pause("Review the protected " + detail + " state and choose recovery or reinstall.")
-            else:
-                steps.append(managed_plan(state, nonce, "inspect-recovery"))
+        decision = setup_decision(server, installation)
+        if decision["mode"] in ("fresh", "resume"):
+            steps.append(setup_plan(server, nonce, decision))
+            return result
+        if decision["mode"] == "check":
+            return pause("Check the previous installation before continuing.")
+        if decision["mode"] == "clean":
+            steps.append(managed_plan(state, nonce, "inspect-recovery"))
             return result
     else:
         package = application_update.release()
@@ -271,7 +342,7 @@ def review_workflow(server, operation):
     server.plans.clear()
     plan = workflow_plan(server, operation, secrets.token_hex(16))
     if plan["steps"]:
-        server.managed_deadline = time.monotonic() + MANAGED_REVIEW_SECONDS
+        server.managed_deadline = review_deadline(plan)
         code = code_for(plan)
         server.plans["workflow"] = (code, plan)
         return {**plan, "code": code}
@@ -489,6 +560,8 @@ class Handler(BaseHTTPRequestHandler):
                              "completedCount": len(result.get("completed", [])),
                              "remainingCount": len(result.get("remaining", initial_steps)),
                              **({"detailState": result["detailState"]} if result["status"] == "verified" and "detailState" in result else {}),
+                             **({"removalMode": "keep"} if result.get("status") == "verified"
+                                and result.get("removalMode") == "keep" and result.get("detailState") == "removed" else {}),
                              **({"portable": result["portable"]} if result["status"] == "verified" and "portable" in result else {}),
                              **({"backupSetup": result["backupSetup"]} if result["status"] == "verified" and "backupSetup" in result else {}),
                              **({"providers": public_providers(result["providers"])}
@@ -561,8 +634,7 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, ValueError):
                 self.reply(409, {"error": "The backup inventory could not be read. Check access to the backup directory and review unfinished maintenance before deleting backups."})
         elif self.path == "/api/workflow/result":
-            current = self.server.workflow
-            self.reply(200, json.loads(current.read_text()) if isinstance(current, Path) else current)
+            self.reply(200, workflow_result(self.server))
         elif re.fullmatch(r"/api/models/windows-startup/hcm-[a-f0-9]{16}", self.path):
             from hcm.privilege import windows_startup_status
             try:
@@ -659,7 +731,11 @@ class Handler(BaseHTTPRequestHandler):
                         result = None
                 except (OSError, ValueError):
                     pass
-            if managed_installation == "Missing" and os.path.lexists(STATE) and marker is None:
+            decision = setup_decision(self.server, managed_installation)
+            mode = decision["mode"]
+            if mode == "resume":
+                managed_installation = "Incomplete"
+            if managed_installation == "Missing" and os.path.lexists(STATE) and marker is None and mode != "fresh":
                 managed_installation = "Review required"
             managed_installation, retained, removal_mode = recovery_overview(managed_installation, marker, result)
             desktop_display = display_state(os.environ)
@@ -682,6 +758,13 @@ class Handler(BaseHTTPRequestHandler):
                 "x11IsolationRequired": desktop_display == "x11-needs-xephyr",
                 "managedServiceInstalled": managed_installation == "Installed",
                 "managedInstallation": managed_installation,
+                "setupMode": mode,
+                "setupExpires": int(1000 * (time.time() + decision["deadline"] - time.monotonic()))
+                                if "deadline" in decision else None,
+                "setupFailure": (result or {}).get("failure") if (result or {}).get("failure") in
+                                ("setup-invalid", "setup-missing", "setup-owner", "setup-conflict", "setup-unavailable", "recovery-changed") else
+                                "unknown" if result and result.get("operation") == "inspect-recovery" and
+                                result.get("status") in {"failed", "interrupted"} else None,
                 "serviceVersion": service_version() if managed_installation == "Installed" else None,
                 "managedRetained": retained,
                 "managedRemovalMode": removal_mode,
@@ -741,9 +824,13 @@ class Handler(BaseHTTPRequestHandler):
                 if (not approved or request != {"code": approved[0]} or time.monotonic() >= self.server.managed_deadline):
                     raise ValueError("Review the current workflow again.")
                 if self.path.endswith("/cancel"):
+                    invalidate_setup(self.server, approved[1])
                     self.server.workflow = {"status": "cancelled"}
                     self.reply(200, self.server.workflow)
                 else:
+                    proof = setup_step(approved[1])
+                    if proof and proof != setup_decision(self.server, inventory.managed_installation()):
+                        raise ValueError("Setup changed. Check the previous installation again.")
                     record = self.server.workspace.state / ("workflow-" + approved[0] + ".json")
                     write_record(record, {"status": "pending"})
                     self.server.workflow = record
@@ -1205,6 +1292,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.deletion = None
                 approved = self.server.plans.get("managed")
                 if set(request) == {"cancel"}:
+                    if approved:
+                        invalidate_setup(self.server, approved[1])
                     self.server.plans.pop("managed", None)
                     self.reply(200, {"cancelled": True})
                     return
@@ -1229,12 +1318,17 @@ class Handler(BaseHTTPRequestHandler):
                     vendor = request.get("modelVendor")
                     if vendor == "windows-lmstudio" and "WSL2" not in self.server.platform:
                         raise ValueError("Review Windows model pairing from the managed Ubuntu WSL2 distribution.")
-                    plan = managed_plan(self.server.workspace.state, nonce, request.get("operation", "install"),
-                                        request.get("reference"), request.get("environment"), request.get("profiles"),
-                                        request.get("profile"), request.get("keys"), request.get("backup"),
-                                        model=request.get("model"), generation=request.get("generation"),
-                                        model_vendor=vendor, mode=request.get("removalMode"), choice=request.get("choice"),
-                                        assignments=request.get("assignments"))
+                    if request.get("operation", "install") == "install":
+                        if set(request) - {"operation"}:
+                            raise ValueError("Review setup without supplying private evidence.")
+                        plan = setup_plan(self.server, nonce, setup_decision(self.server, inventory.managed_installation()))
+                    else:
+                        plan = managed_plan(self.server.workspace.state, nonce, request.get("operation", "install"),
+                                            request.get("reference"), request.get("environment"), request.get("profiles"),
+                                            request.get("profile"), request.get("keys"), request.get("backup"),
+                                            model=request.get("model"), generation=request.get("generation"),
+                                            model_vendor=vendor, mode=request.get("removalMode"), choice=request.get("choice"),
+                                            assignments=request.get("assignments"))
                 elif kind == "wsl":
                     plan = wsl_plan(self.server.workspace.state, nonce)
                 elif kind == "wsl-restore":
@@ -1260,7 +1354,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.plans[kind] = (code, plan)
                 if kind == "managed":
                     self.server.deletion = None
-                    self.server.managed_deadline = time.monotonic() + MANAGED_REVIEW_SECONDS
+                    self.server.managed_deadline = review_deadline(plan)
                 self.reply(200, {"code": code, **plan})
             elif self.path in ("/api/managed/apply", "/api/docker/apply", "/api/wsl/apply", "/api/wsl-restore/apply",
                                "/api/ssh/apply", "/api/prerequisite/apply", "/api/agent-sandbox/apply", "/api/ssh-remove/apply", "/api/legacy-gateway-migrate/apply"):
@@ -1296,7 +1390,10 @@ class Handler(BaseHTTPRequestHandler):
                 if kind == "agent-sandbox" and request.get("confirmation") != plan["name"]:
                     raise ValueError("Type the profile name exactly to confirm the sandbox removal.")
                 del self.server.plans[kind]
-                current = current_plan(self.server.workspace.state, plan)
+                if plan.get("setup"):
+                    current = setup_plan(self.server, plan["nonce"], setup_decision(self.server, inventory.managed_installation()))
+                else:
+                    current = current_plan(self.server.workspace.state, plan)
                 if current != plan:
                     raise ValueError(plan_change(plan, current))
                 terminal = sudo_terminal()

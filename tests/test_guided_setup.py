@@ -1,0 +1,189 @@
+"""Disposable interrupted installs with real locking and simulated private effects."""
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from hcm import inventory, managed_runtime as docker, managed_service as service, protected_engine
+
+
+class SetupTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = root / "home"
+        home.mkdir()
+        self.state = home / "state"
+        self.root = root
+        self.state.mkdir(mode=0o700)
+        private = root / "private"
+        self.enterContext(patch.multiple(service, STATE=private, CONFIG=private / "owner.json",
+                                        CODE=root / "code", UNIT_PATH=root / "unit", RETAINED=root / "retained"))
+        self.enterContext(patch.object(docker, "POLICY", root / "policy"))
+        self.enterContext(patch.dict(os.environ, SUDO_UID=str(os.getuid())))
+        account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=str(home))
+        self.enterContext(patch.object(service.pwd, "getpwuid", return_value=account))
+        original = Path.lstat
+
+        def ownership(path):
+            info = original(path)
+            if not path.is_relative_to(root) or path.is_relative_to(home):
+                return info
+            fields = list(info)
+            fields[4:6] = [0, 0]
+            return os.stat_result(fields)
+
+        def publish(fd, name, data, mode, *args):
+            file = Path("/proc/self/fd") / str(fd) / name
+            file.write_bytes(data)
+            file.chmod(mode)
+
+        self.enterContext(patch.object(Path, "lstat", ownership))
+        self.writes = self.enterContext(patch.object(service, "publish_file", side_effect=publish))
+        self.enterContext(patch.object(service.managed_guard, "durable_record",
+                                       side_effect=lambda path, record: path.write_text(json.dumps(record))))
+        self.enable = self.enterContext(patch.object(service, "enable_protected_service"))
+        self.enterContext(patch.object(docker, "verify_daemon", return_value=root))
+        self.enterContext(patch.object(docker, "inspect", side_effect=AssertionError("Unexpected Docker call")))
+        self.engine = self.enterContext(patch.object(docker, "run_engine", return_value=b""))
+        self.prepare = self.enterContext(patch.object(docker.ManagedDocker, "prepare"))
+        self.snapshot = self.enterContext(patch.object(service.managed_guard, "inventory", return_value={}))
+
+    def interrupt(self):
+        def stop(*args, **kwargs):
+            if args[:2] == ("image", "pull"):
+                raise InterruptedError
+            return b""
+
+        self.engine.side_effect = stop
+        with self.assertRaises(InterruptedError):
+            service.install(self.state)
+        self.engine.side_effect = None
+        self.assertEqual(inventory.managed_installation(), "Incomplete")
+        return service.recovery_records(self.state)["setupReference"]
+
+    def refuse(self, reference):
+        self.writes.reset_mock()
+        self.prepare.reset_mock()
+        with self.assertRaises(protected_engine.EngineRefused):
+            service.install(self.state, reviewed=reference)
+        self.writes.assert_not_called()
+        self.prepare.assert_not_called()
+
+    def test_recheck_both_interruptions_before_writing(self):
+        first = self.interrupt()
+        owner = service.CONFIG.stat().st_ino
+        self.refuse(None)
+        self.refuse("0" * 64)
+        self.refuse(service.recovery_records(self.state.parent)["setupReference"])
+        self.snapshot.side_effect = [InterruptedError(), {}]
+        with self.assertRaises(InterruptedError):
+            service.install(self.state, reviewed=first)
+        self.assertEqual(inventory.managed_installation(), "Installed")
+        self.assertEqual(service.service_version(), "current")
+        second = service.recovery_records(self.state)
+        self.assertEqual(second["detailState"], "incomplete")
+        self.assertEqual(second["footprint"], "Installed")
+        self.refuse(first)
+        self.refuse(None)
+        with self.assertRaises(protected_engine.EngineRefused):
+            service.install(self.state, reviewed=second["setupReference"], review_until=time.monotonic()-1)
+        self.enable.assert_not_called()
+        service.install(self.state, reviewed=second["setupReference"])
+        self.enable.assert_called_once()
+        self.assertEqual(service.CONFIG.stat().st_ino, owner)
+        self.assertTrue((service.STATE / "boundary.json").is_file())
+        self.refuse(second["setupReference"])
+
+    def test_owner_change_or_disappearance_never_creates_a_new_install(self):
+        ref = self.interrupt()
+        config = service.owner_configuration()
+        service.CONFIG.write_text(json.dumps(dict(config, installation="a"*32)))
+        self.refuse(ref)
+        service.CONFIG.unlink()
+        self.refuse(ref)
+        with self.assertRaisesRegex(protected_engine.EngineRefused, "owner record"):
+            service.recovery_records(self.state)
+
+    def test_only_exact_unit_and_absent_boundary(self):
+        ref = self.interrupt()
+        service.UNIT_PATH.write_text("different")
+        self.refuse(ref)
+        service.UNIT_PATH.unlink()
+        (service.STATE / "boundary.json").symlink_to("missing")
+        self.refuse(ref)
+
+    def test_foreign_and_unavailable_resources(self):
+        ref = self.interrupt()
+        for kind, name in (("volume", docker.VOLUMES["safe"]), ("container", docker.ROLES["local"]["name"]),
+                           ("network", docker.CLOUD_NETWORK)):
+            def listing(*args):
+                return name.encode() if args[0] == kind and "--filter" not in args else b""
+            self.engine.side_effect = listing
+            with self.subTest(kind=kind):
+                self.refuse(ref)
+        self.engine.side_effect = docker.RuntimeRefused("offline")
+        self.refuse(ref)
+
+    def test_installed_interruption_only_matches_role_creation(self):
+        import interrupt_install as fixture
+        prefix = [b"/usr/bin/docker", b"--host", b"unix:///run/docker.sock"]
+        for suffix in ([b"network", b"ls"], [b"network", b"ls", b"--no-trunc"],
+                       [b"create", b"--name", b"other"]):
+            self.assertFalse(fixture.matches(prefix + suffix, fixture.ROLE_CREATE))
+        role = docker.ROLES["cloud"]["name"].encode()
+        self.assertTrue(fixture.matches(prefix + [b"create", b"--name", role, b"--label"], fixture.ROLE_CREATE))
+        with patch("interrupt_install.subprocess.check_output", return_value=json.dumps(
+                dict(detailState="incomplete", footprint="Incomplete", setupReference="a"*64))) as execute:
+            self.assertEqual(fixture.inspect_setup(["service", "install", "state"]), "a"*64)
+            execute.assert_called_once_with(["service", "inspect-recovery", "state"])
+
+    def empty_volume(self, key):
+        volume = self.root / "volumes" / docker.VOLUMES[key] / "_data"
+        volume.mkdir(parents=True, mode=0o755)
+        real = os.fstat
+        def ownership(fd):
+            info = real(fd)
+            if info.st_ino == volume.stat().st_ino:
+                fields = list(info)
+                fields[4:6] = [0, 0]
+                return os.stat_result(fields)
+            return info
+        self.enterContext(patch.object(os, "fstat", ownership))
+        return volume
+
+    def test_owned_subset_and_replacement(self):
+        ref = self.interrupt()
+        volume = self.empty_volume("safe")
+        self.engine.side_effect = lambda *args: docker.VOLUMES["safe"].encode() if args[0] == "volume" else b""
+        with patch.object(docker.ManagedDocker, "volume_inventory", return_value={"safe": [1, 2]}) as stores:
+            self.refuse(ref)
+            subset = service.recovery_records(self.state)["setupReference"]
+            volume.chmod(0o777)
+            self.refuse(subset)
+            volume.chmod(0o755)
+            stores.return_value = {"safe": [1, 3]}
+            self.refuse(subset)
+        self.engine.side_effect = None
+        self.refuse(subset)
+
+    def test_complete_owned_set_and_failed_identity_check(self):
+        empty = self.interrupt()
+        for key in docker.VOLUMES:
+            self.empty_volume(key)
+        listings = {"volume": list(docker.VOLUMES.values()), "network": [docker.CLOUD_NETWORK],
+                    "container": [spec["name"] for spec in docker.ROLES.values()]}
+        self.engine.side_effect = lambda kind, *args: "\n".join(listings[kind]).encode()
+        with patch.multiple(docker.ManagedDocker, volume_inventory=lambda *args: docker.VOLUMES,
+                            image=lambda *_: "image", holders=lambda *_: dict.fromkeys(docker.ROLES),
+                            role=lambda _, role, image: {"State": {"Running": False}, "Id": role}), \
+                patch.object(docker.ManagedDocker, "network", return_value="owned") as network:
+            self.refuse(empty)
+            full = service.recovery_records(self.state)["setupReference"]
+            network.return_value = "replaced"
+            self.refuse(full)
+            network.side_effect = docker.RuntimeRefused("unavailable")
+            self.refuse(full)

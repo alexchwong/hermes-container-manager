@@ -1,5 +1,10 @@
 # Development
 
+- Check interrupted setup before resuming from either interface.
+- See update costs, open launch logs and review model server changes before applying them.
+- Choose how to handle retained data after removal and confirm backup sources before replacement.
+- Folder removal and upload retries now explain what happens to your files.
+
 - Windows rechecks identify unfinished checks and explain how to retry while affected ports stay reserved.
 
 - Repeated server recovery preserves worker history. Activity explains interrupted reviews and pending Windows Ollama changes.
