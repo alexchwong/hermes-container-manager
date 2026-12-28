@@ -1,5 +1,10 @@
 # Development
 
+- Verified installations keep Stop and maintenance controls after an unsuccessful recovery check.
+- Setup distinguishes conflicting Docker resources from unavailable Docker checks.
+- Backup and deletion choices stay visible during storage checks. Recovery still requires confirmation.
+- Withdrawing an offline model server now reports success after verified removal.
+
 - Check interrupted setup before resuming from either interface.
 - See update costs, open launch logs and review model server changes before applying them.
 - Choose how to handle retained data after removal and confirm backup sources before replacement.

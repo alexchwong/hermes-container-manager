@@ -390,6 +390,7 @@ class LifecyclePlanTest(unittest.TestCase):
         import json
         from hcm import privilege
         for operation, options, rc, stderr, stdout, expected, hint in (
+                ("install", {"reference": None}, 1, "HCM-FAILURE:setup-conflict\n", "", "failed", None),
                 ("remove-managed", {"mode": "delete"}, 1, "HCM-FAILURE:removal-changed\n", "", "failed", None),
                 ("remove-managed", {"mode": "delete"}, 1, "HCM-FAILURE:removal-incomplete\n", "", "failed", "removing"),
                 ("remove-managed", {"mode": "backup"}, 0, "", "", "verified", "retained"),
@@ -410,7 +411,10 @@ class LifecyclePlanTest(unittest.TestCase):
                       patch("builtins.input"), patch.object(privilege, "private_directory")):
                     stdin.isatty.return_value = output.isatty.return_value = True
                     privilege.run(self.state, code)
-                self.assertEqual(json.loads(record.read_text())["status"], expected)
+                saved = json.loads(record.read_text())
+                self.assertEqual(saved["status"], expected)
+                if operation in ("install", "inspect-recovery"):
+                    self.assertEqual(saved["operation"], operation)
                 marker = self.state / "managed-retained.json"
                 self.assertEqual(json.loads(marker.read_text())["status"] if marker.exists() else None, hint)
 

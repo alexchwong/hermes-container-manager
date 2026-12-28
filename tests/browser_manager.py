@@ -8,11 +8,12 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from hcm import managed_service, protected_engine, server
+from hcm import managed_service, privilege, protected_engine, server
 
 REF = "a" * 64
 OTHER = "b" * 64
@@ -195,7 +196,7 @@ def A2(t):
 def main():
     groups = {
         "foundation": ["A1", "A2", "deadlines", "loss", "workflow_refusals"],
-        "managed": ["partial_setup", "A3", "first_install", "setup_guards", "setup_successor", "A4", "A5", "phase3a", "A6", "offline_recovery", "A7", "permissions", "desktop", "handoff", "private_servers", "assignment_results", "phase3b", "phase3c", "phase3d", "windows_helper"],
+        "managed": ["partial_setup", "installed_failure", "A3", "first_install", "setup_guards", "setup_successor", "A4", "A5", "phase3a", "A6", "offline_recovery", "A7", "permissions", "desktop", "handoff", "private_servers", "offline_withdrawal", "assignment_results", "phase3b", "phase3c", "phase3d", "windows_helper"],
         "files": ["A8"],
         "storage": ["keep_choices", "A9", "A10", "A11"],
         "package": ["A12"],
@@ -372,6 +373,57 @@ def first_install(t):
             expect(dialog).to_have_count(0)
             applies = [body["code"] for path, body in t.calls if path == "workflow/apply"]
             assert len(set(applies)) == len(applies) == len(done) - int(docker)  # Docker and nftables share one review.
+
+
+def live_overview(t):
+    """Use the real setup projection with a disposable private result and fixed host evidence."""
+    record = t.app.workspace.state / "fixture-result.json"
+    t.app.popup = (None, record)
+
+    def overview(route, body):
+        with patch("hcm.server.inventory.managed_installation", return_value=t.overview["managedInstallation"]), \
+                patch.object(managed_service, "service_version", return_value="current"):
+            response = route.fetch()
+            assert response.ok
+            data = response.json()
+        fields = ("managedInstallation", "managedServiceInstalled", "managedRetained", "managedRemovalMode",
+                  "setupFailure", "setupMode", "serviceVersion", "retainedKeepHint")
+        route.fulfill(json={**t.overview, **{key: data.get(key) for key in fields}})
+
+    t.values["overview"] = overview
+    return lambda result: privilege.write_record(record, result)
+
+
+def installed_failure(t):
+    write = live_overview(t)
+    t.rows[0].update(running=True, stopReference=REF)
+    for result in (dict(status="failed", operation="inspect-recovery"),
+                   dict(status="interrupted", operation="inspect-recovery"),
+                   dict(status="failed", failure="recovery-changed")):
+        write({})
+        t.open()
+        expect(t.button("Stop Cloud Hermes")).to_be_enabled()
+        write(result)
+        t.focus()
+        expect(t.button("Stop Cloud Hermes")).to_be_enabled()
+        expect(t.button("Configure model servers")).to_be_visible()
+        expect(t.button("Remove Managed Hermes")).to_be_enabled()
+        expect(t.button("Resume installation")).to_have_count(0)
+    t.status = {"error": "Service unavailable"}
+    for operation, code, cause in (("install", "setup-conflict", "Conflicting Docker resources"),
+                                   ("inspect-recovery", "setup-unavailable", "Check Docker access"),
+                                   ("inspect-recovery", "recovery-changed", "installation changed")):
+        write(dict(status="failed", operation=operation, failure=code))
+        t.focus()
+        t.see(cause)
+        expect(t.button("Check previous installation")).to_be_visible()
+        expect(t.button("Stop Cloud Hermes")).to_have_count(0)
+        expect(t.button("Resume installation")).to_have_count(0)
+    write(dict(status="failed", operation="remove-managed", failure="recovery-changed"))
+    t.focus()
+    expect(t.page.locator("body")).not_to_contain_text("The installation changed")
+    assert not any(path.startswith(("managed/", "workflow/")) for path, _ in t.calls)
+    t.app.popup = None
 
 
 def setup_guards(t):
@@ -1070,27 +1122,75 @@ def A10(t):
 
 
 def keep_choices(t):
-    t.overview.update(managedServiceInstalled=False, managedInstallation="Missing", managedRetained="retained",
-                      desktopPackageStatus="absent")
+    marker = t.app.workspace.state / "managed-retained.json"
+    write = live_overview(t)
+
+    def apply(route, body):
+        result = t.values["managed/result"]
+        if result.get("removalMode") == "keep":
+            t.overview.update(managedInstallation="Missing", desktopPackageStatus="absent", desktopVersion=None)
+            privilege.recovery_hints(t.app.workspace.state, removal=("retained", "keep"))
+        write(result)
+        route.fulfill(json={"status": "pending"})
+
+    t.values["managed/apply"] = apply
+    write({})
     t.open()
-    inspect(t, "legacy-removed", mode="keep", phase="kept", reference=REF)
+    t.click("Remove Managed Hermes")
+    t.values["managed/result"] = dict(status="verified", detailState="removed", removalMode="keep")
+    t.click("Remove Hermes")
+    t.click("Back up data")
+    scan(t, inventory("retained"))
+    t.see("Selected")
+    t.see("A storage check clears earlier confirmation")
+    t.open()
+    expect(t.button("Back up data")).to_have_count(0)
     for label, op, review in (("Back up data", "portable-create", "Create backup"),
                               ("Delete data permanently", "delete-retained", "Delete retained data")):
+        privilege.recovery_hints(t.app.workspace.state, removal=("retained", "keep"))
+        write(dict(status="verified", detailState="legacy-removed", recovery=dict(state="legacy-removed", mode="keep")))
+        t.open()
+        expect(t.button(label)).to_have_count(0)
+        inspect(t, "legacy-removed", mode="keep", phase="kept", reference=REF)
         before = len(t.calls)
         t.click(label)
         assert len(t.calls) == before
-        if t.button("Check storage").count():
-            scan(t, inventory("retained"))
-            t.see("Managed Hermes is uninstalled")
-            t.see("Selected")
-            expect(t.button(review)).to_have_count(0)
-            inspect(t, "legacy-removed", mode="keep", phase="kept", reference=REF)
+        t.values["managed/result"] = dict(status="pending", plan={"operation": "inspect-storage"})
+        t.click("Check storage")
+        t.click("Apply")
+        t.focus()
+        t.see("Selected")
+        result = dict(status="verified", storage=inventory("retained"))
+        write(result)
+        t.values["managed/result"] = result
+        t.see("A storage check clears earlier confirmation")
+        t.see("Managed Hermes is uninstalled")
+        t.see("Selected")
+        expect(t.button(review)).to_have_count(0)
+        assert t.calls[-1][0] == "managed/apply"
+        inspect(t, "legacy-removed", mode="keep", phase="kept", reference=REF)
         t.click(review)
         assert t.calls[-1] == ("managed/plan", {"operation": op})
         t.click("Cancel")
-    t.overview["managedRetained"] = "removing"
-    t.focus()
-    expect(t.button("Delete data permanently")).to_have_count(0)
+        inspect(t, "legacy-removed", mode="keep", phase="kept", reference=OTHER)
+        expect(t.page.locator("body")).not_to_contain_text("Selected")
+        t.click(label)
+        scan(t, inventory("retained"))
+        if op == "portable-create":
+            marker.unlink()
+        else:
+            privilege.recovery_hints(t.app.workspace.state, removal=("removing", "keep"))
+        t.focus()
+        expect(t.button(label)).to_have_count(0)
+    privilege.recovery_hints(t.app.workspace.state, removal=("retained", "keep"))
+    write(dict(status="verified", detailState="removed", removalMode="keep"))
+    t.open()
+    inspect(t, "legacy-removed", mode="keep", phase="kept", reference=REF)
+    t.click("Back up data")
+    scan(t, inventory("installed"))
+    expect(t.button("Back up data")).to_have_count(0)
+    marker.unlink()
+    t.app.popup = None
 
 
 def A11(t):
@@ -1518,6 +1618,43 @@ def phase3c(t):
     t.click("Cancel")
     t.click("Close provider startup")
     assert not any(path.endswith("/apply") for path, _ in t.calls)
+
+
+def offline_withdrawal(t):
+    offline = dict(id="hcm-" + "d"*16, port=11434, product="Ollama", listening=False, role="local", active=False)
+    online = dict(offline, id="hcm-" + "e"*16, port=11435, listening=True, role="neither")
+    for case in ("withdraw", "mixed", "pending", "missing-local", "missing-cloud", "no-list", "bad-row", "invalid", "stale"):
+        mixed = case in ("mixed", "pending", "missing-local", "missing-cloud")
+        t.status.update(serverReview=REF, localServers=[offline, online] if mixed else [offline])
+        t.open()
+        t.click("Configure model servers")
+        t.click("Choose Neither")
+        if mixed:
+            t.click("Choose Cloud" if case == "missing-cloud" else "Choose Local")
+
+        def complete(route, body):
+            rows = []
+            if case in ("mixed", "pending"):
+                rows = [dict(online, role="local", pending=case == "pending")]
+            if case == "bad-row":
+                rows = [None]
+            t.status.update(serverReview=None if case == "invalid" else OTHER,
+                            localServers=None if case == "no-list" else rows)
+            if case == "stale":
+                t.status["error"] = "Service unavailable"
+            route.fulfill(json={"status": "pending"})
+
+        t.values["managed/apply"] = complete
+        t.click("Apply")
+        t.click("Apply")
+        if case in ("withdraw", "mixed"):
+            t.see("Server assignments verified")
+            expect(t.button("Configure model servers")).to_be_enabled()
+        elif case == "pending":
+            t.see("Access has not transferred")
+        else:
+            t.see("Unconfirmed result")
+            t.click("Exit without saving")
 
 
 def assignment_results(t):

@@ -191,9 +191,7 @@
     })().finally(() => reads.delete(path));
     return read.done;
   }
-  const identity = () => [
-    data.managedInstallation,
-    data.managedRetained,
+  const installationContext = () => [
     data.managedRemovalMode,
     data.serviceVersion,
     data.hcmRestartRequired,
@@ -208,6 +206,7 @@
     boundary?.updateCleanup,
     boundary?.updateVerification,
   ];
+  const identity = () => [data.managedInstallation, data.managedRetained, ...installationContext()];
   let setupTimer;
   let overviewStale = true, boundaryStale = true;
   const statusStale = () => overviewStale || (installed() && boundaryStale);
@@ -223,9 +222,11 @@
   function core() {
     function update(fn) {
       const before = identity();
+      const priorContext = installationContext();
       fn();
+      if (keepScreen && (!showKeep() || !same(priorContext, installationContext()))) keepScreen = keepIntent = null;
       if (!same(before, identity())) {
-        keepScreen = keepIntent = storage = recovery = providers = failedGroup = null;
+        storage = recovery = providers = failedGroup = null;
         if (explorer && (!checked(boundary) || !installed() || data.managedRetained || fileIdentity !== boundary.reference))
           invalidateFiles();
       }
@@ -233,7 +234,8 @@
     return Promise.all([
       refreshSource("overview", (v) => {
         overviewStale = typeof v?.managedInstallation !== "string";
-        if (!overviewStale) {
+        if (overviewStale) keepScreen = keepIntent = null;
+        else {
           update(() => (data = v));
           clearTimeout(setupTimer);
           if (data.setupExpires) setupTimer = setTimeout(() => {
@@ -486,6 +488,10 @@
         } catch (error) {
           entry.submitting = false;
           return refuse(error);
+        }
+        if (keepScreen && entry.body.operation === "inspect-storage") {
+          keepScreen.scanned = true;
+          recovery = storage = null;
         }
         closeReview();
         try {
@@ -1166,10 +1172,12 @@
       );
     return "";
   }
-  const publicKeep = () => !overviewStale && data.managedInstallation === "Missing" &&
-    !data.managedServiceInstalled && data.managedRetained === "retained" &&
-    !data.managedRemovalMode && data.desktopPackageStatus === "absent" &&
-    !data.managedUpdatePending && !uncertain && !boundary?.incident;
+  const keepContext = () => !overviewStale && !data.managedServiceInstalled && !data.managedRemovalMode &&
+    data.desktopPackageStatus === "absent" && !data.managedUpdatePending && !data.hcmRestartRequired &&
+    !uncertain && !boundary?.incident;
+  const publicKeep = () => keepContext() && data.managedInstallation === "Missing" && data.managedRetained === "retained";
+  // The marker can carry an existing choice across our scan, never establish removal or authorise review.
+  const showKeep = () => publicKeep() || (keepContext() && keepScreen?.scanned && data.retainedKeepHint);
 
   function keepChoices() {
     const choices = [
@@ -1200,7 +1208,7 @@
   }
 
   function setup() {
-    if (keepScreen && publicKeep()) return keepChoices();
+    if (keepScreen && showKeep()) return keepChoices();
     const r = recovery;
     const state = r?.state;
     const fresh = () =>
@@ -1330,7 +1338,8 @@
   }
   function mainPanel() {
     const blocked = recoveryPanel();
-    const rolesVisible = installed() && !data.managedRetained && !data.setupFailure;
+    const rolesVisible = installed() && !data.managedRetained &&
+      (!data.setupFailure || (!statusStale() && checked(boundary)));
     const hcmOnly = !blocked && hcmUpdate() && !overviewStale &&
       !data.managedRetained && !data.managedRemovalMode && (!recovery || ["absent", "installed"].includes(recovery.state)) &&
       (data.managedInstallation === "Missing" || (rolesVisible && !compatible()));
@@ -1348,12 +1357,13 @@
     const op = entry.body.operation;
     if (op === "assign-servers") {
       const changes = Object.entries(entry.body.assignments);
-      const rows = changes.map(([id]) => boundary?.localServers?.find(row => row.id === id));
-      if (!available() || !valid(boundary.serverReview) ||
-          rows.some((row, i) => !row || row.role !== changes[i][1] || (row.pending && row.active)))
-        return lost(entry);
+      if (!available() || !serverListVerified()) return lost(entry);
+      const rows = changes.map(([id]) => boundary.localServers.find(row => row.id === id));
+      // Offline servers disappear once neither assigned nor pending.
+      if (rows.some((row, i) => row ? row.role !== changes[i][1] || (row.pending && row.active)
+                                   : changes[i][1] !== "neither")) return lost(entry);
       assignments.reset();
-      if (rows.some(row => row.pending))
+      if (rows.some(row => row?.pending))
         return notice("Access has not transferred. Both environments have access closed for pending moves. Restart the reviewed servers and workers, rescan and choose Finish review.");
       panel = "";
       return notice(p.message || "Server assignments verified.");
@@ -1392,7 +1402,7 @@
     else if (op === "inspect-storage") {
       if (recovery?.mode === "keep") recovery = null;
       storage = p.storage;
-      if (!publicKeep() || storage?.detailState !== "retained") keepScreen = keepIntent = null;
+      if (!showKeep() || storage?.detailState !== "retained") keepScreen = keepIntent = null;
       scannedAt = new Date().toLocaleString();
     } else {
       keepScreen = keepIntent = storage = recovery = providers = failedGroup = null;
@@ -1901,6 +1911,15 @@
     if (uncertain) notice("Draft discarded. Exiting cannot cancel submitted work. Check recovery before retrying.");
   }
   const editorFooter = apply => actions(button("Exit without saving", exitEditor, "back", "", "exit-editor"), apply);
+  function serverListVerified() {
+    const rows = boundary?.localServers;
+    return valid(boundary?.serverReview) && Array.isArray(rows) &&
+      rows.every(row => /^hcm-[a-f0-9]{16}$/.test(row?.id) && ["local", "cloud", "neither"].includes(row.role) &&
+        typeof row.listening === "boolean" && Number.isInteger(row.port) &&
+        (row.pending === undefined || typeof row.pending === "boolean") &&
+        (row.active === undefined || typeof row.active === "boolean")) &&
+      new Set(rows.map(row => row.id)).size === rows.length;
+  }
   function localServers() {
     return assignments.render({data, boundary, available, exit: exitEditor, footer: editorFooter, currentReview: () => boundary?.serverReview,
       desc, line, button, copy, esc, paint, actions, managed, refresh, api,
@@ -1950,7 +1969,7 @@
       );
     }
     const help = wsl ? helperControls() + windowsHelp() : "";
-    if (!Array.isArray(boundary?.localServers) || !valid(boundary.serverReview)) {
+    if (!serverListVerified()) {
       assignments.reset();
       return help + desc("Server information could not be verified. Check the protected service and rescan before assigning servers.") +
         button("Rescan servers", refresh) + editorFooter('<button class="hc-btn hc-primary" disabled>Apply</button>');

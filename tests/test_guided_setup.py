@@ -65,11 +65,13 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(inventory.managed_installation(), "Incomplete")
         return service.recovery_records(self.state)["setupReference"]
 
-    def refuse(self, reference):
+    def refuse(self, reference, code=None):
         self.writes.reset_mock()
         self.prepare.reset_mock()
-        with self.assertRaises(protected_engine.EngineRefused):
+        with self.assertRaises(protected_engine.EngineRefused) as refused:
             service.install(self.state, reviewed=reference)
+        if code:
+            self.assertEqual(refused.exception.code, code)
         self.writes.assert_not_called()
         self.prepare.assert_not_called()
 
@@ -115,6 +117,30 @@ class SetupTest(unittest.TestCase):
         service.UNIT_PATH.unlink()
         (service.STATE / "boundary.json").symlink_to("missing")
         self.refuse(ref)
+
+    def check_failure(self, code):
+        with self.assertRaises(protected_engine.EngineRefused) as refusal:
+            service.recovery_records(self.state)
+        self.assertEqual(refusal.exception.code, code)
+
+    def test_setup_conflict_or_unavailable(self):
+        self.engine.side_effect = lambda kind, *args: docker.VOLUMES["safe"].encode() if kind == "volume" else b""
+        self.check_failure("setup-conflict")
+        self.engine.side_effect = docker.RuntimeRefused("listing failed")
+        self.check_failure("setup-unavailable")
+        self.assertFalse(service.CONFIG.exists())
+        ref = self.interrupt()
+        self.engine.side_effect = lambda kind, *args: docker.CLOUD_NETWORK.encode() if kind == "network" else b""
+        network = dict(Driver="other", Scope="local", Labels={docker.LABEL: service.owner_configuration()["installation"]})
+        with patch.object(docker, "inspect", return_value=network) as read:
+            self.check_failure("setup-conflict")
+            self.refuse(ref)
+            network.update(Driver="bridge", Containers={"other": {"Name": "independent"}})
+            self.check_failure("setup-conflict")
+            self.refuse(ref)
+            read.side_effect = docker.RuntimeRefused("read failed")
+            self.check_failure("setup-unavailable")
+            self.refuse(ref)
 
     def test_foreign_and_unavailable_resources(self):
         ref = self.interrupt()
@@ -184,6 +210,6 @@ class SetupTest(unittest.TestCase):
             self.refuse(empty)
             full = service.recovery_records(self.state)["setupReference"]
             network.return_value = "replaced"
-            self.refuse(full)
+            self.refuse(full, "recovery-changed")
             network.side_effect = docker.RuntimeRefused("unavailable")
             self.refuse(full)

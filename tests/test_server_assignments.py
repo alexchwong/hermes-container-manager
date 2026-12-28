@@ -928,7 +928,11 @@ class AssignmentTest(unittest.TestCase):
         self.one.server.terminate()
         self.one.server.wait(timeout=5)
         self.apply(dict.fromkeys(self.keys, "neither"))
-        self.assertFalse(managed_guard.private_record(self.route)["enabled"])
+        withdrawn = managed_guard.private_record(self.route)
+        self.assertFalse(withdrawn["enabled"])
+        rows = service.assignment_rows(withdrawn, service.server_candidates(self.owner), self.owner)
+        self.assertEqual({row["port"]: row["role"] for row in rows if row["id"] in self.keys},
+                         {self.two.authority[4]: "neither"})
         self.assertEqual(json.loads(self.policy.read_text())["providers"], {})
         self.assertIn(self.two.authority[4], service.reserved_ports())
 

@@ -2082,7 +2082,7 @@ def inspect_storage():
                 "backups": items, "backupLocation": str(STATE / "backups"), "online": True}
 
 
-def verify_absence(owner, root):
+def verify_absence(owner, root, *, conflict="recovery-changed"):
     """Missing owner metadata alone cannot authorise a new installation."""
     def listing(kind, template, *flags):
         return set(managed_runtime.run_engine(kind, "ls", *flags, "--format", template).decode().splitlines())
@@ -2097,12 +2097,12 @@ def verify_absence(owner, root):
             for name in managed_runtime.VOLUMES.values())
             or names & containers or any(managed_runtime.ARCHIVED_ROLE.fullmatch(name) for name in containers)
             or managed_runtime.CLOUD_NETWORK in managed_networks()):
-        protected_engine.refuse("recovery-changed")
+        protected_engine.refuse(conflict)
     for kind in ("volume", "container", "network"):
         flags = ["--all"] if kind == "container" else []
         if listing(kind, "{{.Name}}" if kind != "container" else "{{.Names}}",
                    *flags, "--filter", "label=" + managed_runtime.LABEL):
-            protected_engine.refuse("recovery-changed")
+            protected_engine.refuse(conflict)
 
 
 def retention_record():
@@ -2199,6 +2199,8 @@ def partial_resources(runtime):
         if set(runtime.holders(root, managed_runtime.VOLUMES)) - set(ids.values()):
             conflict()
         return stores, network, ids
+    except managed_runtime.ResourceConflict:
+        conflict()
     except managed_runtime.RuntimeRefused as error:
         raise protected_engine.EngineRefused(protected_engine.FAILURES["setup-unavailable"], "setup-unavailable") from error
     except (KeyError, TypeError, OSError, ValueError):
@@ -2255,7 +2257,10 @@ def inspect_records(target=None):
             return {"state": "maintenance", "resume": "portable-restore", "phase": "preparing"}
         if os.path.lexists(CODE) or os.path.lexists(UNIT_PATH):
             protected_engine.refuse("setup-missing")
-        verify_absence(owner, managed_runtime.verify_daemon(owner))
+        try:
+            verify_absence(owner, managed_runtime.verify_daemon(owner), conflict="setup-conflict")
+        except managed_runtime.RuntimeRefused:
+            protected_engine.refuse("setup-unavailable")
         return {"state": "absent"}
     try:
         config, runtime = owner_runtime()

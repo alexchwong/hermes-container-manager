@@ -1141,8 +1141,8 @@ def run(state, code):
         return 1
     result = {"status": "failed", "completed": [], "remaining": list(plan["actions"]),
               "message": "Batch interrupted or refused. Check terminal output and rescan before repeating any step."}
-    if plan.get("operation") == "inspect-recovery":
-        result["operation"] = "inspect-recovery"
+    if plan.get("kind") == "managed" and plan.get("operation", "install") in ("install", "inspect-recovery"):
+        result["operation"] = plan.get("operation", "install")
     if plan.get("operation") == "assign-servers":
         result["plan"] = {"kind": "managed", "operation": "assign-servers"}
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):

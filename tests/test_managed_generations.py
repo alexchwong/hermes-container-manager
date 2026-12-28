@@ -336,11 +336,13 @@ class ServiceUpdateTest(unittest.TestCase):
               patch.object(managed_runtime, "run_engine", return_value=b"") as engine):
             self.assertEqual(managed_service.recovery_records()["detailState"], "absent")
             engine.return_value = (managed_runtime.VOLUMES["safe"] + "\n").encode()
-            with self.assertRaises(protected_engine.EngineRefused):
+            with self.assertRaises(protected_engine.EngineRefused) as conflict:
                 managed_service.recovery_records()
+            self.assertEqual(conflict.exception.code, "setup-conflict")
             engine.side_effect = managed_runtime.RuntimeRefused("unavailable")
-            with self.assertRaises(managed_runtime.RuntimeRefused):
+            with self.assertRaises(protected_engine.EngineRefused) as unavailable:
                 managed_service.recovery_records()
+            self.assertEqual(unavailable.exception.code, "setup-unavailable")
             (self.state / "backups").mkdir()
             with self.assertRaises(protected_engine.EngineRefused):
                 managed_service.recovery_records()

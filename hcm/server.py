@@ -731,6 +731,23 @@ class Handler(BaseHTTPRequestHandler):
                         result = None
                 except (OSError, ValueError):
                     pass
+            # A storage check supersedes recovery evidence. Only the display may
+            # follow an unchanged keep marker across that check and its recheck.
+            latest = result or {}
+            pending = latest.get("plan")
+            scan = latest.get("storage")
+            keep_hint = (managed_installation == "Missing" and marker == {"status": "retained", "mode": "keep"}
+                         and ((latest.get("status") == "pending" and isinstance(pending, dict)
+                               and pending.get("operation") in ("inspect-storage", "inspect-recovery"))
+                              or (latest.get("status") == "verified" and isinstance(scan, dict)
+                                  and scan.get("detailState") == "retained")))
+            failure = None
+            if result and result.get("operation") in ("install", "inspect-recovery"):
+                if result.get("failure") in ("setup-invalid", "setup-missing", "setup-owner", "setup-conflict",
+                                             "setup-unavailable", "recovery-changed"):
+                    failure = result["failure"]
+                elif result["operation"] == "inspect-recovery" and result.get("status") in ("failed", "interrupted"):
+                    failure = "unknown"
             decision = setup_decision(self.server, managed_installation)
             mode = decision["mode"]
             if mode == "resume":
@@ -761,12 +778,10 @@ class Handler(BaseHTTPRequestHandler):
                 "setupMode": mode,
                 "setupExpires": int(1000 * (time.time() + decision["deadline"] - time.monotonic()))
                                 if "deadline" in decision else None,
-                "setupFailure": (result or {}).get("failure") if (result or {}).get("failure") in
-                                ("setup-invalid", "setup-missing", "setup-owner", "setup-conflict", "setup-unavailable", "recovery-changed") else
-                                "unknown" if result and result.get("operation") == "inspect-recovery" and
-                                result.get("status") in {"failed", "interrupted"} else None,
+                "setupFailure": failure,
                 "serviceVersion": service_version() if managed_installation == "Installed" else None,
                 "managedRetained": retained,
+                "retainedKeepHint": keep_hint,
                 "managedRemovalMode": removal_mode,
                 "managedUpdatePending": (state / "managed-update.json").is_file(),
                 "commands": {name: shutil.which(name) for name in ("hermes", "docker", "systemctl")},

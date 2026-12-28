@@ -102,6 +102,10 @@ class RuntimeRefused(RuntimeError):
     """Docker resources could not be proven safe to use."""
 
 
+class ResourceConflict(RuntimeRefused):
+    """A successful inspection found an incompatible resource."""
+
+
 class RetainedFolderRefused(RuntimeRefused):
     """A preserved profile folder requires review before it can be adopted."""
 
@@ -642,7 +646,7 @@ class ManagedDocker:
                 or original.get("Os") != "linux" or not original.get("Architecture")
                 or not isinstance(original.get("Config"), dict) or not layers.get("Layers")
                 or any(original.get(key) != platform.get(key) for key in fields)):
-            raise RuntimeRefused("The platform manifest does not match the indexed image contents. Do not run this image. Rescan Agents and prepare the approved image again.")
+            raise ResourceConflict("The platform manifest does not match the indexed image contents. Do not run this image. Rescan Agents and prepare the approved image again.")
         return platform["Id"]
 
     def volume(self, root, role):
@@ -653,7 +657,7 @@ class ManagedDocker:
                 or volume.get("Options") or str(expected) != volume.get("Mountpoint")
                 or (volume.get("Labels") or {}).get(LABEL) != self.installation
                 or expected.resolve(strict=True) != expected):
-            raise RuntimeRefused("A Docker store is absent or has changed identity. Preserve remaining data and review verified backups in Agents before restoring the store.")
+            raise ResourceConflict("A Docker store is absent or has changed identity. Preserve remaining data and review verified backups in Agents before restoring the store.")
         return expected
 
     def volume_inventory(self, root, keys=tuple(VOLUMES)):
@@ -664,23 +668,23 @@ class ManagedDocker:
             with descriptor(data.parent, DIRECTORY) as directory:
                 info = os.fstat(directory)
                 if info.st_uid or info.st_mode & 0o022 or mounts_below(data.parent):
-                    raise RuntimeRefused("A Docker volume directory is unsafe or contains another mount. Preserve it for administrator review.")
+                    raise ResourceConflict("A Docker volume directory is unsafe or contains another mount. Preserve it for administrator review.")
                 for name in set(os.listdir(directory)) - {"_data"}:
                     if not STAGED_GENERATION.fullmatch(name):
-                        raise RuntimeRefused("A Docker volume directory contains an unexpected entry. Preserve it for administrator review.")
+                        raise ResourceConflict("A Docker volume directory contains an unexpected entry. Preserve it for administrator review.")
                     with descriptor(name, DIRECTORY, directory) as wrapper:
                         held = os.fstat(wrapper)
                         if (held.st_uid or stat.S_IMODE(held.st_mode) != 0o700
                                 or mount_identity(wrapper) != mount_identity(directory)
                                 or set(os.listdir(wrapper)) - {"generation"}):
-                            raise RuntimeRefused("A staged storage generation is unsafe. Preserve it for administrator review.")
+                            raise ResourceConflict("A staged storage generation is unsafe. Preserve it for administrator review.")
                 with descriptor("_data", DIRECTORY, directory) as live:
                     if mount_identity(live) != mount_identity(directory):
-                        raise RuntimeRefused("A Docker volume crosses a mount. Preserve it for administrator review.")
+                        raise ResourceConflict("A Docker volume crosses a mount. Preserve it for administrator review.")
                     result[key] = {"directory": directory_identity(directory), "data": directory_identity(live)}
         identities = [tuple(item[part]) for item in result.values() for part in ("directory", "data")]
         if len(set(identities)) != len(identities):
-            raise RuntimeRefused("Two Docker volumes share a directory. Preserve them for administrator review.")
+            raise ResourceConflict("Two Docker volumes share a directory. Preserve them for administrator review.")
         return result
 
     def volume_gone(self, root, key):
@@ -740,10 +744,10 @@ class ManagedDocker:
         if (network.get("Driver") != "bridge" or network.get("Internal")
                 or network.get("Scope") != "local" or network.get("EnableIPv6")
                 or (network.get("Labels") or {}).get(LABEL) != self.installation):
-            raise RuntimeRefused("The Cloud network is absent or its configuration changed. Stop Cloud activity and have your administrator restore the approved network without unrelated containers.")
+            raise ResourceConflict("The Cloud network is absent or its configuration changed. Stop Cloud activity and have your administrator restore the approved network without unrelated containers.")
         endpoints = (network.get("Containers") or {}).values()
         if any(endpoint.get("Name") != ROLES["cloud"]["name"] for endpoint in endpoints):
-            raise RuntimeRefused("An independent workload is attached to the Cloud network. Stop Cloud activity and have your administrator restore the approved network without unrelated containers.")
+            raise ResourceConflict("An independent workload is attached to the Cloud network. Stop Cloud activity and have your administrator restore the approved network without unrelated containers.")
         return network["Id"]
 
     def role(self, role, image, *, images=None):
@@ -755,7 +759,7 @@ class ManagedDocker:
         if selected != image:
             if (config.get("Image", "").removeprefix("docker.io/") != platform_image().removeprefix("docker.io/")
                     or selected != self.compatible_platform_image(image, images)):
-                raise RuntimeRefused("The selected runtime image differs from the reviewed image contents. Do not run this image. Rescan Agents and prepare the approved image again.")
+                raise ResourceConflict("The selected runtime image differs from the reviewed image contents. Do not run this image. Rescan Agents and prepare the approved image again.")
         mounts = {(entry.get("Type"), entry.get("Name") or entry.get("Source"), entry.get("Destination"), entry.get("RW")) for entry in container.get("Mounts", [])}
         expected = {("volume", VOLUMES[key], target, write) for key, (target, write) in policy["volumes"].items()}
         expected.add(("bind", str(POLICY / role), "/etc/hermes", False))
@@ -767,7 +771,7 @@ class ManagedDocker:
         names = tuple(value.split("=", 1)[0] + "=" for value in overrides)
         expected_env = [entry for entry in inherited if not entry.startswith(names)]
         if sorted(config.get("Env") or []) != sorted(expected_env + overrides):
-            raise RuntimeRefused("The selected runtime inherited unapproved settings or store rights. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
+            raise ResourceConflict("The selected runtime inherited unapproved settings or store rights. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
         if (config.get("Labels", {}).get(LABEL) != self.installation
                 or config.get("User") != f"{AGENT[0]}:{AGENT[1]}" or config.get("Cmd") not in (GATEWAY_ARGS, LEGACY_GATEWAY_ARGS)
                 or config.get("Entrypoint") != [GATEWAY] or not host.get("Init") or host.get("GroupAdd")
@@ -781,13 +785,13 @@ class ManagedDocker:
                 or host.get("CapAdd")
                 or set(host.get("SecurityOpt") or []) != {"no-new-privileges"}
                 or host.get("RestartPolicy", {}).get("Name") not in {"", "no"}):
-            raise RuntimeRefused("The selected Hermes runtime does not match its approved boundary. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
+            raise ResourceConflict("The selected Hermes runtime does not match its approved boundary. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
         expected_tmp = {"/run": "rw,noexec,nosuid,nodev", "/tmp": "rw,noexec,nosuid,nodev"}
         # Cloud containers made before CLOUD_DNS keep their inherited resolver until replaced.
         if (host.get("Dns") or []) not in ([[], list(CLOUD_DNS)] if role == "cloud" else [[]]):
-            raise RuntimeRefused("The selected Hermes runtime's name lookup servers changed. Keep the environment stopped. Review its settings against the approved installation in Agents before recovery.")
+            raise ResourceConflict("The selected Hermes runtime's name lookup servers changed. Keep the environment stopped. Review its settings against the approved installation in Agents before recovery.")
         if host.get("Tmpfs") != expected_tmp or host.get("Sysctls") != {"net.ipv4.ip_unprivileged_port_start": "1024"}:
-            raise RuntimeRefused("The selected Hermes runtime's temporary mounts or socket policy changed. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
+            raise ResourceConflict("The selected Hermes runtime's temporary mounts or socket policy changed. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
         return container
 
     def create_role(self, role, image=None, transaction=None):
@@ -928,12 +932,12 @@ class ManagedDocker:
                         pass
                 with descriptor(name, DIRECTORY, root) as section:
                     if mount_identity(section) != mount_identity(root):
-                        raise RuntimeRefused("A managed file directory crosses a mount. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
+                        raise ResourceConflict("A managed file directory crosses a mount. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
                     found = os.fstat(section)
                     if created:
                         os.fchown(section, uid, gid)
                     elif (found.st_uid, found.st_gid, stat.S_IMODE(found.st_mode)) != (uid, gid, 0o700):
-                        raise RuntimeRefused("A managed file directory changed owner or permissions. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
+                        raise ResourceConflict("A managed file directory changed owner or permissions. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
 
     @contextmanager
     def stores(self, *, root=None):
