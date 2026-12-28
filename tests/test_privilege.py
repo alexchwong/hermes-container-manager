@@ -353,6 +353,7 @@ class LifecyclePlanTest(unittest.TestCase):
         for operation, backup in (("portable-create", None), ("portable-export", "b" * 32)):
             plan = self.plan(operation, reference=None, backup=backup)
             self.assertNotIn(str(self.state), " ".join(plan["actions"][0]))
+            self.assertEqual("--stop-reviewed" in plan["actions"][0], operation == "portable-create")
         with self.assertRaises(ValueError):
             self.plan("portable-export", reference=None, backup="/tmp/external.zip")
         script = "import hashlib,sys; data=b'fixture'; print(hashlib.sha256(data).hexdigest(),flush=True); sys.stdout.buffer.write(data)"

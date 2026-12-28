@@ -559,9 +559,9 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
                 or not exporting and backup is not None or any(x is not None for x in (mode, reference, choice))):
             raise ValueError("Choose an exact verified portable ZIP for export or start a new backup.")
         entry = Path(__file__).resolve().with_name("managed_service.py")
-        args = ["/usr/bin/python3", "-I", str(entry), operation] + (["--backup", backup] if exporting else [])
+        args = ["/usr/bin/python3", "-I", str(entry), operation] + (["--backup", backup] if exporting else ["--stop-reviewed"])
         effect = ("Copy the reviewed ZIP to a new owner file selected privately in the terminal." if exporting
-                  else "Review interruptions and create a portable backup of both homes, Library and Safe.")
+                  else "Stop managed sessions and the Library copier to back up both homes, Library and Safe. Gateways stay stopped.")
         return {**with_sudo([args], effect), "kind": "managed", "operation": operation, "backup": backup,
                 "nonce": nonce, "target": "Portable backup", "settings": [IMAGE],
                 "warnings": ["Unencrypted ZIP. Files and chats may contain secrets. Review privately before continuing."]}

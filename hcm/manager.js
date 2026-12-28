@@ -4459,12 +4459,12 @@
     } else if (operation === "portable-create") {
       title = "Create backup";
       note += desc(
-        "Both homes including Imports, Library, Safe, supported settings, assignments and private folder archives travel together. Rebuild the derived copy. Host programs, images, external weights and older ZIPs stay behind. Work and publication pause. Both gateways may stay stopped. Review the full list privately.",
+        "Both homes including Imports, Library, Safe, supported settings, assignments and private folder archives travel together. Host programs, images, external weights and older ZIPs stay behind. Applying this review stops managed sessions and the Library copier if running. Gateways stay stopped. Review the backup contents privately before creating it.",
       );
     } else if (operation === "portable-export") {
       title = "Export a copy";
       note += desc(
-        "Choose a new absolute destination privately. Existing files cannot be overwritten. REVIEW exports the portable ZIP. CONTROLS exports only inactive hooks and plugins for private examination outside Hermes. The original stays.",
+        "Choose a new absolute destination privately. Existing files cannot be overwritten. In the terminal, choose the full portable ZIP or only inactive hooks and plugins for private examination outside Hermes. The original stays.",
       );
     } else if (operation === "portable-inspect") {
       title = id ? "Verify" : "Verify external ZIP";

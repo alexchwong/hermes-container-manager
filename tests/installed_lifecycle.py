@@ -751,14 +751,20 @@ class Lifecycle:
                 if not data:
                     break
                 buffer = (buffer + data)[-16384:]
-                if b"Type LIST to review every path" in buffer:
-                    os.write(fd, b"SUMMARY\n")
+                if b"Review: 1) Every path" in buffer:
+                    os.write(fd, b"2\n")
                     buffer = b""
-                elif b"Type MORE to review the next page." in buffer:
-                    os.write(fd, b"MORE\n")
+                elif b"Show next page? [y/N]" in buffer:
+                    os.write(fd, b"y\n")
                     buffer = b""
-                elif answers and answers[0] == "CONTROLS" and b"Alternatively type CONTROLS" in buffer:
-                    os.write(fd, answers.pop(0).encode() + b"\n")
+                elif answers and answers[0] == "CONTROLS" and b"Choose an export [Enter cancels]:" in buffer:
+                    answers.pop(0)
+                    os.write(fd, b"2\n")
+                    buffer = b""
+                elif answers and answers[0] in {"STOP", "CREATE", "EXPORT", "TRUST", "RESTORE", "ENABLE",
+                                                "CANCEL", "RECOVER", "SETUP"} and b"Proceed? [y/N]" in buffer:
+                    answers.pop(0)
+                    os.write(fd, b"y\n")
                     buffer = b""
                 elif answers and ("Type " + answers[0] + " to proceed.").encode() in buffer:
                     os.write(fd, answers.pop(0).encode() + b"\n")

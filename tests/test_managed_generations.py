@@ -1,6 +1,7 @@
 """CI tests of the real filesystem exchanges and maintenance review binding."""
 import errno
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,29 @@ from unittest.mock import Mock, call, patch
 
 from hcm import managed_backup, managed_guard, managed_runtime, managed_service, protected_engine
 from hcm.privilege import current_plan, managed_plan
+
+
+class PrivateConfirmationTest(unittest.TestCase):
+    def confirm(self, answer, phrase=None, **kwargs):
+        with patch.object(managed_service, "open", side_effect=[io.StringIO(), io.StringIO(answer)], create=True):
+            return managed_service.confirm_private("Private review", phrase, **kwargs)
+
+    def test_proceed_requires_affirmative_input(self):
+        for answer in ("", "\n", "n\n", "STOP\n"):
+            self.assertIs(self.confirm(answer), False)
+        self.assertIs(self.confirm("Y\n"), True)
+
+    def test_deletion_still_requires_the_exact_phrase(self):
+        self.assertIs(self.confirm("y\n", "DELETE"), False)
+        self.assertIs(self.confirm("DELETE\n", "DELETE"), True)
+
+    def test_numbered_choices_cancel_on_empty_or_invalid_input(self):
+        options = ("Full backup", "Inactive controls only")
+        self.assertEqual(self.confirm("2\n", options=options), 2)
+        self.assertIs(self.confirm("\n", options=options), False)
+        self.assertIs(self.confirm("3\n", options=options), False)
+        self.assertIs(self.confirm("2\n", details=["private path"]), False)
+        self.assertIs(self.confirm("1\ny\n", details=["private path"]), True)
 
 
 class GenerationTest(unittest.TestCase):
@@ -196,7 +220,9 @@ class GenerationTest(unittest.TestCase):
         saved = json.dumps(dict(current, model="previous")).encode()
         (self.root / "local-config.yaml").write_bytes(saved)
         boundary = {"files": {str(live): hashlib.sha256(saved).hexdigest()}}
-        with patch.object(managed_service, "policy_paths", return_value={"local": live}), \
+        with patch.object(managed_service, "STATE", self.root), \
+                patch.object(managed_service, "MODEL_ROUTE", self.root / "model-route.json"), \
+                patch.object(managed_service, "policy_paths", return_value={"local": live}), \
                 patch.object(managed_service.managed_inference, "policy", return_value=current):
             with self.assertRaisesRegex(PermissionError, "different enforcement"):
                 managed_service.replace_storage_metadata(Mock(), self.root, self.root, boundary, rebind=True)
