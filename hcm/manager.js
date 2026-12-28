@@ -1318,7 +1318,7 @@
         button(label, () => {
           if (op !== "reuse") {
             const note = op === "delete-retained"
-              ? desc("Permanently delete retained homes and stores. Existing backups remain. The protected inventory and exact confirmation are required before deletion.")
+              ? desc("Permanently delete retained homes and stores. Existing backups remain. Review the exact inventory in the terminal and answer y to delete.")
               : desc("Create a verified, unencrypted portable ZIP. Existing data and backups remain.");
             return request({ title: label, family: "managed", body: {operation: op},
               destructive: op === "delete-retained", current: showKeep,
@@ -4389,7 +4389,7 @@
     ],
     "delete-retained": [
       "Delete retained data",
-      "Retained volumes, assignments, older data and private folder archives go. Protected backups and independent exports stay. Confirm DELETE RETAINED DATA privately.",
+      "Retained volumes, assignments, older data and private folder archives go. Protected backups and independent exports stay.",
     ],
     "delete-all": [
       "Delete all managed data",
@@ -4469,7 +4469,7 @@
         source +
         msg(loss, "note") +
         desc(
-          "No automatic undo. External copies and independent software remain. This does not guarantee secure erasure or revoke credentials. Cancel and verify an independent export first if needed. Check exact losses and survivors privately.",
+          "No automatic undo. External copies and independent software remain. This does not guarantee secure erasure or revoke credentials. Cancel and verify an independent export first if needed. Review exact losses and survivors in the terminal and answer y to delete.",
         );
     } else if (operation === "portable-create") {
       title = "Create backup";

@@ -762,12 +762,9 @@ class Lifecycle:
                     os.write(fd, b"2\n")
                     buffer = b""
                 elif answers and answers[0] in {"STOP", "CREATE", "EXPORT", "TRUST", "RESTORE", "ENABLE",
-                                                "CANCEL", "RECOVER", "SETUP"} and b"Proceed? [y/N]" in buffer:
+                                                "CANCEL", "RECOVER", "SETUP", "DELETE"} and b"Proceed? [y/N]" in buffer:
                     answers.pop(0)
                     os.write(fd, b"y\n")
-                    buffer = b""
-                elif answers and ("Type " + answers[0] + " to proceed.").encode() in buffer:
-                    os.write(fd, answers.pop(0).encode() + b"\n")
                     buffer = b""
             else:
                 raise TimeoutError("Private terminal did not finish " + args[0])
@@ -1036,7 +1033,7 @@ class Lifecycle:
         identifier, = [entry["id"] for entry in self.records()["archives"]
                        if not any(entry["id"] in name for name in before)]
         saved = self.backups()
-        self.approve_private(["delete-retained"], ["DELETE RETAINED DATA"])
+        self.approve_private(["delete-retained"], ["DELETE"])
         record = self.records()
         assert record["detailState"] == "backups-only" and record["state"] == "review-required"
         assert self.backups() == saved and not any(path.exists() for path in paths)
@@ -1065,7 +1062,7 @@ class Lifecycle:
             assert [path.read_text() for path in markers] == ["0", "1"]
             assert not any(row["running"] for row in self.status()["environments"])
 
-        def purge(scope, phrase):
+        def purge(scope):
             self.call("remove-managed", self.status()["uninstall"]["reference"], "--mode", "keep", package=CODE)
             import socket
             home = self.home("cloud")
@@ -1078,7 +1075,7 @@ class Lifecycle:
                     sock.bind(str(stale))
                 os.chown(stale, *self.runtime.AGENT)
             assert stale.is_socket()
-            self.approve_private([scope], [phrase])
+            self.approve_private([scope], ["DELETE"])
             assert external.is_file()
             assert all(not path.exists() for path in paths)
             assert self.records()["detailState"] == "backups-only"
@@ -1095,7 +1092,7 @@ class Lifecycle:
             external = Path(directory) / "external.zip"
             shutil.copyfile(archive, external)
             saved = self.backups()
-            purge("delete-retained", "DELETE RETAINED DATA")
+            purge("delete-retained")
             assert self.backups() == saved
             self.approve_private(["reinstall", self.state, "--choice", "fresh", "--reference",
                                   self.records()["reference"]], ["SETUP"])
@@ -1107,15 +1104,15 @@ class Lifecycle:
             saved = self.backup.snapshot_dispatch(PROTECTED / "backups" / snapshot, record["boundary"])
             assert saved == {row["environment"]: row["dispatch"] for row in self.status()["environments"]}
             expect_markers()
-            purge("delete-retained", "DELETE RETAINED DATA")
+            purge("delete-retained")
             self.approve_private(["portable-restore", self.state], ["TRUST", "RESTORE", "SETUP"], external)
             expect_markers()
             self.archive()
-            self.approve_private(["delete-backups"], ["DELETE BACKUPS"])
+            self.approve_private(["delete-backups"], ["DELETE"])
             assert not self.backups()
             expect_markers()
             self.archive()
-            purge("delete-all", "DELETE ALL MY DATA")
+            purge("delete-all")
             assert not self.backups()
             with external.open("rb") as source:
                 assert self.backup.file_digest(source.fileno()) == receipt["digest"]

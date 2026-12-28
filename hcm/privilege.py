@@ -513,7 +513,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
     if operation in {"model-bind", "model-reconnect", "model-connect"} or model_vendor is not None or model is not None:
         raise ValueError("Review supported Local server assignments. Single-model approvals are retired.")
 
-    from hcm.managed_service import DELETE_PHRASES, PURGES
+    from hcm.managed_service import DELETE_TARGETS, PURGES
     if operation == "install-after-purge":
         if any(x is not None for x in (mode, reference, choice, environment, profiles, keys, profile, backup, model, model_vendor, setup)):
             raise ValueError("Review fresh setup without supplying recovery evidence.")
@@ -522,7 +522,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         return {**with_sudo([args], "Verify prior deletion, then install with empty homes and stores. Existing backups stay."),
                 "kind": "managed", "operation": operation, "nonce": nonce, "target": "Managed Hermes",
                 "warnings": ["Setup stops if protected records do not verify completed deletion."], "settings": []}
-    if operation in DELETE_PHRASES:
+    if operation in DELETE_TARGETS:
         from hcm.desktop_client import desktop_removal_target
         if (any(x is not None for x in (mode, reference, choice, environment, profiles, keys, profile))
                 or (operation == "delete-backup") != (backup is not None)
@@ -534,7 +534,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         args = ["/usr/bin/python3", "-I", str(entry), operation] + (["--backup", backup] if backup else [])
         return {**with_sudo([args], "Check the complete inventory and confirm deletion privately."),
                 "kind": "managed", "operation": operation, "backup": backup, "nonce": nonce,
-                "target": DELETE_PHRASES[operation], "settings": [backup] if backup else [],
+                "target": DELETE_TARGETS[operation], "settings": [backup] if backup else [],
                 "warnings": ["Permanent deletion. No backup is made. External copies remain."]}
 
     if operation in {"portable-inspect", "portable-restore", "portable-recover"}:

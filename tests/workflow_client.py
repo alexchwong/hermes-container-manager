@@ -87,6 +87,6 @@ class WorkflowClient:
 if __name__ == "__main__":
     client = WorkflowClient(getpass("Disposable HCM launch URL: "))
     print(json.dumps(client.request("models/rescan"), indent=2))
-    report = client.storage(lambda effect: input(effect + " Type INSPECT to proceed: ") == "INSPECT")
+    report = client.storage(lambda effect: input(effect + " Proceed? [y/N] ").strip().lower() in {"y", "yes"})
     if report is not None:
         print(json.dumps(report, indent=2))

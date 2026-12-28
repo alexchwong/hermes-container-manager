@@ -17,18 +17,14 @@ from hcm.privilege import current_plan, managed_plan
 
 
 class PrivateConfirmationTest(unittest.TestCase):
-    def confirm(self, answer, phrase=None, **kwargs):
+    def confirm(self, answer, **kwargs):
         with patch.object(managed_service, "open", side_effect=[io.StringIO(), io.StringIO(answer)], create=True):
-            return managed_service.confirm_private("Private review", phrase, **kwargs)
+            return managed_service.confirm_private("Private review", **kwargs)
 
     def test_proceed_requires_affirmative_input(self):
-        for answer in ("", "\n", "n\n", "STOP\n"):
+        for answer in ("", "\n", "n\n", "STOP\n", "DELETE RETAINED DATA\n"):
             self.assertIs(self.confirm(answer), False)
         self.assertIs(self.confirm("Y\n"), True)
-
-    def test_deletion_still_requires_the_exact_phrase(self):
-        self.assertIs(self.confirm("y\n", "DELETE"), False)
-        self.assertIs(self.confirm("DELETE\n", "DELETE"), True)
 
     def test_numbered_choices_cancel_on_empty_or_invalid_input(self):
         options = ("Full backup", "Inactive controls only")
@@ -510,7 +506,8 @@ class HomeArchiveTest(unittest.TestCase):
         self.assertEqual(len(list((self.state / "backups").iterdir())), 2)
         self.assertTrue(managed_backup.archive_paths(self.state, second)[0].exists())
         managed_service.delete_managed("delete-backups", None)
-        self.assertEqual(review.call_args.args[1], "DELETE BACKUPS")
+        self.assertIn("Permanent deletion", review.call_args.args[0])
+        self.assertTrue(review.call_args.args[1])
         self.assertFalse(list((self.state / "backups").iterdir()))
 
     def test_permanent_review_binds_side_record_and_preserves_survivors(self):
