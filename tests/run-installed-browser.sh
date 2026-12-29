@@ -344,12 +344,12 @@ test -z "$(docker ps -aq --filter name='^/hcm-local-hermes$' --filter name='^/hc
 test -z "$(docker network ls --quiet --filter name='^hcm-cloud$')"
 browser_test --expect-unavailable
 owner_state="$(getent passwd "$owner" | cut -d: -f6)/.local/state/hermes-config-manager"
-printf 'REINSTALL\n' | SUDO_UID=$(id -u "$owner") script -qefc "/usr/bin/python3 -I '$candidate' reinstall '$owner_state'" /dev/null
+printf '1\n' | SUDO_UID=$(id -u "$owner") script -qefc "/usr/bin/python3 -I '$candidate' reinstall '$owner_state'" /dev/null
 test ! -e "$protected/retained.json"
 # Retry the same reviewed operation after data and service files were installed
 # but activation or the UI's final result was interrupted.
 systemctl stop "$unit"
-printf 'REINSTALL\n' | SUDO_UID=$(id -u "$owner") script -qefc "/usr/bin/python3 -I '$candidate' reinstall '$owner_state'" /dev/null
+printf '1\n' | SUDO_UID=$(id -u "$owner") script -qefc "/usr/bin/python3 -I '$candidate' reinstall '$owner_state'" /dev/null
 browser_test --verify "$fixture/created"
 echo "PASS interrupted managed removal and reinstall preserved the original stored bytes and backups"
 if [ "${HCM_TEST_DESKTOP_WSLG:-}" = 1 ]; then
