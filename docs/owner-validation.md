@@ -8,6 +8,20 @@ Use the keyboard at wide and narrow widths. Check update warnings, progress, lau
 
 ## Agent version changes and package reuse
 
+### Backup and recovery checks
+
+The development ZIP from `8d297a2762a7804e2bf25e28557a2882ebfba4d0` has SHA-256 `764b5a263b94d62d8a18ba581573f90f20181769ab748f69c57f18afe3a07168`. These automated checks used synthetic data. Each installed job logged the ZIP digest before extracting it.
+
+| Date / check | Host | Result | Observations |
+| --- | --- | --- | --- |
+| 30 Dec 2026 · Clean launch | Ubuntu 24.04 container, amd64 | PASS | An ordinary user launched each layout from a clean extraction. Both served the expected page and an authenticated overview. |
+| 30 Dec 2026 · [restore-reinstall](https://github.com/alexchwong/hermes-container-manager/actions/runs/52615520495/job/162817563839), [deletion-recovery](https://github.com/alexchwong/hermes-container-manager/actions/runs/52615520495/job/162817563986), [service-maintenance](https://github.com/alexchwong/hermes-container-manager/actions/runs/52615520495/job/162817563907) | Ubuntu 24.04, classic Docker, amd64 | PASS | Clean restore pulled once. Resume and reinstall with reuse pulled no images. Damaged or foreign archives were refused. A failed backup left both homes intact. |
+| 30 Dec 2026 · [restore-reinstall](https://github.com/alexchwong/hermes-container-manager/actions/runs/52615520495/job/162817564108), [deletion-recovery](https://github.com/alexchwong/hermes-container-manager/actions/runs/52615520495/job/162817563797), [service-maintenance](https://github.com/alexchwong/hermes-container-manager/actions/runs/52615520495/job/162817563686) | Windows Server 2025, Ubuntu 24.04 WSL2, containerd, amd64 | PASS | Clean restore pulled once. Resume and reinstall with reuse pulled no images. Damaged or foreign archives were refused. A failed backup left both homes intact. |
+
+On both hosts, interrupted removal resumed only the recorded work. Reviewed service repair verified the stores after an interrupted update. Local tests simulated Docker refusals and checked the terminal prompt in both removal paths. Owner acceptance of the exact release ZIP remains pending.
+
+### Earlier lifecycle checks
+
 The development ZIP from `76d5bbfece8236b4b78b83a148eae0e25bda9071` has SHA-256 `c78304ab8ec55b88991dee2d4b90c0f4b64539dd813ec2546ff9f6b2387c8568`. Both layouts launched from a clean extraction as an ordinary Ubuntu user and returned an authenticated overview. [Installed checks](https://github.com/alexchwong/hermes-container-manager/actions/runs/52536037070) passed on Ubuntu with classic Docker and WSL2 with containerd, both on amd64. Both hosts retained the upgraded Agent through purge and fresh reinstall with zero image pulls. Clean portable restore pulled once and resumed without another pull.
 
 The [separate lifecycle run](https://github.com/alexchwong/hermes-container-manager/actions/runs/52595544878) used the same development ZIP. The results below cover automated checks with synthetic data and providers.
