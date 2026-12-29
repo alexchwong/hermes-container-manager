@@ -210,7 +210,9 @@ def windows_helper(*, start=False):
 
 
 def operation_error(error):
-    if isinstance(error, ValueError):
+    from hcm.desktop_client import DesktopBusy
+
+    if isinstance(error, (DesktopBusy, ValueError)):
         return str(error)
     if isinstance(error, PermissionError):
         return "Access denied. Check ownership and permissions with the installation owner, then rescan."
@@ -410,11 +412,14 @@ def workflow_plan(server, operation, nonce):
             return pause("Review the service upgrade before continuing setup.")
         steps.append(managed_plan(state, nonce, "update", status["reference"]))
     if setup and desktop["status"] in {"unverified", "damaged"}:
+        if desktop["status"] == "unverified":
+            return pause("Review Desktop receipt recovery in Managed Hermes before continuing setup.")
         return pause("Check the Linux Desktop release and review the available repair or update.")
     if setup and desktop["status"] == "absent":
         release = versions.linux_desktop_release()
         parts["desktop"].update(eligible=True, available=release["version"])
         steps.append({"kind": "desktop", "installedPackage": desktop, "release": release,
+                      "packageReuse": desktop_client.desktop_package_expectation(state, release),
                       "effect": "Verify the official Linux Desktop and keep the previous package."})
     if not steps:
         result["stage"] = "complete"
@@ -1136,14 +1141,32 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("The package review expired or changed. Review the unused packages again.")
                     self.reply(200, clean_desktop_cache(state, approved[1]))
             elif self.path in ("/api/desktop/plan", "/api/desktop/apply"):
-                from hcm.desktop_client import check_install_receipt, install_package, installed_package_evidence
+                from hcm.desktop_client import (DESKTOP_RECOVERY_EFFECT, check_install_receipt,
+                    desktop_package_expectation, desktop_removal_target, install_package, installed_package_evidence,
+                    malformed_desktop_target)
+                from hcm.privilege import retained_status
+
                 state = self.server.workspace.state
-                if self.path.endswith("/plan"):
+                if retained_status(state) == "removing":
+                    raise ValueError("Finish the reviewed uninstall before changing Desktop.")
+                if self.path.endswith("/plan") and request == {"operation": "recover"}:
+                    target = desktop_removal_target(state)
+                    if not malformed_desktop_target(target):
+                        raise ValueError("No safely recoverable Desktop receipt was found. Check the private package directory.")
+                    plan = {"operation": "recover", "desktopTarget": target, "effect": DESKTOP_RECOVERY_EFFECT,
+                            "installedPackage": installed_package_evidence(state)}
+                    code = secrets.token_urlsafe(32)
+                    self.server.plans.clear()
+                    self.server.plans["desktop"] = (code, plan)
+                    self.reply(200, {"code": code, **plan})
+                elif self.path.endswith("/plan"):
                     source = request.get("source")
                     if request.keys() - {"source", "operation"} or (source and (not isinstance(source, str) or
                             len(source) > 4096 or not Path(source).is_absolute())):
                         raise ValueError("Supply an absolute path to a matching official AppImage, or leave it empty to download.")
                     desktop = installed_package_evidence(state)
+                    if desktop["status"] == "unverified":
+                        raise ValueError("Review Desktop receipt recovery before installing or repairing the official package.")
                     repair = request.get("operation") == "repair"
                     try:
                         release = (versions.linux_desktop_repair_release(desktop["version"]) if repair
@@ -1171,6 +1194,7 @@ class Handler(BaseHTTPRequestHandler):
                             "operation": operation, "comparison": comparison, "installedPackage": desktop,
                             "installedVersion": desktop["version"], "sha512": release["sha512"],
                             "url": release["url"], "settings": [f"{release['architecture']} · {release['size']:,} bytes"],
+                            "packageReuse": desktop_package_expectation(state, release, source=source),
                             "effect": effect + " Keep the previous package and both Hermes environments."}
                     code = code_for(plan)
                     self.server.plans.clear()

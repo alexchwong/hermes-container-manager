@@ -538,7 +538,7 @@ def combined_backup_plan(state, nonce, reference, deadline):
 def managed_plan(state, nonce, operation="install", reference=None, environment=None, profiles=None,
                  profile=None, keys=None, backup=None, *, model=None, generation=None, model_vendor=None, mode=None, choice=None,
                  assignments=None, review_until=None, setup=None, agent=None):
-    from hcm.managed_runtime import IMAGE, VOLUMES
+    from hcm.managed_runtime import VOLUMES
     from hcm.managed_service import AGENT_OPERATIONS, CODE, DATA_OPERATIONS, MODULES, SERVICE
 
     if operation in AGENT_OPERATIONS or operation == "agent-recover":
@@ -583,7 +583,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
                 "kind": "managed", "operation": operation, "nonce": nonce, "reference": reference,
                 "target": "Agent " + target, "agent": agent, "reviewUntil": review_until,
                 "settings": ["Installed Agent " + switch["version"], "Reviewed Agent " + target, "Cloud and Local stay stopped."],
-                "warnings": ["The selected Agent may be unable to open newer work. Restoring older data requires separate approval."]}
+                "warnings": ["Current data stays. The selected Agent may be unable to open newer work. Restoring older data requires separate approval."]}
 
     if agent is not None:
         raise ValueError("A reviewed release applies to an Agent upgrade.")
@@ -644,8 +644,13 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         effect = {"portable-inspect": "Check the selected portable ZIP without replacing any data.",
                   "portable-restore": "Inspect a trusted portable ZIP before replacing both homes and stores.",
                   "portable-recover": "Review the interrupted portable operation and verify its recovery."}[operation]
+        runtime = {
+            "portable-inspect": "Check contents with the destination Agent before restoring.",
+            "portable-restore": "Use the recorded Agent, or review the official Agent in the terminal for a clean destination.",
+            "portable-recover": "Resume with the Agent recorded for this restore.",
+        }[operation]
         return {**with_sudo([args], effect), "kind": "managed", "operation": operation,
-                "nonce": nonce, "target": "Portable restore", "backup": backup, "settings": [IMAGE, backup or "Private terminal"],
+                "nonce": nonce, "target": "Portable restore", "backup": backup, "settings": [runtime, backup or "Private terminal"],
                 "warnings": ["Unencrypted ZIP. Review private contents, replacements and sign-in requirements."]}
 
     if operation in {"portable-create", "portable-export"}:
@@ -658,13 +663,13 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         effect = ("Copy the reviewed ZIP to a new owner file selected privately in the terminal." if exporting
                   else "Stop managed sessions and the Library copier to back up both homes, Library and Safe. Gateways stay stopped.")
         return {**with_sudo([args], effect), "kind": "managed", "operation": operation, "backup": backup,
-                "nonce": nonce, "target": "Portable backup", "settings": [IMAGE],
+                "nonce": nonce, "target": "Portable backup", "settings": ["Verify the portable backup with the recorded Agent."],
                 "warnings": ["Unencrypted ZIP. Files and chats may contain secrets. Review privately before continuing."]}
 
     if mode is not None or choice is not None or operation in {"inspect-cloud", "inspect-storage", "inspect-recovery", "recover-update", "uninstall-update"}:
         return lifecycle_plan(state, nonce, operation, reference, mode, choice)
     if operation in {"remove-managed", "resume-removal", "reinstall", "recover-transaction"}:
-        from hcm.desktop_client import desktop_removal_target
+        from hcm.desktop_client import DESKTOP_RECOVERY_EFFECT, desktop_removal_target, malformed_desktop_target
 
         removal = operation in {"remove-managed", "resume-removal"}
         installed = CODE / "hcm/managed_service.py"
@@ -685,7 +690,8 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         }
         return {**with_sudo([action], effects[operation]), "kind": "managed", "operation": operation,
                 "reference": reference, "nonce": nonce, "target": "Managed Hermes", "desktopTarget": target,
-                "warnings": [STARTUP_NOTICE] if removal else [],
+                "warnings": ([STARTUP_NOTICE] + ([DESKTOP_RECOVERY_EFFECT] if malformed_desktop_target(target) else []))
+                if removal else [],
                 "settings": [*VOLUMES.values(), "Existing independent applications, Docker and models stay in place."]}
 
     if operation in {"helper-pair", "helper-unpair"}:
@@ -886,9 +892,13 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
             action.extend(["--reference", setup["reference"]])
         if setup["mode"] == "fresh":
             from hcm import agent_release
+            from hcm.managed_runtime import ManagedDocker
+            from hcm.managed_service import agent_image_expectation
+
             candidate = agent_release.identity(setup.get("agent"))
             action.extend(["--agent", json.dumps(candidate, sort_keys=True, separators=(",", ":"))])
-            image_settings = ["Hermes Agent " + candidate["version"], "Image " + candidate["image"]]
+            image_settings = ["Hermes Agent " + candidate["version"], "Image " + candidate["image"],
+                              agent_image_expectation(ManagedDocker(os.getuid(), "0" * 32, identity=candidate))]
     effect = "Prepare the protected Cloud and Local containers, persistent stores and owner file service."
     return {
         **with_sudo([action], effect), **({"setup": setup} if setup else {}),
@@ -908,8 +918,7 @@ DELETE_WARNING = ("Both Hermes environments, their settings, profiles, chats, fi
 
 def lifecycle_plan(state, nonce, operation, reference, mode, choice):
     """Plan uninstall, reinstall and update recovery. No field has a destructive default."""
-    from hcm.desktop_client import desktop_removal_target
-    from hcm.managed_runtime import IMAGE
+    from hcm.desktop_client import DESKTOP_RECOVERY_EFFECT, desktop_removal_target, malformed_desktop_target
     from hcm.managed_service import CODE
 
     package = Path(__file__).resolve().with_name("managed_service.py")
@@ -973,6 +982,8 @@ def lifecycle_plan(state, nonce, operation, reference, mode, choice):
             effect = "Save both homes in a private ZIP, verify it, then uninstall both Hermes environments."
             warnings = ["The ZIP includes saved credentials. It is private but not encrypted."]
         warnings.append(STARTUP_NOTICE)
+        if malformed_desktop_target(target):
+            warnings.append(DESKTOP_RECOVERY_EFFECT)
     return {**with_sudo([["/usr/bin/python3", "-I", *arguments]], effect), "kind": "managed", "operation": operation,
             "reference": reference, "nonce": nonce, "target": "Managed Hermes", "removalMode": mode, "choice": choice,
             "desktopTarget": target, "settings": settings, "warnings": warnings}
@@ -1641,10 +1652,10 @@ def run(state, code):
                 from hcm.desktop_client import retire_desktop
                 try:
                     retire_desktop(state, plan["desktopTarget"])
-                except OSError:
+                except (OSError, ValueError):
                     result["failure"] = "client-retirement"
                     raise ValueError("Both environments were removed, but Desktop cleanup is incomplete. Close managed Desktop, "
-                                     "check permissions on the user applications directory, then resume the uninstall.") from None
+                                     "then review the remaining receipt and resume the uninstall.") from None
                 if plan.get("removalMode") == "keep":
                     receipt = re.search(r"(?:^|\n)HCM-KEPT:([a-f0-9]{64})\n?\Z", process.stdout or "")
                     if receipt:

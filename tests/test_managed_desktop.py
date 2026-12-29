@@ -2,11 +2,13 @@
 import base64
 from contextlib import nullcontext
 import hashlib
+import io
 import json
 import os
 import socket
 import stat
 import unittest
+from urllib.parse import urlsplit
 from pathlib import Path
 import tempfile
 from threading import Thread
@@ -53,6 +55,88 @@ class DesktopEnvironmentTest(unittest.TestCase):
         self.assertEqual(cached.read_bytes(), data)
         unpack.assert_called_once()
         connection.assert_not_called()
+
+    def test_retired_cache_and_busy_roles_use_the_same_safe_install_entry(self):
+        from hcm import desktop_client as client
+
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, XDG_DATA_HOME=str(state / "data")))
+        data = b"verified package"
+        arch = {"x86_64": "x86_64", "aarch64": "arm64"}[os.uname().machine]
+        url = f"https://{client.HERMES_ASSETS}/releases/tag/v1.2.3/HermesBundled-1.2.3-linux-{arch}.AppImage"
+        release = dict(version="1.2.3", architecture=arch, size=len(data), url=url,
+                       sha512=base64.b64encode(hashlib.sha512(data).digest()).decode())
+        retired = state / ("retired-desktop-" + "a" * 32)
+        retired.mkdir(mode=0o700)
+        cached = retired / client.package_name(release)
+        cached.write_bytes(data)
+        outcome = state / "outcome.json"
+        plan = {"release": release, "installedPackage": client.installed_package_evidence(state)}
+        with (patch.object(client, "BWRAP", "/bin/true"),
+              patch.object(client, "linux_desktop_release", return_value=release) as feed,
+              patch.object(client, "unpack", return_value=state / "bundle") as unpack,
+              patch.object(client, "HTTPSConnection") as transfer):
+            for role in ("local", "cloud"):
+                with self.subTest(role=role), client.desktop_lock(state, role):
+                    client.install_package(state, plan, outcome)
+                    result = json.loads(outcome.read_text())
+                    self.assertEqual(result["status"], "failed")
+                    self.assertIn("Close managed Desktop", result["message"])
+                    feed.assert_not_called()
+                    transfer.assert_not_called()
+                    unpack.assert_not_called()
+            directory = state / "desktop-packages"
+            directory.mkdir(mode=0o700)
+            invalid = directory / cached.name
+            invalid.write_bytes(b"x" * len(data))
+            client.install_package(state, plan, outcome)
+            self.assertEqual(json.loads(outcome.read_text())["status"], "verified")
+            self.assertEqual(invalid.read_bytes(), data)
+            transfer.assert_not_called()
+            unpack.assert_called_once()
+
+            client.retire_desktop(state, client.desktop_removal_target(state))
+            invalid.unlink()
+            invalid.symlink_to(cached)
+            client.install_package(state, plan, outcome)
+            self.assertEqual(json.loads(outcome.read_text())["status"], "failed")
+            self.assertTrue(invalid.is_symlink())
+            self.assertEqual(cached.read_bytes(), data)
+            transfer.assert_not_called()
+            unpack.assert_called_once()
+
+            invalid.unlink()
+            cached.unlink()
+            response = io.BytesIO(data)
+            response.status = 200
+            connection = transfer.return_value
+            connection.getresponse.return_value = response
+            client.install_package(state, plan, outcome)
+            self.assertEqual(json.loads(outcome.read_text())["status"], "verified")
+            self.assertEqual(invalid.read_bytes(), data)
+            transfer.assert_called_once_with(client.HERMES_ASSETS, timeout=35)
+            connection.request.assert_called_once_with("GET", urlsplit(release["url"]).path,
+                                                       headers={"User-Agent": "Hermes-Config-Manager"})
+
+    def test_cache_cleanup_can_recheck_after_one_durable_step_fails(self):
+        from hcm import desktop_client as client
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        directory = state / "desktop-packages"
+        directory.mkdir(mode=0o700)
+        for data in (b"one", b"two"):
+            path = directory / (hashlib.sha512(data).hexdigest() + ".AppImage")
+            path.write_bytes(data)
+            path.chmod(0o500)
+        owner_file = directory / "owner.txt"
+        owner_file.write_text("preserved")
+        plan = client.review_desktop_cache(state)
+        with patch.object(client.os, "fsync", side_effect=OSError("fixture disk failure")):
+            partial = client.clean_desktop_cache(state, plan)
+        self.assertEqual(len(partial["removed"]), 1)
+        self.assertEqual(len(partial["kept"]), 1)
+        refreshed = client.review_desktop_cache(state)
+        self.assertEqual(client.clean_desktop_cache(state, refreshed)["removed"], partial["kept"])
+        self.assertEqual(owner_file.read_text(), "preserved")
 
     def test_checkout_and_wslg_entries_follow_managed_desktop(self):
         from hcm import desktop_client as client

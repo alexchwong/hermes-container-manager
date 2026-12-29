@@ -29,6 +29,11 @@ class BackupRejected(ValueError):
         self.code = code
 
 
+class PortableClassifierUnavailable(BackupRejected):
+    """The authorized reader is unavailable, so portable contents remain unchecked."""
+
+
+
 def stale_socket(fd, name, info, home):
     """Accept only quiescent runtime sockets in the exact retained home."""
     if home is None or not stat.S_ISSOCK(info.st_mode) or info.st_nlink != 1:
@@ -1063,10 +1068,16 @@ def inspect_backups(state, usage, boundary, runtimes, volume_keys, units, *, cla
                               "compatible": supported, "dispatch": snapshot_dispatch(path, record["boundary"])})
             elif match and match[1] == "portable":
                 binding = {key: boundary[key] for key in ("owner", "installation")}
-                with checked_portable(state, match[2], binding, classify=classify) as (_, record, _, _):
+                try:
+                    with checked_portable(state, match[2], binding, classify=classify) as (_, record, _, _):
+                        category = "portable"
+                        items.append({"id": match[2], "kind": category, "created": record["created"],
+                                      "compatible": True, "size": record["size"], "digest": record["digest"]})
+                except PortableClassifierUnavailable:
                     category = "portable"
-                    items.append({"id": match[2], "kind": category, "created": record["created"],
-                                  "compatible": True, "size": record["size"], "digest": record["digest"]})
+                    usage.incomplete.add("portable")
+                    items.append({"id": match[2], "kind": category, "compatible": None,
+                                  "verification": "unchecked", "size": path.lstat().st_size})
             elif match:
                 purpose = "update" if match[1] == "update" else "uninstall"
                 target = {"id": match[2], "name": name, "purpose": purpose}

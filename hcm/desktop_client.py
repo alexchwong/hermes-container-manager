@@ -1,6 +1,7 @@
 """Launch the native Linux client with only its selected gateway reachable."""
 import argparse
 import base64
+import errno
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -25,7 +26,7 @@ from hcm.confinement import private_text
 from hcm.managed_desktop import LOCAL_OPERATIONS, LOCAL_PROTOCOL, LOCAL_TEST_FAILURES, LOCAL_TEST_TIMEOUT, SOCKET, LocalTestFailed, line, reply, transfer
 from hcm.managed_files import owner_token, peer
 from hcm.privilege import progress, transfer_progress, write_record
-from hcm.publication import descriptor, signature
+from hcm.publication import atomic_rename, descriptor, signature
 from hcm.services import managed_desktop_environment
 from hcm.versions import HERMES_ASSETS, RELEASE, linux_desktop_release, linux_desktop_repair_release
 from hcm.workspace import private_directory
@@ -212,18 +213,55 @@ def package_directory(path):
         yield directory
 
 
+@contextmanager
+def open_cached_package(directory, filename):
+    with package_directory(directory) as parent:
+        try:
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise ValueError("Review the linked file in the private Desktop package directory.") from None
+            raise
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise ValueError("Review the unsafe file in the private Desktop package directory.")
+            yield source, info
+            if signature(os.fstat(fd)) != signature(info):
+                raise ValueError("The cached Desktop file changed during verification. Review the package again.")
+
+
+def package_locations(state):
+    yield state / "desktop-packages"
+    for path in sorted(state.glob("retired-desktop-*")):
+        if re.fullmatch(r"retired-desktop-[0-9a-f]{32,64}", path.name):
+            yield path
+
+
+def desktop_package_expectation(state, release, *, source=None):
+    if source:
+        return "HCM will verify the selected local AppImage before use."
+    name = package_name(release)
+    try:
+        for path in package_locations(state):
+            try:
+                with open_cached_package(path, name) as (package, info):
+                    matched = (info.st_size == release["size"]
+                               and hashlib.file_digest(package, "sha512").hexdigest() + ".AppImage" == name)
+                if matched:
+                    return "The matching verified Desktop package is expected to be reused."
+            except FileNotFoundError:
+                continue
+    except (OSError, ValueError):
+        return "Local Desktop package reuse is unverified. HCM will check it before continuing."
+    return "No verified matching Desktop package was found. Expect a download from the official feed."
+
+
 def stage_cached_package(directory, filename, staged, release, record):
     try:
-        with package_directory(directory) as parent:
-            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            with os.fdopen(fd, "rb") as source:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-                    raise ValueError("Review the unsafe file in the private Desktop package directory.")
-                verify_package_bytes(source, staged, release, record, "Reusing verified Desktop package")
-                if signature(os.fstat(fd)) != signature(info):
-                    raise ValueError("The cached Desktop file changed during verification. Review the package again.")
-                return True
+        with open_cached_package(directory, filename) as (source, _):
+            verify_package_bytes(source, staged, release, record, "Reusing verified Desktop package")
+        return True
     except FileNotFoundError:
         return False
     except DesktopBytesMismatch:
@@ -232,8 +270,13 @@ def stage_cached_package(directory, filename, staged, release, record):
 
 
 def install_package(state, plan, record):
-    release = plan["release"]
     try:
+        if plan.get("operation") == "recover":
+            retire_desktop(state, plan["desktopTarget"])
+            write_record(record, {"status": "verified",
+                                  "message": "The unverified Desktop receipt was set aside. Review a new Desktop installation."})
+            return
+        release = plan["release"]
         with locked_packages(state):
             verified = (linux_desktop_repair_release(plan["installedVersion"]) if plan.get("operation") == "repair"
                         else linux_desktop_release())
@@ -247,17 +290,16 @@ def install_package(state, plan, record):
                 original = os.fstat(parent)
                 directory_id = [original.st_dev, original.st_ino]
                 target = desktop_receipt(parent)
+                if target is not None and target[-1] is None:
+                    raise ValueError("Review Desktop receipt recovery before installing the official package.")
             filename = package_name(release)
             with tempfile.TemporaryDirectory(prefix="stage-", dir=directory) as temporary:
                 staged = Path(temporary) / "Hermes.AppImage"
                 progress(record, "Preparing the Desktop package…")
                 if plan.get("source"):
                     stage_application(Path(plan["source"]), staged, release, record)
-                elif not stage_cached_package(directory, filename, staged, release, record) and not any(
-                    stage_cached_package(path, filename, staged, release, record)
-                    for path in sorted(state.glob("retired-desktop-*"))
-                    if re.fullmatch(r"retired-desktop-[0-9a-f]{32,64}", path.name)
-                ):
+                elif not any(stage_cached_package(path, filename, staged, release, record)
+                             for path in package_locations(state)):
                     connection = HTTPSConnection(HERMES_ASSETS, timeout=35)
                     try:
                         connection.request("GET", urlsplit(release["url"]).path,
@@ -284,7 +326,7 @@ def install_package(state, plan, record):
                 register_desktop_entries()
                 cache_mark(state, bundle, release)
             write_record(record, {"status": "verified", "message": "Official Desktop installed. Open Agents to connect it to a managed gateway."})
-    except ValueError as error:
+    except (DesktopBusy, ValueError) as error:
         write_record(record, {"status": "failed", "message": str(error)})
     except (OSError, HTTPException, subprocess.SubprocessError):
         write_record(record, {"status": "failed",
@@ -336,11 +378,15 @@ def desktop_lock(state, role):
             yield True
 
 
+class DesktopBusy(PermissionError):
+    """A managed Desktop session or package operation holds a role lock."""
+
+
 @contextmanager
 def locked_packages(state):
     with desktop_lock(state, "local") as local, desktop_lock(state, "cloud") as cloud:
         if not (local and cloud):
-            raise PermissionError("Close managed Desktop and finish any package operation before retrying.")
+            raise DesktopBusy("Close managed Desktop and finish any package operation before retrying.")
         yield
 
 
@@ -436,15 +482,30 @@ def desktop_receipt(directory):
         with descriptor("current.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, directory) as receipt:
             info = os.fstat(receipt)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
-                    or not 0 < info.st_size <= 16384 or info.st_mode & 0o077):
+                    or info.st_size > 16384 or info.st_mode & 0o077):
                 raise ValueError("Review the unsafe Desktop receipt before making changes.")
             data = os.read(receipt, info.st_size + 1)
             if len(data) != info.st_size or signature(os.fstat(receipt)) != signature(info):
                 raise ValueError("The Desktop receipt changed. Review it before making changes.")
-            name = package_name(json.loads(data))
+            try:
+                name = package_name(json.loads(data))
+            except (ValueError, TypeError, KeyError, RecursionError):
+                name = None
             return [*signature(info), hashlib.sha256(data).hexdigest(), name]
     except FileNotFoundError:
         return None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError("Review the linked Desktop receipt before making changes.") from None
+        raise
+
+
+def malformed_desktop_target(target):
+    return target is not None and target[2][-1] is None
+
+
+DESKTOP_RECOVERY_EFFECT = ("Preserve the unverified Desktop receipt in the private package directory and remove its launch entries. "
+                           "Keep the AppImages and both Hermes environments. Review installation separately.")
 
 
 def desktop_target(directory):
@@ -477,13 +538,20 @@ def retire_desktop(state, target):
             if target is not None:
                 if desktop_target(parent) != target:
                     raise PermissionError("The Desktop receipt changed. Review the remaining items before retrying.")
-                os.unlink("current.json", dir_fd=parent)
+                if malformed_desktop_target(target):
+                    # Rename the original bytes within the already verified private directory.
+                    atomic_rename("current.json", "unverified-receipt-" + secrets.token_hex(16) + ".json",
+                                  parent, parent, 1)  # RENAME_NOREPLACE
+                else:
+                    os.unlink("current.json", dir_fd=parent)
                 os.fsync(parent)
 
 
 def desktop_cache_inventory(directory):
     info = os.fstat(directory)
     receipt = desktop_receipt(directory)
+    if receipt is not None and receipt[-1] is None:
+        raise ValueError("Review Desktop receipt recovery before removing unused packages.")
     entries = []
     for name in sorted(os.listdir(directory)):
         if not re.fullmatch("[a-f0-9]{128}\\.AppImage", name):

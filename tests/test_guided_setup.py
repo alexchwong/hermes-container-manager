@@ -1,4 +1,5 @@
 """Disposable interrupted installs with real locking and simulated private effects."""
+import io
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from hcm import agent_release, inventory, managed_runtime as docker, managed_service as service, protected_engine
@@ -49,8 +51,6 @@ class SetupTest(unittest.TestCase):
 
         self.enterContext(patch.object(Path, "lstat", ownership))
         self.writes = self.enterContext(patch.object(service, "publish_file", side_effect=publish))
-        self.enterContext(patch.object(service.managed_guard, "durable_record",
-                                       side_effect=lambda path, record: path.write_text(json.dumps(record))))
         self.enable = self.enterContext(patch.object(service, "enable_protected_service"))
         self.enterContext(patch.object(docker, "verify_daemon", return_value=root))
         self.image_present = True
@@ -155,6 +155,108 @@ class SetupTest(unittest.TestCase):
             boundary.write_text(json.dumps({k: v for k, v in record.items() if k != "agent"}))
             with self.assertRaisesRegex(PermissionError, "missing the Agent identity"):
                 service.runtime_for(config)
+
+    def portable_source(self, runtime=None):
+        backup = service.managed_backup
+        with tempfile.TemporaryDirectory() as fixture:
+            roots = {source: Path(fixture) / source for source in backup.PORTABLE_SOURCES}
+            for path in roots.values():
+                path.mkdir()
+            (roots["cloud-home"] / "note").write_bytes(b"test")
+            manifest, _ = backup.portable_plan(
+                roots, {"cloud": ["default"], "local": ["default"]}, {"safe": {}, "library": {}},
+                classify=lambda paths: [False] * len(paths), runtime=runtime)
+            packed = io.BytesIO()
+            with zipfile.ZipFile(packed, "w") as archive:
+                archive.writestr("manifest.json", json.dumps(manifest))
+                archive.writestr("cloud-home/00000001", b"test")
+            return packed.getvalue()
+
+    def test_clean_restore_classifies_and_installs_only_the_reviewed_image(self):
+        agent = agent_candidate()
+        source = agent["image"].replace("c" * 64, "b" * 64)
+        image = {"Id": agent["configDigest"], "Os": "linux", "Architecture": agent["platform"].split("/")[1],
+                 "RepoDigests": [agent["image"]], "RootFS": {"Layers": ["layer"]}}
+        cold = False
+
+        def engine(*args, **kwargs):
+            nonlocal cold
+            if args[:2] == ("image", "pull"):
+                self.assertEqual(args[2], agent["image"])
+                cold = False
+            if args[0] == "run":
+                self.assertIn(agent["image"], args)
+                return b"[false]"
+            return b""
+
+        def inspect_image(kind, name):
+            self.assertEqual((kind, name), ("image", agent["image"]))
+            if cold:
+                raise docker.ImageMissing("Fixture image absent")
+            return image
+
+        with (patch.object(agent_release, "discover", return_value=agent) as discover,
+              patch.object(docker, "inspect", side_effect=inspect_image),
+              patch.object(service, "choose_private", return_value=True) as approve,
+              patch.object(service, "review_portable", return_value=True) as restore,
+              patch.object(service, "run_portable_handoff", side_effect=InterruptedError)):
+            self.engine.side_effect = engine
+            # Refuse format 1 before recording the restore, then prepare format 3 on a cold store.
+            packed = self.portable_source()
+            restore.return_value = False
+            with self.assertRaisesRegex(PermissionError, "Cancelled"):
+                service.restore_input(self.state, io.BytesIO(packed), len(packed))
+            self.assertFalse(service.CONFIG.exists())
+            self.assertFalse((service.STATE / service.DATA_JOURNAL).exists())
+            self.assertFalse(any(call.args[:2] == ("image", "pull") for call in self.engine.call_args_list))
+            self.assertIn("1.2.3", approve.call_args.args[1][0])
+
+            packed = self.portable_source(source)
+            cold = True
+            restore.return_value = True
+            with patch.object(service, "install", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    service.restore_input(self.state, io.BytesIO(packed), len(packed))
+            self.assertFalse(service.CONFIG.exists())
+            self.assertEqual(json.loads((service.STATE / service.DATA_JOURNAL).read_text())["phase"], "preparing")
+            discover.side_effect = AssertionError("Resume uses the protected receipt")
+            self.snapshot.return_value = {"owner": os.getuid(), "image": image["Id"], "agent": agent}
+            self.snapshot.side_effect = lambda *_: {
+                **self.snapshot.return_value, "installation": json.loads(service.CONFIG.read_text())["installation"]}
+            with self.assertRaises(InterruptedError):
+                service.restore_input(self.state, io.BytesIO(packed), len(packed))
+            self.assertEqual(json.loads(service.CONFIG.read_text())["agent"], agent)
+            journal = service.STATE / service.DATA_JOURNAL
+            record = json.loads(journal.read_text())
+            self.assertEqual(record["phase"], "prepared")
+            self.assertEqual(record["agent"], agent)
+            self.assertEqual(sum(call.args[:2] == ("image", "pull") for call in self.engine.call_args_list), 1)
+
+            discover.reset_mock()
+            approve.reset_mock()
+            restore.reset_mock()
+            with self.assertRaises(InterruptedError):
+                service.restore_input(self.state, io.BytesIO(packed), len(packed))
+            with self.assertRaises(protected_engine.EngineRefused):
+                other = self.portable_source()
+                service.restore_input(self.state, io.BytesIO(other), len(other))
+            discover.assert_not_called()
+            approve.assert_not_called()
+            restore.assert_not_called()
+            self.enable.assert_not_called()
+
+    def test_clean_restore_refuses_a_changed_release_even_on_a_local_hit(self):
+        packed = self.portable_source()
+        agent = agent_candidate()
+        image = {"Id": agent["configDigest"], "Os": "linux", "Architecture": agent["platform"].split("/")[1],
+                 "RepoDigests": [agent["image"]], "RootFS": {"Layers": ["layer"]}}
+        with (patch.object(agent_release, "discover", side_effect=[agent, {**agent, "releaseId": 43}]),
+              patch.object(service, "choose_private", return_value=True),
+              patch.object(docker, "inspect", return_value=image)):
+            with self.assertRaisesRegex(ValueError, "official Agent release changed"):
+                service.restore_input(self.state, io.BytesIO(packed), len(packed))
+        self.assertTrue(all(call.args[1] == "ls" for call in self.engine.call_args_list))
+        self.writes.assert_not_called()
 
     def check_reviewed_setup_reuses_image(self, store):
         agent = agent_candidate()

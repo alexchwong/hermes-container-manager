@@ -43,6 +43,7 @@ with TemporaryDirectory() as d, sync_playwright() as pw:
 
         alternate = False
         agent_controls = False
+        saved_agent = {"previousVersion": "8.9.0", "previousRelation": "older"}
 
         def intercept(route):
             req = route.request
@@ -103,7 +104,7 @@ with TemporaryDirectory() as d, sync_playwright() as pw:
             if path.startswith("files/status?"):
                 return route.fulfill(json={"reference": "c" * 64, "modelReference": "9" * 64, "migrationImage": "synthetic",
                                            **({"agentSwitch": {"reference": "8" * 64, "version": "9.0.0",
-                                                               "previousVersion": "8.9.0"}} if agent_controls else {}),
+                                                               **saved_agent}} if agent_controls else {}),
                                            "backups": [{"backup": "f" * 32, "reference": "1" * 64, "created": 123456}],
                                            "environments": [
                     {"environment": role, "profiles": ["default", "research"],
@@ -805,6 +806,17 @@ with TemporaryDirectory() as d, sync_playwright() as pw:
             test("Upgrade Agent to 9.1.0", "managed", operation="agent-upgrade", reference="8"*64,
                  agent={"version": "9.1.0"})
             test("Roll back Agent to 8.9.0", "managed", operation="agent-rollback", reference="8"*64)
+            saved_agent.update(previousVersion="9.1.0", previousRelation="newer")
+            p.goto("about:blank")
+            p.goto("http://" + srv.authority + "/#" + srv.token)
+            click("Agents")
+            click("Manage")
+            click("Versions and updates")
+            click("Go to Managed Hermes")
+            p.get_by_role("button", name="Check Agent release").press("Enter")
+            expect(p.get_by_role("button", name="Upgrade Agent to 9.1.0", exact=True)).to_be_visible()
+            expect(p.get_by_text("Current data stays.", exact=False)).to_be_visible()
+            test("Return to saved Agent 9.1.0", "managed", operation="agent-rollback", reference="8"*64)
             print("PASS", len(actions), "action mappings")
         except:
             print("Last action", actions[-1] if actions else None, "errors", errors)

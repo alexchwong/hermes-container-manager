@@ -1,5 +1,5 @@
 """CI tests of the real filesystem exchanges and maintenance review binding."""
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import base64
 import errno
 import hashlib
@@ -44,6 +44,47 @@ class AgentSwitchTest(unittest.TestCase):
             review.assert_not_called()
             with self.assertRaisesRegex(ValueError, "verified newer"):
                 service.change_agent("agent-upgrade", "reviewed", deadline, receipt)
+            stop.assert_not_called()
+        self.assertFalse((directory / service.DATA_JOURNAL).exists())
+
+    def test_switch_preflight_leaves_workloads_and_journal_unchanged(self):
+        from test_guided_setup import agent_candidate
+
+        service = managed_service
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = directory / "owner.json"
+        receipt = agent_candidate()
+        runtime = Mock(owner=1000, installation="a" * 32)
+        owner = {"owner": runtime.owner, "installation": runtime.installation, "key": "fixture", "agent": receipt}
+        config.write_text(json.dumps(owner))
+        observed = {"files": {str(config): hashlib.sha256(config.read_bytes()).hexdigest()}}
+        predecessor = {"owner": base64.b64encode(config.read_bytes()).decode(), "version": receipt["version"],
+                       "boundary": {}, "snapshot": "a" * 32}
+        with (patch.multiple(service, STATE=directory, CONFIG=config, RETAINED=directory / "retained"),
+              patch.object(service.sys.stdin, "isatty", return_value=True),
+              patch.object(service, "owner_runtime", return_value=(owner, runtime)),
+              patch.object(managed_guard, "Guard") as guard,
+              patch.object(service, "agent_switch_reference") as reference,
+              patch.object(service.agent_release, "review", return_value=receipt),
+              patch.object(service, "quiesce") as stop,
+              patch.object(service, "held_controls", return_value=None),
+              patch.object(service, "verify_private_backup"),
+              patch.object(service, "choose_private", return_value=True),
+              patch.object(managed_backup, "tree_bytes", return_value=0),
+              patch.object(managed_backup, "require_space") as space,
+              patch.object(managed_runtime.ManagedDocker, "image", side_effect=managed_runtime.ImageMissing("missing predecessor"))):
+            guard.return_value.expected = observed
+            deadline = int(time.monotonic()) + 45
+            reference.return_value = ("reviewed", "1.0.0", None)
+            space.side_effect = OSError(errno.ENOSPC, "fixture full disk")
+            with self.assertRaises(OSError):
+                service.change_agent("agent-upgrade", "reviewed", deadline, receipt)
+            space.side_effect = None
+            with self.assertRaisesRegex(PermissionError, "verified predecessor"):
+                service.change_agent("agent-rollback", "reviewed", deadline)
+            reference.return_value = ("reviewed", "1.3.0", predecessor)
+            with self.assertRaises(managed_runtime.ImageMissing):
+                service.change_agent("agent-rollback", "reviewed", deadline)
             stop.assert_not_called()
         self.assertFalse((directory / service.DATA_JOURNAL).exists())
 
@@ -130,6 +171,47 @@ class AgentSwitchTest(unittest.TestCase):
             with self.assertRaisesRegex(PermissionError, "boundary changed"):
                 service.finish_agent_switch(record)
         engine.assert_called_once_with("container", "ls", "--all", "--format", "{{.Names}}")
+
+    def test_recovery_refuses_changed_mounts_network_copier_and_generation(self):
+        service = managed_service
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        journal = directory / service.DATA_JOURNAL
+        journal.write_bytes(b"recorded switch")
+        roles = {name: "new-" + name for name in managed_runtime.ROLES}
+        originals = {name: "old-" + name for name in service.AGENT_RESOURCES}
+        for change in ("mount", "network", "copier", "generation"):
+            with self.subTest(change=change):
+                runtime = Mock(owner=1000)
+                runtime.volume_inventory.return_value = {"cloud-home": "data"}
+                record = {"phase": "committed", "transaction": "f" * 32, "originals": originals,
+                          "before": {"image": "old"}, "after": {"image": "new", "roles": roles},
+                          "root": str(directory), "volumes": runtime.volume_inventory.return_value,
+                          "newCopier": "new-copier", "afterOwner": "e30="}
+                if change == "generation":
+                    runtime.volume_inventory.return_value = {"cloud-home": "replacement"}
+
+                def role(name, image, *, name_override=None, **options):
+                    container = options.get("name", name_override)
+                    if name == "cloud" and change in ("mount", "network"):
+                        raise PermissionError("Changed " + change)
+                    return {"Id": roles[name], "Name": "/" + container, "State": {"Running": False}}
+                # Validate the real recovery sequencing with a simulated protected engine.
+                runtime.role.side_effect = lambda role_name, image, *, name: role(role_name, image, name_override=name)
+                runtime.verify_copier.side_effect = PermissionError("Changed copier") if change == "copier" else (
+                    lambda _code, _image, identity, *, name: {
+                        "Id": identity, "Name": "/" + name, "State": {"Running": False}})
+                with (patch.object(service, "STATE", directory),
+                      patch.object(service, "agent_switch_runtime", return_value=runtime),
+                      patch.object(service, "no_volume_writers"),
+                      patch.object(service, "agent_switch_pair") as publish,
+                      patch.object(managed_runtime, "verify_daemon", return_value=directory),
+                      patch.object(managed_runtime, "run_engine", return_value=b"") as engine):
+                    for _ in range(2):
+                        with self.assertRaises(PermissionError):
+                            service.finish_agent_switch(record)
+                        self.assertEqual(journal.read_bytes(), b"recorded switch")
+                    publish.assert_not_called()
+                    self.assertTrue(all(call.args[:2] == ("container", "ls") for call in engine.call_args_list))
 
     def test_current_portable_source_must_name_an_approved_repository(self):
         reference = managed_runtime.IMAGE.split("@")[0] + "@sha256:" + "f"*64
@@ -633,6 +715,47 @@ class ServiceUpdateTest(unittest.TestCase):
             (self.state / "pending-folder.json").touch()
             with self.assertRaises(PermissionError):
                 managed_service.inspect_storage()
+
+    def test_retained_storage_reports_unchecked_portable_without_allowing_deletion(self):
+        service = managed_service
+        runtime = self.runtime
+        volumes = {key: key for key in managed_runtime.VOLUMES}
+        boundary = {"owner": runtime.owner, "installation": runtime.installation, "volumes": volumes}
+        retained = {"mode": "keep", "phase": "kept", "boundary": boundary}
+        runtime.volume_inventory.return_value = {key: {"data": key} for key in volumes}
+        runtime.volume.side_effect = lambda root, key: root / key
+        runtime.stores.return_value = nullcontext({})
+        for key in volumes:
+            (self.state / key).mkdir()
+        self.enterContext(patch.object(service, "verify_kept"))
+        self.enterContext(patch.object(service, "retention_record", return_value=retained))
+        self.enterContext(patch.object(managed_runtime, "verify_daemon", return_value=self.state))
+        managed_guard.durable_record(service.RETAINED, retained)
+        backups = self.state / "backups"
+        backups.mkdir(mode=0o700)
+
+        @contextmanager
+        def read_portable(_, identifier, __, *, classify):
+            classify(["notes.txt"])
+            yield None, {"created": 1, "size": 4, "digest": "a" * 64}, {}, {}
+
+        with patch.object(managed_backup, "checked_portable", side_effect=read_portable):
+            for fault, expected in ((managed_runtime.ImageMissing("absent"), "missing"),
+                                    (managed_runtime.RuntimeRefused("unavailable"), "unverified")):
+                with self.subTest(expected=expected):
+                    runtime.verify_runtime_image.side_effect = fault
+                    report = service.inspect_storage()
+                    self.assertEqual(report["agentImages"][0]["status"], expected)
+                    self.assertIn("delete-retained", report["actions"])
+                    archive = backups / ("portable-20261229T000000Z-" + "a" * 32 + ".zip")
+                    archive.write_bytes(b"test")
+                    report = service.inspect_storage()
+                    self.assertEqual(report["agentImages"][0]["status"], expected)
+                    self.assertEqual(report["backups"][0]["verification"], "unchecked")
+                    self.assertNotIn("delete-retained", report["actions"])
+                    with self.assertRaisesRegex(managed_backup.BackupRejected, "incomplete"):
+                        service.deletion_plan(runtime, self.state, "delete-retained", None)
+                    archive.unlink()
 
     def test_missing_configuration_cannot_hide_survivors_or_scan_failure(self):
         with (patch.object(managed_service, "owner_configuration", side_effect=FileNotFoundError),

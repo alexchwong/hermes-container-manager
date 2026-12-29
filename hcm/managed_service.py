@@ -234,10 +234,15 @@ def install(owner_state, *, reinstall=False, choice=None, reviewed=None, prepari
         if after_purge:
             reviewed = completed_purge_reference()
             reinstall, choice = True, "fresh"
+        clean_preparation = preparing and preparation["origin"] == "clean"
+        if clean_preparation:
+            if agent is not None or managed_backup.identity(owner_state) != preparation["ownerState"]:
+                protected_engine.refuse("recovery-changed")
+            agent = agent_release.identity(preparation.get("agent"))
         try:
             configuration = owner_configuration()
             existing_owner = True
-            if agent is not None:
+            if agent is not None and (not clean_preparation or configuration.get("agent") != agent):
                 protected_engine.refuse("recovery-changed")
         except FileNotFoundError:
             existing_owner = False
@@ -277,6 +282,8 @@ def install(owner_state, *, reinstall=False, choice=None, reviewed=None, prepari
                     protected_engine.refuse("recovery-changed")
             elif reviewed or (os.path.lexists(boundary) and not boundary.is_file()):
                 protected_engine.refuse("recovery-changed")
+        if reinstall:
+            print(agent_image_expectation(runtime), flush=True)
         if kept:
             if not reinstall or choice not in (None, "reuse"):
                 protected_engine.refuse("recovery-changed")
@@ -333,10 +340,13 @@ def install(owner_state, *, reinstall=False, choice=None, reviewed=None, prepari
         root_directory(CODE / "hcm", 0o755)
         try:
             print("Checking the local managed Hermes image.", flush=True)
-            runtime.prepare_image(
-                before_pull=(lambda: agent_release.review(agent)) if agent is not None and not existing_owner else None,
-                show_pull_output=sys.stdout.isatty(),
-            )
+            if clean_preparation:
+                runtime.verify_runtime_image()
+            else:
+                runtime.prepare_image(
+                    before_pull=(lambda: agent_release.review(agent)) if agent is not None and not existing_owner else None,
+                    show_pull_output=sys.stdout.isatty(),
+                )
         except managed_runtime.RuntimeRefused as error:
             raise protected_engine.EngineRefused(protected_engine.FAILURES["docker-pull"], "docker-pull") from error
         root_directory(managed_runtime.POLICY, 0o700)
@@ -1121,11 +1131,41 @@ def archive_runtimes(runtime):
     return {managed_runtime.IMAGE, runtime.image_reference}
 
 
+def agent_image_expectation(runtime):
+    try:
+        runtime.verify_runtime_image()
+    except managed_runtime.ImageMissing:
+        return "Agent image is missing. HCM will download the reviewed image when needed."
+    except (OSError, RuntimeError, ValueError):
+        return "Local Agent image reuse is unverified. HCM will check it before continuing."
+    return "The verified local Agent image is expected to be reused."
+
+
 def portable_classifier(runtime):
     if runtime.identity is None:
         return None
     runtime.verify_runtime_image()
     return lambda paths: managed_runtime.private_path_batch(paths, image=runtime.image_reference)
+
+
+def portable_inventory_classifier(runtime):
+    """Verify the authorized image only if a portable member needs classification."""
+    verified = False
+
+    def classify(paths):
+        nonlocal verified
+        try:
+            if not verified:
+                runtime.verify_runtime_image()
+                verified = True
+            return managed_runtime.private_path_batch(paths, image=runtime.image_reference)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise managed_backup.PortableClassifierUnavailable(
+                "The recorded Agent cannot check portable contents. Review the recorded image before retrying.") from error
+
+    return classify
+
+
 REMOVAL_SCHEMA = 2
 UPDATE_OPERATION = "service-update-restore"
 ACTIVATION = "update-activation.json"
@@ -2146,7 +2186,7 @@ def deletion_plan(runtime, root, scope, selection):
             or managed_runtime.mounts_below(STATE)):
         protected_engine.refuse("recovery-changed")
     inventory = managed_backup.permanent_inventory(STATE, boundary, archive_runtimes(runtime), managed_runtime.VOLUMES,
-                                                    SUPPORTED_UNITS, classify=portable_classifier(runtime))
+                                                    SUPPORTED_UNITS, classify=portable_inventory_classifier(runtime))
     if scope == "delete-backup":
         if selection not in inventory:
             raise PermissionError("Select a verified permanent backup.")
@@ -2439,7 +2479,7 @@ def inspect_storage():
                 usage.scan("inactiveControls" if path / "held" == active_held else "olderGenerations",
                            managed_backup.private_directory(path))
         items = managed_backup.inspect_backups(STATE, usage, boundary, archive_runtimes(runtime), managed_runtime.VOLUMES,
-                                               SUPPORTED_UNITS, classify=portable_classifier(runtime))
+                                               SUPPORTED_UNITS, classify=portable_inventory_classifier(runtime))
         if runtime.volume_inventory(root, keys) != inventory:
             raise PermissionError("Storage changed during inspection. Repeat the scan.")
         actions = []
@@ -2485,7 +2525,7 @@ def agent_storage_images(runtime, boundary, detail):
     return images
 
 
-def verify_absence(owner, root, *, inspecting=False):
+def verify_absence(owner, root, *, inspecting=False, preparing_restore=False):
     """Missing owner metadata alone cannot authorise a new installation."""
     def listing(kind, template, *flags):
         return set(managed_runtime.run_engine(kind, "ls", *flags, "--format", template).decode().splitlines())
@@ -2495,7 +2535,7 @@ def verify_absence(owner, root, *, inspecting=False):
     if os.path.lexists(STATE):
         if STATE.is_symlink():
             protected_engine.refuse("recovery-changed")
-        if any(STATE.iterdir()):
+        if any(path.name != DATA_JOURNAL or not preparing_restore for path in STATE.iterdir()):
             protected_engine.refuse("setup-missing" if inspecting else "recovery-changed")
     conflict = "setup-conflict" if inspecting else "recovery-changed"
     volumes = listing("volume", "{{.Name}}")
@@ -3545,7 +3585,8 @@ def portable_handoff(fd, input_fd, reference):
             or managed_guard.reference(record) != reference):
         protected_engine.refuse("recovery-changed")
     config, runtime = owner_runtime()
-    if config["installation"] != record["installation"]:
+    if (config["installation"] != record["installation"]
+            or record["origin"] == "clean" and config.get("agent") != agent_release.identity(record.get("agent"))):
         protected_engine.refuse("recovery-changed")
     if input_fd is None:
         if record["phase"] not in {"staging", "switching", "reverted", "committed"}:
@@ -3659,28 +3700,76 @@ def restore_input(owner_state, stream, size, *, inspect_only=False, managed=None
         if copy.tell() != size:
             protected_engine.refuse("recovery-changed")
         digest = managed_backup.file_digest(copy.fileno())
-        try:
-            _, source_runtime = owner_runtime()
-        except FileNotFoundError:
-            source_runtime = None
-        classify = portable_classifier(source_runtime) if source_runtime else None
-        manifest, decisions = managed_backup.check_portable(copy, scratch, shutil.disk_usage(scratch).free, classify=classify)
-        if inspect_only:
-            return
         root = managed_runtime.verify_daemon(owner)
+        if inspect_only:
+            try:
+                _, runtime = owner_runtime()
+            except FileNotFoundError:
+                verify_absence(owner, root)
+                agent = agent_release.discover()
+                runtime = managed_runtime.ManagedDocker(owner, secrets.token_hex(16), identity=agent)
+                try:
+                    runtime.verify_runtime_image()
+                except managed_runtime.ImageMissing:
+                    raise PermissionError("Review Restore from ZIP to approve preparation of the official Agent before verifying a backup on this clean installation.") from None
+            managed_backup.check_portable(copy, scratch, shutil.disk_usage(scratch).free, classify=portable_classifier(runtime))
+            return
         root_directory(STATE, 0o700)
         with state_lock() as fd:
+            journal = STATE / DATA_JOURNAL
+            pending = None
+            if os.path.lexists(journal):
+                pending = managed_guard.private_record(journal)
+                verify_portable_lock(fd, pending)
+                if (pending["source"] != digest or pending["phase"] not in {"preparing", "prepared"}
+                        or pending["ownerState"] != managed_backup.identity(owner_state)):
+                    protected_engine.refuse("recovery-changed")
+            clean = pending["origin"] == "clean" if pending else not os.path.lexists(CONFIG)
+            agent = None
+            if clean:
+                if managed or any(os.path.lexists(STATE / name) for name in (
+                        "incident.json", "pending-folder.json", "pending-policy.json", ACTIVATION, CLEANUP, PORTABLE_ENABLE)):
+                    protected_engine.refuse("recovery-changed")
+                if pending:
+                    agent = agent_release.identity(pending.get("agent"))
+                    installation = pending["installation"]
+                    if os.path.lexists(CONFIG):
+                        config, _ = owner_runtime()
+                        if config["installation"] != installation or config.get("agent") != agent:
+                            protected_engine.refuse("recovery-changed")
+                    elif pending["phase"] == "preparing":
+                        verify_absence(owner, root, preparing_restore=True)
+                    else:
+                        protected_engine.refuse("recovery-changed")
+                else:
+                    verify_absence(owner, root)
+                    agent = agent_release.discover()
+                    installation = secrets.token_hex(16)
+                runtime = managed_runtime.ManagedDocker(owner, installation, identity=agent)
+                reuse = agent_image_expectation(runtime)
+                if not pending:
+                    if not choose_private(
+                            "Use the official Agent to check this backup. Data restoration requires separate approval.",
+                            ("Verify backup using Agent " + agent["version"],), ("Image " + agent["image"], reuse)):
+                        raise PermissionError("Cancelled.")
+                    agent_release.review(agent)
+                runtime.prepare_image(before_pull=None if pending else lambda: agent_release.review(agent),
+                                      show_pull_output=sys.stdout.isatty())
+            else:
+                _, runtime = owner_runtime()
+            classify = portable_classifier(runtime)
+            _, decisions = managed_backup.check_portable(copy, scratch, shutil.disk_usage(scratch).free, classify=classify)
             if managed:
-                config, _ = owner_runtime()
-                binding = {k: config[k] for k in ("owner", "installation")}
+                binding = {"owner": runtime.owner, "installation": runtime.installation}
                 with managed_backup.checked_portable(STATE, managed["id"], binding,
                                                     classify=classify) as (_, item, _, _):
                     if item != managed or digest != item["digest"]:
                         protected_engine.refuse("recovery-changed")
-            restore_locked(owner_state, fd, copy, digest, root, owner, disclosure=decisions, size=size)
+            restore_locked(owner_state, fd, copy, digest, root, owner, disclosure=decisions, size=size,
+                           clean_runtime=runtime if clean else None)
 
 
-def restore_locked(owner_state, fd, stream, digest, root, owner, *, disclosure=None, size=0):
+def restore_locked(owner_state, fd, stream, digest, root, owner, *, disclosure=None, size=0, clean_runtime=None):
     if any(os.path.lexists(STATE / name) for name in ("incident.json", "pending-folder.json",
                                                       "pending-policy.json", ACTIVATION, CLEANUP, PORTABLE_ENABLE)):
         protected_engine.refuse("setup-maintenance")
@@ -3688,15 +3777,19 @@ def restore_locked(owner_state, fd, stream, digest, root, owner, *, disclosure=N
     if os.path.lexists(journal):
         record = managed_guard.private_record(journal)
         verify_portable_lock(fd, record)
-        if record["source"] != digest or record["phase"] not in {"preparing", "prepared"}:
+        if (record["source"] != digest or record["phase"] not in {"preparing", "prepared"}
+                or record["ownerState"] != managed_backup.identity(owner_state)):
             protected_engine.refuse("recovery-changed")
     else:
         review = None
         if not os.path.lexists(CONFIG):
-            verify_absence(owner, root)
+            if clean_runtime is None or clean_runtime.identity is None:
+                protected_engine.refuse("recovery-changed")
             origin = "clean"
-            installation = secrets.token_hex(16)
+            installation = clean_runtime.installation
         else:
+            if clean_runtime is not None:
+                protected_engine.refuse("recovery-changed")
             config, runtime = owner_runtime()
             installation = runtime.installation
             if os.path.lexists(RETAINED):
@@ -3720,6 +3813,13 @@ def restore_locked(owner_state, fd, stream, digest, root, owner, *, disclosure=N
                  "Skills and scripts return normally. Review paused schedules in Desktop. Hooks and plugins stay "
                  "inactive. Sign in again and approve Local separately. Unverified Cloud choices can block launch. "
                  "Stop managed work and keep both gateways stopped. Destination: " + origin)
+        target = clean_runtime or runtime
+        if isinstance(target.identity, dict):
+            label += ". Agent " + target.identity["version"] + " (" + target.image_reference + ")."
+        elif origin != "clean":
+            label += ". Use the recorded Agent."
+        if origin in {"kept", "backups-only"}:
+            label += " " + agent_image_expectation(target)
         if not review_portable({"name": "Incoming portable ZIP", "digest": digest, "size": size},
                                disclosure or {}, "Restore backup — replace current data", heading=label):
             raise PermissionError("Cancelled.")
@@ -3731,6 +3831,9 @@ def restore_locked(owner_state, fd, stream, digest, root, owner, *, disclosure=N
                   "transaction": secrets.token_hex(16), "resources": list(managed_runtime.VOLUMES)}
         if origin == "installed":
             record["before"] = guard.expected
+        if origin == "clean":
+            verify_absence(owner, root)
+            record["agent"] = agent_release.review(clean_runtime.identity)
         portable_checkpoint(record, "preparing")
     if record["phase"] == "preparing":
         if record["origin"] == "installed":
@@ -7767,8 +7870,13 @@ def serve():
                 except managed_runtime.RuntimeRefused:
                     pass
             if version is not None and guard.worker is not None:
+                relation = None
+                if all(isinstance(item, str) and agent_release.VERSION.fullmatch(item)
+                       for item in (version, previous_version)):
+                    current, saved = [tuple(map(int, item.split("."))) for item in (version, previous_version)]
+                    relation = "newer" if saved > current else "older" if saved < current else None
                 evidence["agentSwitch"] = {"reference": reference, "version": version,
-                                           "previousVersion": previous_version}
+                                           "previousVersion": previous_version, "previousRelation": relation}
         except (OSError, RuntimeError, ValueError, KeyError):
             pass
         evidence["updateCleanup"] = os.path.lexists(STATE / CLEANUP)

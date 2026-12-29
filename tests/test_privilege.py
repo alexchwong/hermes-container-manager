@@ -607,6 +607,18 @@ class LifecyclePlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.plan("inspect-cloud")
 
+    def test_portable_review_describes_the_authorized_destination(self):
+        for operation, wording in (
+            ("portable-inspect", "destination Agent"),
+            ("portable-restore", "review the official Agent in the terminal"),
+            ("portable-export", "recorded Agent"),
+            ("portable-create", "recorded Agent"),
+        ):
+            with self.subTest(operation=operation):
+                plan = self.plan(operation, reference=None, backup="b" * 32 if operation == "portable-export" else None)
+                self.assertIn(wording, plan["settings"][0])
+                self.assertNotIn("@sha256:", plan["settings"][0])
+
     def test_portable_operations_never_pass_owner_path_to_the_privileged_entry(self):
         import sys
         from hcm.privilege import export_portable
@@ -739,10 +751,17 @@ class LifecyclePlanTest(unittest.TestCase):
         self.assertTrue(saved["recovery"]["clientPending"])
 
         retry = self.plan("resume-removal", mode="backup")
+        receipt = packages / "current.json"
+        saved, _ = run(retry, during=lambda: receipt.write_bytes(b"{"))
+        self.assertEqual((saved["status"], saved["failure"]), ("failed", "client-retirement"))
+        self.assertEqual(receipt.read_bytes(), b"{")
+        retry = self.plan("resume-removal", mode="backup")
+        self.assertTrue(any("Preserve the unverified Desktop receipt" in warning for warning in retry["warnings"]))
         saved, commands = run(retry)
         self.assertEqual(saved["status"], "verified", saved)
         self.assertEqual(commands, retry["actions"])
-        self.assertFalse((packages / "current.json").exists())
+        self.assertFalse(receipt.exists())
+        self.assertEqual([item.read_bytes() for item in packages.glob("unverified-receipt-*.json")], [b"{"])
         self.assertFalse(list(entries.glob("hcm-hermes-*.desktop")))
         self.assertEqual(cached.read_bytes(), data)
         self.assertEqual(privilege.retained_status(self.state), "retained")

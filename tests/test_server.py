@@ -151,6 +151,73 @@ class LocalSessionTest(unittest.TestCase):
                             self.assertEqual(status, 409)
                             self.assertIn("exact-version", reply["error"])
 
+    def test_desktop_receipt_recovery_requires_review_and_preserves_bytes(self):
+        state = self.server.workspace.state
+        directory = state / "desktop-packages"
+        directory.mkdir(mode=0o700)
+        receipt = directory / "current.json"
+        receipt.touch(mode=0o600)
+        release = self.release("1.2.0", b"fixture")
+        for bad in (b"{", b"{}", b""):
+            with self.subTest(bad=bad):
+                receipt.write_bytes(bad)
+                receipt.chmod(0o600)
+                status, _ = self.request("/api/desktop/plan", "POST", {"operation": "install"}, **self.auth())
+                self.assertEqual(status, 409)
+                status, stale = self.request("/api/desktop/plan", "POST", {"operation": "recover"}, **self.auth())
+                self.assertEqual(status, 200)
+                receipt.write_bytes(b"changed")
+                status, _ = self.request("/api/desktop/apply", "POST", {"code": stale["code"]}, **self.auth())
+                self.assertEqual(status, 202)
+                self.server.vendor_job[0].join(2)
+                self.assertEqual(receipt.read_bytes(), b"changed")
+                self.assertEqual(json.loads(self.server.vendor_job[1].read_text())["status"], "failed")
+                receipt.write_bytes(bad)
+                status, valid = self.request("/api/desktop/plan", "POST", {"operation": "recover"}, **self.auth())
+                self.assertEqual(status, 200)
+                self.assertEqual(receipt.read_bytes(), bad)
+                with patch.object(desk, "remove_desktop_entries"):
+                    status, _ = self.request("/api/desktop/apply", "POST", {"code": valid["code"]}, **self.auth())
+                    self.assertEqual(status, 202)
+                    self.server.vendor_job[0].join(2)
+                self.assertEqual(json.loads(self.server.vendor_job[1].read_text())["status"], "verified")
+                self.assertFalse(receipt.exists())
+                self.assertIn(bad, [path.read_bytes() for path in directory.glob("unverified-receipt-*.json")])
+                with patch("hcm.versions.linux_desktop_release", return_value=release):
+                    status, plan = self.request("/api/desktop/plan", "POST", {"operation": "install"}, **self.auth())
+                self.assertEqual(status, 200)
+                self.assertIn("Expect a download", plan["packageReuse"])
+        other = directory / "owner"
+        other.write_bytes(b"leave untouched")
+        receipt.symlink_to(other)
+        status, _ = self.request("/api/desktop/plan", "POST", {"operation": "recover"}, **self.auth())
+        self.assertEqual(status, 409)
+        self.assertEqual(other.read_bytes(), b"leave untouched")
+
+    def test_desktop_review_reports_only_exact_verified_cache_hits(self):
+        state = self.server.workspace.state
+        directory = state / "desktop-packages"
+        directory.mkdir(mode=0o700)
+        release = self.release("1.2.0", b"match")
+        package = directory / desk.package_name(release)
+        with patch("hcm.versions.linux_desktop_release", return_value=release):
+            for payload, message in ((None, "Expect a download"), (b"other", "Expect a download"),
+                                     (b"match", "expected to be reused")):
+                if payload:
+                    package.write_bytes(payload)
+                status, plan = self.request("/api/desktop/plan", "POST", {"operation": "install"}, **self.auth())
+                self.assertEqual(status, 200)
+                self.assertIn(message, plan["packageReuse"])
+            package.unlink()
+            package.symlink_to(state / "other")
+            status, plan = self.request("/api/desktop/plan", "POST", {"operation": "install"}, **self.auth())
+            self.assertEqual(status, 200)
+            self.assertIn("reuse is unverified", plan["packageReuse"])
+            status, plan = self.request("/api/desktop/plan", "POST",
+                                        {"operation": "install", "source": "/fixture/local.AppImage"}, **self.auth())
+            self.assertEqual(status, 200)
+            self.assertIn("selected local AppImage", plan["packageReuse"])
+
     def test_desktop_cleanup_refuses_replaced_entries_and_consumes_review(self):
         state = self.server.workspace.state
         directory = state / "desktop-packages"
@@ -376,8 +443,7 @@ class LocalSessionTest(unittest.TestCase):
     def test_desktop_apply_refuses_changed_installed_receipt(self):
         original = {"status": "installed", "version": "1.9.0", "path": "/fixture/old.AppImage"}
         changed = {"status": "installed", "version": "1.11.0", "path": "/fixture/new.AppImage"}
-        release = {"version": "1.10.0", "sha512": "fixture", "architecture": "x86_64",
-                   "url": "https://example.invalid/fixture", "size": 10}
+        release = self.release("1.10.0", b"test fixture")
         with (patch("hcm.desktop_client.installed_package_evidence", side_effect=[original, changed]),
               patch("hcm.server.versions.linux_desktop_release", return_value=release),
               patch("hcm.desktop_client.install_package") as install):

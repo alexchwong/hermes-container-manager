@@ -491,7 +491,7 @@
   function planDetails(plan, nested = false) {
     const details = [];
     const summary = [];
-    for (const key of ["effect", "exposure", "warning", "warnings", "changes"]) {
+    for (const key of ["effect", "packageReuse", "exposure", "warning", "warnings", "changes"]) {
       const value = plan[key];
       if (typeof value === "string" && value) summary.push(msg(value, key === "effect" ? "info" : "note"));
       if (Array.isArray(value) && value.every(item => typeof item === "string"))
@@ -930,7 +930,7 @@
   }
   function operationPanel(route, plan, setup) {
     const panel = view.querySelector(setup ? ".hc-setup-review" : ".hc-detail");
-    const title = providerPlan(plan) ? "Configuring Cloud provider" : plan.operation === "assign-servers" ? "Changing server access" : { desktop: "Installing Hermes Desktop", docker: "Installing Docker",
+    const title = providerPlan(plan) ? "Configuring Cloud provider" : plan.operation === "assign-servers" ? "Changing server access" : { desktop: plan.operation === "recover" ? "Recovering the Desktop receipt" : "Installing Hermes Desktop", docker: "Installing Docker",
       prerequisite: "Installing prerequisite", "studio-upgrade": "Updating LM Studio",
       "hcm-update": "Updating HCM", ssh: "Setting up SSH" }[route] ||
       (route === "managed" && plan.removalMode ? "Uninstalling managed Hermes" :
@@ -1389,8 +1389,11 @@
           change && managedAgentRelease?.upgradeReference === change.reference && managedAgentRelease.candidate ?
             run("Upgrade Agent to " + managedAgentRelease.latest, "managed",
               {operation: "agent-upgrade", reference: change.reference, agent: managedAgentRelease.candidate}, "update") : "",
-          change?.previousVersion ? run("Roll back Agent to " + change.previousVersion, "managed",
-            {operation: "agent-rollback", reference: change.reference}, "shield") : "",
+          change?.previousVersion ? run(
+            (change.previousRelation === "newer" ? "Return to saved Agent " :
+              change.previousRelation === "older" ? "Roll back Agent to " : "Switch to saved Agent ") + change.previousVersion,
+            "managed", {operation: "agent-rollback", reference: change.reference}, "shield") +
+              desc("Current data stays. A separate restore review is required to replace it.") : "",
           verified ? run("Migrate storage", "managed", {operation: "migrate-storage", reference: observed.reference}, "shield") : "",
           verified && observed.migrationImage ? run("Replace containers, same Agent version", "managed",
             {operation: "migrate-image", reference: observed.reference}, "shield") : "",
@@ -1450,7 +1453,9 @@
         const operation = p.officialRelease?.comparison === "Newer version available" ? "update" :
           data.desktopPackageStatus === "absent" ? "install" : "repair";
         const label = desktopLabel();
-        if (label) menu.push(run(label, "desktop", {operation}, "download"), localAppImageButton());
+        if (data.desktopPackageStatus === "unverified" && !recoveryPending() && data.managedRetained !== "removing")
+          menu.push(run("Recover Desktop receipt", "desktop", {operation: "recover"}, "shield"));
+        else if (label) menu.push(run(label, "desktop", {operation}, "download"), localAppImageButton());
         if (data.desktopCache?.unused && !recoveryPending())
           menu.push(option("Review unused Desktop packages", reviewDesktopCleanup, "remove"));
         if (data.desktopCache?.count)

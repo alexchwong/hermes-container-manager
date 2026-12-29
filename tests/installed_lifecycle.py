@@ -160,7 +160,10 @@ def independent_source(parent, archive):
             assignments[role + "/default"] = {"profile": profiles[role]["default"],
                                                "folder": managed_backup.identity(folder / "default")}
         with archive.open("xb") as output:
-            managed_backup.portable_zip(output, roots, profiles, stores, assignments, parent)
+            # The synthetic fixture supplies its own source policy. The destination
+            # still checks all members with the real reviewed Agent classifier.
+            managed_backup.portable_zip(output, roots, profiles, stores, assignments, parent,
+                                        classify=lambda paths: [False] * len(paths))
 
 
 # Interrupt the child after the third actual rename, before checkpointing it.
@@ -403,8 +406,22 @@ class Lifecycle:
         assert not [name for name in containers if name.startswith("hcm-")], containers
         assert not UNIT.exists() and not (CODE / "hcm/managed_service.py").exists()
 
+    @staticmethod
+    def event_time():
+        from datetime import datetime, timezone
+        return datetime.now(timezone.utc).isoformat()
+
+    def check_image_transfers(self, since, route, *, allowed=0):
+        events = self.docker("events", "--since", since, "--until", self.event_time(),
+                             "--filter", "type=image", "--format", "{{.Action}}").splitlines()
+        pulls = events.count("pull")
+        assert pulls <= allowed and not {"delete", "untag"}.intersection(events), (route, events)
+        print(f"PASS {route}: {pulls} Agent image pulls", flush=True)
+
     def reinstall(self, choice):
+        since = self.event_time()
         self.call("reinstall", self.state, "--choice", choice, "--reference", self.records()["reference"])
+        self.check_image_transfers(since, "reinstall " + (choice if choice in {"fresh", "reuse"} else "saved ZIP"))
         status = self.status()
         assert not status["folderIssue"]
         assert all(row["dispatch"] == [] and not row["running"] for row in status["environments"])
@@ -934,12 +951,22 @@ class Lifecycle:
                   "upgrade pulls", upgrade_pulls, "rollback pulls", rollback_pulls, flush=True)
             marker.unlink()
 
+        self.approve_private(args("agent-upgrade", latest), ["SWITCH"])
+        before_purge = config.read_bytes()
+        since = datetime.now(timezone.utc).isoformat()
+        self.call("remove-managed", self.status()["uninstall"]["reference"], "--mode", "keep", package=CODE)
+        self.approve_private(["delete-retained"], ["DELETE"])
+        assert self.records()["detailState"] == "backups-only"
+        self.reinstall("fresh")
+        assert config.read_bytes() == before_purge
+        assert self.guard.private_record(boundary)["image"] == expected_id
+        self.check_image_transfers(since, "purge and fresh reinstall retained the upgraded Agent")
+
     def clean_restore(self):
         import tempfile
         assert not PROTECTED.exists() and not CODE.exists()
         from image_storage import preflight
         preflight()
-        self.docker("image", "pull", self.runtime.IMAGE)
         with tempfile.TemporaryDirectory() as destination:
             archive = Path(destination) / "transfer.zip"
             with tempfile.TemporaryDirectory() as source:
@@ -948,11 +975,18 @@ class Lifecycle:
             with archive.open("rb") as data:
                 digest = self.backup.file_digest(data.fileno())
             operation = ["portable-restore", self.state]
-            self.approve_private(operation, ["RESTORE"], archive, cut="prepare")
+            since = self.event_time()
+            self.approve_private(operation, ["AGENT", "RESTORE"], archive, cut="prepare")
+            self.check_image_transfers(since, "prepare clean portable restore", allowed=1)
             assert not self.active() and self.records()["phase"] == "preparing"
             self.call("install", self.state, failure="setup-maintenance")
+            since = self.event_time()
             self.approve_private(operation, [], archive)
+            self.check_image_transfers(since, "resume clean portable restore")
             status = self.status()
+            config = self.service.owner_configuration()
+            assert config["agent"] == self.service.agent_release.identity(config["agent"])
+            assert self.guard.private_record(PROTECTED / "boundary.json")["image"] in self.service.agent_release.image_ids(config["agent"])
             assert not any(item["running"] for item in status["environments"])
             for store, role in self.service.managed_folders.ROLES.items():
                 home = self.home(role)
@@ -1274,7 +1308,9 @@ class Lifecycle:
             assert saved == {row["environment"]: row["dispatch"] for row in self.status()["environments"]}
             expect_markers()
             purge("delete-retained")
+            since = self.event_time()
             self.approve_private(["portable-restore", self.state], ["RESTORE"], external)
+            self.check_image_transfers(since, "restore portable ZIP with a retained identity")
             expect_markers()
             self.archive()
             self.approve_private(["delete-backups"], ["DELETE"])

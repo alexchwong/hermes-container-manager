@@ -94,7 +94,7 @@ Selecting `installed-ubuntu:recovery` or `installed-wsl:recovery` schedules **wr
 
 Ubuntu has nine independent parts and WSL has ten. Each part gets a fresh host. Only `upgrade-maintenance` installs the pinned older service. The timed groups within a job depend on earlier state. Retry the whole failed job on a fresh host, never an individual group, including model checks, refusals and failed backups.
 
-Agent switch qualification uses the classic Docker image store on disposable native Ubuntu and the containerd image store on disposable WSL2. The older official starting point comes from a verified historical release tag and registry manifest. The fixture prepares that state before exercising the current review and dispatch. Interruption checks cover the protected owner and boundary writes and the durable commit. Record an unavailable receipt or storage backend as an open qualification check.
+Agent switch qualification uses the classic Docker image store on disposable native Ubuntu and the containerd image store on disposable WSL2. The older official starting point comes from a verified historical release tag and registry manifest. The fixture prepares that state before exercising the current review and dispatch. Interruption checks cover the protected owner and boundary writes and the durable commit. The upgrade exercise purges retained data and checks that fresh reinstall keeps the upgraded Agent without another pull. Restore-reinstall checks official Agent selection and interrupted preparation on a clean destination. Record an unavailable receipt or storage backend as an open qualification check.
 
 | Part | Coverage |
 | --- | --- |

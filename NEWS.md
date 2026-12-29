@@ -1,5 +1,8 @@
 # Development
 
+- Clean ZIP restores review the official Agent before preparation and keep the same runtime on retry.
+- Review Desktop receipt recovery and expected package reuse. Storage reports saved backups when an Agent image is missing.
+
 - Reuse verified Agent images and Desktop packages on reinstall. Managed uninstall retains Desktop packages and removes its launch entries.
 - Review Agent upgrades and rollback, recover interrupted switches, and remove unused Desktop packages from storage.
 - Retry a combined backup directly when HCM confirms that nothing was stopped or created.

@@ -241,7 +241,7 @@ def A2(t):
 def agent_version_actions(t):
     candidate = {"version": "1.3.0"}
     t.status["agentVersion"] = "1.2.0"
-    t.status["agentSwitch"] = {"reference": REF, "version": "1.2.0", "previousVersion": "1.1.0"}
+    t.status["agentSwitch"] = {"reference": REF, "version": "1.2.0", "previousVersion": "1.1.0", "previousRelation": "older"}
     t.status["capabilities"].append("agent-switch-v1")
     t.rows[0].update(running=True, gatewayReady=True, desktopConnected=False)
     t.feeds["managed-agent"] = {"installed": "1.2.0", "latest": "1.3.0",
@@ -258,6 +258,16 @@ def agent_version_actions(t):
     assert planned[-1] == {"operation": "agent-upgrade", "reference": REF, "agent": candidate}, planned
     t.click("Cancel")
     assert not any(path == "managed/apply" for path, _ in t.calls)
+    t.status["agentSwitch"] = {"reference": REF, "version": "1.2.0", "previousVersion": "1.3.0", "previousRelation": "newer"}
+    t.click("Check again")
+    t.button("Compare Agent").press("Enter")
+    expect(t.button("Return to saved Agent 1.3.0")).to_be_visible()
+    expect(t.button("Upgrade Agent to 1.3.0")).to_be_visible()
+    expect(t.button("Roll back Agent to 1.3.0")).to_have_count(0)
+    t.button("Return to saved Agent 1.3.0").press("Enter")
+    t.see("Current data stays.")
+    assert [body for path, body in t.calls if path == "managed/plan"][-1]["operation"] == "agent-rollback"
+    t.click("Cancel")
     t.overview["serviceVersion"] = "different"
     t.click("Check again")
     expect(t.button("Upgrade Agent to 1.3.0")).to_have_count(0)
@@ -417,6 +427,7 @@ def A3(t):
 def first_install(t):
     """Exercise the real workflow planner, routes and executor without running host actions."""
     import json
+    from test_server import LocalSessionTest
     from types import SimpleNamespace
     from unittest.mock import patch
     from hcm import agent_release, desktop_client, discovery, inventory, managed_service, privilege, versions
@@ -463,8 +474,8 @@ def first_install(t):
         progress = server.workflow_result(t.app)
         assert progress["bytesDone"] == 524288 and progress["bytesTotal"] == 1048576
         assert progress["current"] == "desktop" and progress["message"] == "Downloading Desktop"
-        receipt.update(status="installed", version="1")
-        t.overview.update(desktopPackageStatus="installed", desktopVersion="1")
+        receipt.update(status="installed", version="1.0.0")
+        t.overview.update(desktopPackageStatus="installed", desktopVersion="1.0.0")
         server.write_record(target, {"status": "verified"})
         assert server.workflow_result(t.app)["status"] == "pending"
 
@@ -493,7 +504,7 @@ def first_install(t):
         patch.object(desktop_client, "install_package", side_effect=desktop),
         patch.object(desktop_client, "installed_version", side_effect=lambda _: receipt.get("version")),
         patch.object(managed_service, "service_version", return_value="current"),
-        patch.object(versions, "linux_desktop_release", return_value={"version": "1"}),
+        patch.object(versions, "linux_desktop_release", return_value=LocalSessionTest.release("1.0.0", b"fixture")),
     )
     with ExitStack() as stack:
         for fixture in patches:
@@ -1862,13 +1873,13 @@ def permissions(t):
 
 
 def desktop(t):
-    t.feeds["desktop-linux"] = dict(latest="2", comparison=NEW,
-        status="Official Linux package identified. Verify package bytes before installation.")
+    status_text = "Official Linux package identified. Verify package bytes before installation."
+    t.feeds["desktop-linux"] = dict(latest="1", comparison="Up to date", status=status_text)
     def plan(route, body):
         operation = body["operation"]
         target = "1" if operation == "repair" else "2"
         route.fulfill(json=dict(code="local" if body.get("source") else "desktop", operation=operation,
-            targetVersion=target, installedVersion="1", installedPackage=dict(status="installed", version="1"),
+            targetVersion=target, installedVersion="1", installedPackage=dict(status=t.overview["desktopPackageStatus"], version="1"),
             comparison="Up to date" if operation == "repair" else NEW, release=dict(version=target),
             source=body.get("source")))
 
@@ -1876,7 +1887,7 @@ def desktop(t):
     t.open()
     expect(t.button("Repair Hermes Desktop")).not_to_be_visible()
     t.click("Repair Hermes Desktop")
-    expect(t.confirmation()).to_have_text("Download")
+    expect(t.confirmation()).to_have_text("Continue")
     expect(t.button("Select AppImage")).to_be_visible()
     t.values["desktop/choose"] = {"source": None}
     t.click("Select AppImage")
@@ -1901,9 +1912,20 @@ def desktop(t):
     t.see("Open a fresh review")
     expect(t.page.get_by_role("dialog")).to_have_count(0)
     assert ("desktop/apply", {"code": "local"}) in t.calls
-    t.click("Upgrade Hermes Desktop")
-    expect(t.confirmation()).to_have_text("Download")
-    t.click("Cancel")
+    for state in ("damaged", "installed"):
+        for width in (420, 1340):
+            t.page.set_viewport_size({"width": width, "height": 760})
+            t.overview["desktopPackageStatus"] = state
+            t.feeds["desktop-linux"] = dict(latest="1", comparison="Up to date", status=status_text)
+            t.click("Check again")
+            expect(t.button("Repair Hermes Desktop")).to_be_visible()
+            expect(t.button("Upgrade Hermes Desktop")).to_have_count(0)
+            t.feeds["desktop-linux"] = dict(latest="2", comparison=NEW, status=status_text)
+            t.click("Check again")
+            expect(t.button("Repair Hermes Desktop")).to_have_count(0)
+            t.button("Upgrade Hermes Desktop").press("Enter")
+            expect(t.confirmation()).to_have_text("Continue")
+            t.click("Cancel")
     t.status["migrationImage"] = "image@sha256:" + REF
     t.rows[0]["launchReason"] = "migration"
     t.focus()
