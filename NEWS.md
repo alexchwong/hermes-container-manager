@@ -1,5 +1,9 @@
 # Development
 
+- Portable backups now use the recorded Agent throughout verification. Retained restores can download its exact image when missing.
+- Setup and restore show expected image reuse. Failed checks give specific recovery steps.
+- Deleting retained data checks image compatibility only when a compatible snapshot would survive.
+
 - Clean ZIP restores review the official Agent before preparation and keep the same runtime on retry.
 - Review Desktop receipt recovery and expected package reuse. Storage reports saved backups when an Agent image is missing.
 

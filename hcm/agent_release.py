@@ -15,7 +15,16 @@ MANIFESTS = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.dock
 CONFIGS = ("application/vnd.oci.image.config.v1+json", "application/vnd.docker.container.image.v1+json")
 LIMIT = 1024 * 1024
 UNAVAILABLE = "The official stable Hermes Agent image could not be verified. Check registry and release access, then try again."
+CHANGED = "The official Agent release changed. Check releases and review the current candidate again."
 VERSION = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}")
+
+
+class ReleaseUnavailable(ValueError):
+    """Official discovery could not establish the latest stable image."""
+
+
+class ReleaseChanged(ValueError):
+    """The reviewed release is no longer current."""
 
 
 def identity(value):
@@ -39,7 +48,7 @@ def host_platform():
 
 def review(value):
     if identity(value) != discover():
-        raise ValueError("The official Agent release changed. Check releases and review the current candidate again.")
+        raise ReleaseChanged(CHANGED)
     return value
 
 
@@ -103,7 +112,7 @@ def discover():
     try:
         return _discover()
     except (OSError, HTTPException, ValueError, TypeError, RecursionError) as error:
-        raise ValueError(UNAVAILABLE) from error
+        raise ReleaseUnavailable(UNAVAILABLE) from error
 
 
 def _discover():

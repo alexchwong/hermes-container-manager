@@ -926,8 +926,11 @@
         }
         return;
       }
-      if (setup) showSetup(p.message || "Checking installation status…", p);
-      else notice(
+      if (setup) {
+        const reuse = entry.firstInstall && entry.plan.steps[0]?.packageReuse;
+        const progress = p.message || "Checking installation status…";
+        showSetup(reuse ? progress + " " + reuse : progress, p);
+      } else notice(
         [
           p.current || entry.title,
           p.message,
@@ -4665,6 +4668,7 @@
     const current = () => selected === storage && recovery === record && (resuming || storageReady());
     let title,
       note = source + desc(zipWarning),
+      reuse = "",
       style = "";
     if (Object.hasOwn(scopes, operation)) {
       const [label, loss] = scopes[operation];
@@ -4690,9 +4694,12 @@
         operation === "portable-recover" ? "Recover portable operation" :
         replace ? "Replace current data from backup" : id ? "Restore" : "Restore from ZIP";
       if (replace && !id) note = desc("Source: external ZIP") + note;
+      reuse = desc(record?.state === "absent" ? "Review the official Agent and its local image in the terminal." :
+        installed() ? "The installed Agent image must be available locally. Restore will not download an image." :
+        retainedAgentReuse());
       note +=
         desc(restoreWarning) +
-        desc(recovery?.state === "absent" ? "Review the official Agent and its local image in the terminal." : retainedAgentReuse()) +
+        reuse +
         desc(dispatch) +
         desc("Choose an external path only in the private terminal. Review trust and replacement there.");
       if (resuming)
@@ -4703,7 +4710,7 @@
     if (resuming)
       note += line("Completed", Array.isArray(record.completed) ? record.completed.join(", ") : record.phase);
     const disclosure = resuming ? "" : Object.hasOwn(scopes, operation) ? desc(scopes[operation][1]) :
-      !id && operation === "portable-restore" ? desc("Choose the external ZIP privately in the terminal.") : "";
+      operation === "portable-restore" ? (id ? "" : desc("Choose the external ZIP privately in the terminal.")) + reuse : "";
     return disclosure + managed(title, operation, fields, {
       ...(resuming ? inspected(record, current) : { current }),
       direct: !resuming, note,
@@ -4743,7 +4750,7 @@
       ) +
       line(
         "Integrity",
-        item.verification === "unchecked" ? "Contents unchecked. Verify the recorded Agent image and check storage again." :
+        item.verification === "unchecked" ? "Contents unchecked. Restore the recorded Agent image in Docker, then check storage again." :
           verified ? (scannedAt ? "Verified by storage check at " + scannedAt : "Contents verified by the storage check.") :
           "Verification unavailable. Check storage.",
       ) +

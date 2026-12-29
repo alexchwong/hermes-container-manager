@@ -6,6 +6,8 @@ import socket
 import stat
 import struct
 
+from hcm import agent_release
+
 
 DOCKER_SOCKET = Path("/run/docker.sock")
 
@@ -84,6 +86,11 @@ FAILURES = {
     "docker-socket": "Cannot verify the Docker socket. Check systemctl status docker and socket ownership and permissions in Ubuntu.",
     "docker-policy": "Docker must be rootful with seccomp and without live restore. Review the engine configuration before setup.",
     "docker-tcp": "Docker has a TCP listener. Ask your administrator to disable Docker TCP access before protected setup.",
+    "agent-unavailable": agent_release.UNAVAILABLE,
+    "agent-changed": agent_release.CHANGED,
+    "agent-missing": "The recorded Agent image is missing. Restore that exact image in Docker and rescan before retrying.",
+    "restore-preparation": "Use Restore from ZIP to approve downloading the official Agent for verification. Replacing data needs separate approval.",
+    "portable-creation": "The portable backup could not be verified. Check storage and existing backups before trying again.",
     "docker-operation": "Docker could not complete the operation. Check systemctl status docker and available disk space, then rescan Agents.",
     "docker-pull": "The approved Hermes image could not be pulled. Check registry connectivity and Docker storage, then rescan Agents.",
     "storage-full": "Storage is full. Check df -h in Ubuntu and free space before rescanning.",

@@ -883,6 +883,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
     fingerprints = {name: hashlib.sha256((source / (name + ".py")).read_bytes()).hexdigest() for name in MODULES}
     action = ["/usr/bin/python3", "-I", str(source / "managed_service.py"), "install", str(state)]
     image_settings = []
+    reuse = None
     if setup:
         action.extend(["--choice", setup["mode"]])
         if setup.get("deadline"):
@@ -898,11 +899,12 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
 
             candidate = agent_release.identity(setup.get("agent"))
             action.extend(["--agent", json.dumps(candidate, sort_keys=True, separators=(",", ":"))])
-            image_settings = ["Hermes Agent " + candidate["version"], "Image " + candidate["image"],
-                              agent_image_expectation(ManagedDocker(os.getuid(), "0" * 32, identity=candidate))]
+            image_settings = ["Hermes Agent " + candidate["version"], "Image " + candidate["image"]]
+            reuse = agent_image_expectation(ManagedDocker(os.getuid(), "0" * 32, identity=candidate))
     effect = "Prepare the protected Cloud and Local containers, persistent stores and owner file service."
     return {
         **with_sudo([action], effect), **({"setup": setup} if setup else {}),
+        **({"packageReuse": reuse} if reuse else {}),
         "kind": "managed", "nonce": nonce, "sourceDigests": fingerprints, "target": str(CODE),
         "settings": [*image_settings, "Service " + SERVICE, *VOLUMES.values(),
                      "Apply folder guidance for each role, taking precedence over personal environment hints."],
@@ -1495,7 +1497,7 @@ def run(state, code):
                     if not stat.S_ISREG(info.st_mode):
                         raise ValueError("Select an ordinary portable ZIP file.")
                     process = subprocess.run([SUDO, "-n", "--", *action], env=ENV, stdin=source,
-                                             text=True, timeout=7200)
+                                             stderr=subprocess.PIPE, text=True, timeout=7200)
             elif operation == "portable-export":
                 path = Path(input("New private ZIP destination (absolute path): "))
                 process = export_portable([SUDO, "-n", "--", *action], path)

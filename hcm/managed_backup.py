@@ -1533,7 +1533,8 @@ def portable_record(state, identifier):
 
 
 @contextmanager
-def checked_portable(state, identifier, binding, *, classify=None):
+def open_portable(state, identifier, binding):
+    """Bind the protected bytes before choosing a reader. Contents still need checked_portable."""
     path, record = portable_record(state, identifier)
     if any(record.get(k) != v for k, v in binding.items()):
         raise rejected("Check the portable backup's installation and owner.")
@@ -1544,19 +1545,26 @@ def checked_portable(state, identifier, binding, *, classify=None):
                 or file_identity(fd) != record["file"] or file_digest(fd) != record["digest"]):
             raise rejected("The portable backup changed. Review storage before continuing.")
         with os.fdopen(fd, "rb", closefd=False) as stream:
-            manifest, disclosure = check_portable(stream, state, shutil.disk_usage(state).free, classify=classify)
-            if (record["format"] != manifest["format"]
-                    or manifest["format"] == 3 and record["runtime"] != manifest["runtime"]):
-                raise rejected("The portable format or source differs from the protected receipt. Review the selected backup.")
             stream.seek(0)
-            for source, changes in review_inventory(path.with_suffix(".zip.review"), record).items():
-                for relative, action in changes.items():
-                    if action != "exclude" and not (isinstance(action, dict) and ("dropped" in action or "excluded" in action)):
-                        raise rejected("Invalid private disclosure. Review the managed ZIP again.")
-                    disclosure.setdefault(source, {})[relative] = action
-            yield stream, record, manifest, disclosure
+            yield stream, record, path
         if signature(info) != signature(os.fstat(fd)):
             raise rejected("The portable backup changed during use.")
+
+
+@contextmanager
+def checked_portable(state, identifier, binding, *, classify=None):
+    with open_portable(state, identifier, binding) as (stream, record, path):
+        manifest, disclosure = check_portable(stream, state, shutil.disk_usage(state).free, classify=classify)
+        if (record["format"] != manifest["format"]
+                or manifest["format"] == 3 and record["runtime"] != manifest["runtime"]):
+            raise rejected("The portable format or source differs from the protected receipt. Review the selected backup.")
+        stream.seek(0)
+        for source, changes in review_inventory(path.with_suffix(".zip.review"), record).items():
+            for relative, action in changes.items():
+                if action != "exclude" and not (isinstance(action, dict) and ("dropped" in action or "excluded" in action)):
+                    raise rejected("Invalid private disclosure. Review the managed ZIP again.")
+                disclosure.setdefault(source, {})[relative] = action
+        yield stream, record, manifest, disclosure
 
 
 def create_portable(state, binding, roots, profiles, stores, assignments, approve, held=None, *, classify=None):
@@ -1576,7 +1584,7 @@ def create_portable(state, binding, roots, profiles, stores, assignments, approv
                                                 classify=classify, runtime=binding.get("runtime"))
             checked, _ = check_portable(output, state, shutil.disk_usage(state).free, classify=classify)
             os.fsync(output.fileno())
-            checked, _ = check_portable(output, state, shutil.disk_usage(state).free)
+            checked, _ = check_portable(output, state, shutil.disk_usage(state).free, classify=classify)
             if checked != manifest:
                 raise rejected("The new ZIP did not match the source inventory.")
             record = {**binding, **target, "format": manifest["format"], "created": int(time.time()),

@@ -615,7 +615,10 @@ class ManagedDocker:
             if before_pull:
                 before_pull()
             print("Downloading the reviewed managed Hermes image.", flush=True)
-            run_engine("image", "pull", self.image_reference, timeout=900, show_pull_output=show_pull_output)
+            try:
+                run_engine("image", "pull", self.image_reference, timeout=900, show_pull_output=show_pull_output)
+            except RuntimeRefused:
+                protected_engine.refuse("docker-pull")
             return self.verify_runtime_image()
 
     def cloud_home(self):

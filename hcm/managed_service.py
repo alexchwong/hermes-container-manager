@@ -182,12 +182,15 @@ def publish_file(directory, name, data, mode, owner=(0, 0)):
             os.unlink(staged.name)
 
 
+def runtime_present():
+    names = {role["name"] for role in managed_runtime.ROLES.values()}
+    return (os.path.lexists(UNIT_PATH) or not names.isdisjoint(containers_present().values())
+            or managed_runtime.CLOUD_NETWORK in managed_networks())
+
+
 def completed_purge_reference():
     """Called under the exclusive setup lock, before any setup writes."""
-    names = {role["name"] for role in managed_runtime.ROLES.values()}
-    if (os.path.lexists(UNIT_PATH) or names.intersection(containers_present().values())
-            or managed_runtime.CLOUD_NETWORK in managed_networks()
-            or any(os.path.lexists(STATE / name) for name in (CLEANUP, "pending-folder.json"))):
+    if runtime_present() or any(os.path.lexists(STATE / name) for name in (CLEANUP, "pending-folder.json")):
         protected_engine.refuse("setup-conflict")
     record = inspect_records()
     if record["state"] != "backups-only" or record.get("choice") is not None:
@@ -2209,10 +2212,12 @@ def deletion_plan(runtime, root, scope, selection):
         raise PermissionError("Complete removal and close all users of retained volumes before deletion.")
     quiet_volumes(root, keys)
     if scope == "delete-retained":
-        future = {**boundary, "files": {**boundary["files"], str(UNIT_PATH): hashlib.sha256(UNIT.encode()).hexdigest()},
-                  "image": runtime.image()}
+        future = None
         for item in inventory.values():
             if item["kind"] == "snapshot" and item["compatible"]:
+                if future is None:
+                    files = {**boundary["files"], str(UNIT_PATH): hashlib.sha256(UNIT.encode()).hexdigest()}
+                    future = {**boundary, "files": files, "image": runtime.image()}
                 saved = managed_backup.backup_record(STATE, item["id"])
                 if not managed_backup.compatible(saved["boundary"], future, SUPPORTED_UNITS):
                     raise PermissionError("This installation could no longer restore a surviving snapshot.")
@@ -3679,6 +3684,31 @@ def enable_restored(owner_state, state_fd):
     os.fsync(state_fd)
 
 
+def restore_saved(owner_state, identifier, *, inspect_only=False):
+    config, runtime = owner_runtime()
+    binding = {k: config[k] for k in ("owner", "installation")}
+    if inspect_only:
+        with managed_backup.checked_portable(STATE, identifier, binding,
+                                              classify=portable_classifier(runtime)) as (source, item, _, _):
+            restore_input(owner_state, source, item["size"], inspect_only=True, managed=item)
+        return
+    # Preserve the selected file and receipt. Classification follows destination verification under lock.
+    with managed_backup.open_portable(STATE, identifier, binding) as (source, item, _):
+        restore_input(owner_state, source, item["size"], managed=item)
+
+
+def retained_destination(runtime, root, retained):
+    if runtime_present():
+        protected_engine.refuse("recovery-changed")
+    if retained.get("mode") == "backups-only" and not retained.get("reinstall"):
+        verify_removed(runtime, retained, root)
+        return "backups-only"
+    if retained.get("mode") != "keep" or retained["phase"] != "kept":
+        protected_engine.refuse("setup-maintenance")
+    verify_kept(runtime, retained, root)
+    return "kept"
+
+
 def restore_input(owner_state, stream, size, *, inspect_only=False, managed=None):
     """Only a private copy of owner-opened bytes may reach preparation."""
     owner = int(os.environ.get("SUDO_UID", "0"))
@@ -3711,7 +3741,7 @@ def restore_input(owner_state, stream, size, *, inspect_only=False, managed=None
                 try:
                     runtime.verify_runtime_image()
                 except managed_runtime.ImageMissing:
-                    raise PermissionError("Review Restore from ZIP to approve preparation of the official Agent before verifying a backup on this clean installation.") from None
+                    protected_engine.refuse("restore-preparation")
             managed_backup.check_portable(copy, scratch, shutil.disk_usage(scratch).free, classify=portable_classifier(runtime))
             return
         root_directory(STATE, 0o700)
@@ -3726,9 +3756,11 @@ def restore_input(owner_state, stream, size, *, inspect_only=False, managed=None
                     protected_engine.refuse("recovery-changed")
             clean = pending["origin"] == "clean" if pending else not os.path.lexists(CONFIG)
             agent = None
+            if any(os.path.lexists(STATE / name) for name in (
+                    "incident.json", "pending-folder.json", "pending-policy.json", ACTIVATION, CLEANUP, PORTABLE_ENABLE)):
+                protected_engine.refuse("setup-maintenance")
             if clean:
-                if managed or any(os.path.lexists(STATE / name) for name in (
-                        "incident.json", "pending-folder.json", "pending-policy.json", ACTIVATION, CLEANUP, PORTABLE_ENABLE)):
+                if managed:
                     protected_engine.refuse("recovery-changed")
                 if pending:
                     agent = agent_release.identity(pending.get("agent"))
@@ -3757,6 +3789,23 @@ def restore_input(owner_state, stream, size, *, inspect_only=False, managed=None
                                       show_pull_output=sys.stdout.isatty())
             else:
                 _, runtime = owner_runtime()
+                if pending and pending["installation"] != runtime.installation:
+                    protected_engine.refuse("recovery-changed")
+                if managed:
+                    path, current = managed_backup.portable_record(STATE, managed["id"])
+                    if (current != managed or digest != current["digest"] or current["owner"] != owner
+                            or current["installation"] != runtime.installation
+                            or not os.path.samestat(path.lstat(), os.fstat(stream.fileno()))):
+                        protected_engine.refuse("recovery-changed")
+                if os.path.lexists(RETAINED):
+                    retained = retention_record()
+                    # Once reinstall has begun, only the existing preparation may finish it.
+                    if not pending or (pending["phase"] == "preparing" and not retained.get("reinstall")
+                                       and retained["phase"] != "reinstalling"):
+                        origin = retained_destination(runtime, root, retained)
+                        if pending and (pending["origin"] != origin or pending["review"] != removal_reference(retained)):
+                            protected_engine.refuse("recovery-changed")
+                        runtime.prepare_image(show_pull_output=sys.stdout.isatty())
             classify = portable_classifier(runtime)
             _, decisions = managed_backup.check_portable(copy, scratch, shutil.disk_usage(scratch).free, classify=classify)
             if managed:
@@ -3794,12 +3843,7 @@ def restore_locked(owner_state, fd, stream, digest, root, owner, *, disclosure=N
             installation = runtime.installation
             if os.path.lexists(RETAINED):
                 retained = retention_record()
-                if retained.get("mode") == "backups-only" and not retained.get("reinstall"):
-                    verify_removed(runtime, retained, root)
-                    origin = "backups-only"
-                else:
-                    verify_kept(runtime, retained, root)
-                    origin = "kept"
+                origin = retained_destination(runtime, root, retained)
                 review = removal_reference(retained)
             else:
                 origin = "installed"
@@ -8136,12 +8180,7 @@ def main():
         elif args.operation == "portable-recover" and args.owner_state:
             recover_portable(args.owner_state)
         elif args.operation in {"portable-inspect", "portable-restore"} and args.owner_state and args.backup:
-            config, runtime = owner_runtime()
-            binding = {k: config[k] for k in ("owner", "installation")}
-            with managed_backup.checked_portable(STATE, args.backup, binding,
-                                                classify=portable_classifier(runtime)) as (source, item, _, _):
-                restore_input(args.owner_state, source, item["size"], inspect_only=args.operation == "portable-inspect",
-                              managed=item)
+            restore_saved(args.owner_state, args.backup, inspect_only=args.operation == "portable-inspect")
         elif args.operation in {"portable-inspect", "portable-restore"} and args.owner_state:
             info = os.fstat(0)
             if not stat.S_ISREG(info.st_mode):
@@ -8240,6 +8279,14 @@ def main():
             code = error.code
         elif isinstance(error, managed_backup.BackupRejected):
             code = error.code
+            if code == "archive-rejected" and args.operation in {"portable-create", "portable-create-export"}:
+                code = "portable-creation"
+        elif isinstance(error, agent_release.ReleaseUnavailable):
+            code = "agent-unavailable"
+        elif isinstance(error, agent_release.ReleaseChanged):
+            code = "agent-changed"
+        elif isinstance(error, managed_runtime.ImageMissing):
+            code = "agent-missing"
         elif isinstance(error, OSError) and error.errno == errno.ENOSPC:
             code = "storage-full"
         elif isinstance(error, cloud_boundary.BoundaryRefused):

@@ -405,7 +405,9 @@ class PrivilegeTest(unittest.TestCase):
         import tempfile
         from hcm import privilege, discovery
 
-        for marker, reason in [("docker-socket", "Docker socket"), ("unknown", "administrator command failed")]:
+        for marker, reason in [("docker-socket", "Docker socket"), ("unknown", "administrator command failed"),
+                               ("agent-unavailable", "Check registry"), ("agent-changed", "Check releases"),
+                               ("agent-missing", "Restore that exact image"), ("portable-creation", "Check storage")]:
             with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:
                 state = Path(directory)
                 plan = {**privilege.with_sudo([["/usr/bin/false"]], "Test"), "kind": "managed"}
@@ -566,6 +568,40 @@ class LifecyclePlanTest(unittest.TestCase):
         plan = managed_plan(self.state, "nonce", operation, reference, **options)
         self.assertEqual(plan, current_plan(self.state, plan))
         return plan
+
+    def test_external_zip_reports_only_fixed_refusals_to_terminal_and_activity(self):
+        from hcm import discovery
+
+        source = self.state / "private-marker.zip"
+        source.write_bytes(b"fixture")
+        for operation, marker in (("portable-inspect", "restore-preparation"), ("portable-restore", "agent-unavailable"),
+                                  ("portable-restore", "private-marker")):
+            plan = privilege.managed_plan(self.state, marker, operation)
+            code = privilege.code_for(plan)
+            record = self.state / f"privilege-{code}.json"
+            privilege.write_record(record, {"status": "pending", "plan": plan})
+
+            def child(*args, **kwargs):
+                self.assertEqual(kwargs["stdin"].read(), b"fixture")
+                self.assertNotIn("stdout", kwargs)
+                raw = f"private-marker token=secret\nHCM-FAILURE:{marker}\n"
+                return result(1, stderr=raw if kwargs.get("stderr") == subprocess.PIPE else None)
+
+            with (patch("builtins.open", mock_open()), patch("builtins.print") as terminal,
+                  patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+                  patch("signal.signal"), patch.object(privilege, "verify_policy"),
+                  patch.object(privilege, "invoke", return_value=result()),
+                  patch.object(subprocess, "run", side_effect=child),
+                  patch("builtins.input", side_effect=[str(source), ""])):
+                self.assertEqual(privilege.run(self.state, code), 1)
+            expected = marker if marker != "private-marker" else "administrator-step"
+            self.assertEqual(json.loads(record.read_text())["failure"], expected)
+            report = discovery.diagnostic_report(self.state, "test")
+            self.assertEqual(report["operations"][0]["reason"], protected_engine.FAILURES[expected])
+            output = str(terminal.call_args_list)
+            self.assertIn(protected_engine.FAILURES[expected], output)
+            self.assertNotRegex(output + record.read_text() + str(report), "private-marker|token=secret")
+            record.unlink()
 
     def test_only_live_server_choices_reach_the_private_terminal(self):
         from contextlib import nullcontext

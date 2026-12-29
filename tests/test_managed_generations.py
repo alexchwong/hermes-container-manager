@@ -249,6 +249,7 @@ class CombinedBackupTest(unittest.TestCase):
         self.session = stack.enter_context(patch.object(managed_service, "assignment_session", side_effect=lambda *_: self.active))
         self.start = stack.enter_context(patch.object(managed_service, "start_after_review", side_effect=lambda: self.events.append("start")))
         self.quiesce = stack.enter_context(patch.object(managed_service, "quiesce", side_effect=lambda _: self.events.append("stop")))
+        self.real_create, self.real_checked = managed_backup.create_portable, managed_backup.checked_portable
         self.create = stack.enter_context(patch.object(managed_backup, "create_portable", side_effect=self.create_backup))
         self.checked = stack.enter_context(patch.object(managed_backup, "checked_portable", side_effect=self.checked_archive))
         stack.enter_context(patch("sys.stdout", self.output))
@@ -283,6 +284,64 @@ class CombinedBackupTest(unittest.TestCase):
                                                reference=None if retained else "c" * 64,
                                                stop_binding=None if retained else self.binding,
                                                review_until=int(time.monotonic()) + 600)
+
+    def test_retained_creation_uses_recorded_image_through_reopen_and_export(self):
+        from types import SimpleNamespace
+        from test_guided_setup import agent_candidate
+
+        agent = agent_candidate()
+        binding = dict(owner=1000, installation="a"*32, runtime=agent["image"])
+        runtime = managed_runtime.ManagedDocker(1000, binding["installation"], identity=agent)
+        self.marker.touch()
+        roots = {key: self.root / key for key in managed_backup.PORTABLE_SOURCES}
+        stores = {}
+        for key, path in roots.items():
+            if key in managed_runtime.ORIGINAL_VOLUMES:
+                path = path / "files"
+                staging = path.parent / ".staging"
+                staging.mkdir(parents=True)
+                stores[key] = SimpleNamespace(root=path, staging=staging)
+            path.mkdir()
+            roots[key] = path
+        note = roots["cloud-home"] / "note"
+        note.write_bytes(b"fixture")
+
+        def classify(paths, *, image=managed_runtime.IMAGE):
+            self.assertEqual(image, agent["image"])
+            return [False] * len(paths)
+
+        with (patch.object(managed_service, "owner_runtime", return_value=(binding, runtime)),
+              patch.object(managed_service, "archive_binding", return_value=binding),
+              patch.object(managed_service, "home_roots", side_effect=lambda *_: dict(roots)),
+              patch.object(managed_runtime, "AGENT", (os.getuid(), os.getgid())),
+              patch.object(managed_runtime, "private_path_batch", side_effect=classify),
+              patch.object(runtime, "verify_runtime_image"),
+              patch.object(runtime, "profiles", return_value=["default"]),
+              patch.object(runtime, "volume_inventory", return_value={}),
+              patch.object(runtime, "volume", side_effect=lambda _, key: self.root / key),
+              patch.object(runtime, "stores", side_effect=lambda **kw: nullcontext(stores)),
+              patch.object(managed_backup, "create_portable", self.real_create),
+              patch.object(managed_backup, "checked_portable", self.real_checked)):
+            self.review_private.return_value = False
+            with self.assertRaises(managed_backup.BackupRejected):
+                managed_service.portable_backup()
+            self.review_private.side_effect = lambda *_a, **_k: note.write_bytes(b"changed")
+            with self.assertRaises(managed_backup.BackupRejected):
+                self.run_backup(retained=True)
+            self.assertFalse(list((self.root / "backups").iterdir()))
+            self.review_private.side_effect = None
+            self.review_private.return_value = True
+            managed_service.portable_backup()
+            self.run_backup(retained=True)
+            self.output.flush()
+            first, second, digest, data = self.output.buffer.getvalue().split(b"\n", 3)
+            self.assertEqual(hashlib.sha256(data).hexdigest(), digest.decode())
+            for line in (first, second):
+                saved = json.loads(line)
+                with self.real_checked(self.root, saved["id"], binding,
+                                       classify=managed_service.portable_classifier(runtime)) as (stream, _, manifest, _):
+                    self.assertEqual(manifest["runtime"], agent["image"])
+                    self.assertEqual(hashlib.sha256(stream.read()).hexdigest(), saved["digest"])
 
     def test_stop_evidence_is_revalidated_before_any_effect(self):
         for change in ("reference", "paused", "running", "session", "workers", "lost-zero"):
@@ -1241,8 +1300,7 @@ class KeepDataTest(unittest.TestCase):
             managed_service.begin_reuse(self.runtime, completed, self.root, managed_service.removal_reference(completed))
         self.assertEqual(self.assignments.read_bytes(), before)
 
-    def test_retained_purge_resumes_only_for_original_volumes_and_keeps_legacy_zip(self):
-        from contextlib import nullcontext
+    def prepare_purge(self):
         managed_service.resume_uninstall(managed_service.removal_reference(self.record), "keep")
         volumes = {key: self.root / ("volume-" + key) / "_data" for key in self.stores}
         for path in volumes.values():
@@ -1251,9 +1309,6 @@ class KeepDataTest(unittest.TestCase):
         homes = {key: volumes[key] for key in managed_backup.HOMES}
         for path in homes.values():
             path.chmod(0o700)
-        archive = managed_backup.create_archive(self.state, managed_backup.reserve_archive(self.state, "uninstall"),
-                    homes, {"owner": self.runtime.owner, "installation": self.runtime.installation,
-                            "runtime": managed_runtime.IMAGE})
         self.runtime.volume.side_effect = lambda root, key: volumes[key]
         self.runtime.volume_gone.side_effect = lambda root, key: not volumes[key].exists()
         self.runtime.stores.return_value = nullcontext({key: Mock(staging=volumes[key] / ".staging")
@@ -1261,6 +1316,41 @@ class KeepDataTest(unittest.TestCase):
         for key in managed_runtime.ORIGINAL_VOLUMES:
             (volumes[key] / ".staging").mkdir()
         self.enterContext(patch.object(managed_service, "root_directory"))
+        return volumes, homes
+
+    def test_delete_retained_only_needs_image_for_compatible_snapshots(self):
+        self.prepare_purge()
+        s = managed_service
+        self.runtime.image.side_effect = managed_runtime.ImageMissing("absent")
+        with patch.object(s, "choose_private", return_value=False) as consent:
+            with self.assertRaisesRegex(PermissionError, "Deletion cancelled"):
+                s.delete_managed("delete-retained", None)
+            consent.assert_called_once()
+        snapshots = {key: dict(kind="snapshot", id=key, compatible=False) for key in ("one", "two")}
+        with (patch.object(managed_backup, "permanent_inventory", return_value=snapshots),
+              patch.object(managed_backup, "backup_record", return_value={"boundary": {}}),
+              patch.object(managed_backup, "compatible", return_value=True) as matches):
+            s.deletion_plan(self.runtime, self.root, "delete-retained", None)
+            self.runtime.image.assert_not_called()
+            for row in snapshots.values():
+                row["compatible"] = True
+            with self.assertRaises(managed_runtime.ImageMissing):
+                s.deletion_plan(self.runtime, self.root, "delete-retained", None)
+            self.runtime.image.reset_mock()
+            self.runtime.image.side_effect = None
+            s.deletion_plan(self.runtime, self.root, "delete-retained", None)
+            self.runtime.image.assert_called_once()
+            self.assertEqual(matches.call_count, 2)
+            matches.return_value = False
+            with self.assertRaisesRegex(PermissionError, "surviving snapshot"):
+                s.deletion_plan(self.runtime, self.root, "delete-retained", None)
+        self.assertFalse((self.state / s.DATA_JOURNAL).exists())
+
+    def test_retained_purge_resumes_only_for_original_volumes_and_keeps_legacy_zip(self):
+        volumes, homes = self.prepare_purge()
+        archive = managed_backup.create_archive(self.state, managed_backup.reserve_archive(self.state, "uninstall"),
+                    homes, {"owner": self.runtime.owner, "installation": self.runtime.installation,
+                            "runtime": managed_runtime.IMAGE})
         self.enterContext(patch.object(managed_service, "choose_private", return_value=True))
         self.interrupt = True
         def remove(kind, action, name, timeout):

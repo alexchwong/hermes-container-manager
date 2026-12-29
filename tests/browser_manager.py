@@ -279,7 +279,7 @@ def main():
         "foundation": ["A1", "A2", "deadlines", "loss", "workflow_refusals"],
         "managed": ["partial_setup", "installed_failure", "A3", "first_install", "setup_guards", "setup_successor", "agent_version_actions", "A4", "A5", "phase3a", "A6", "offline_recovery", "A7", "permissions", "desktop", "desktop_refresh", "handoff", "private_servers", "offline_withdrawal", "assignment_results", "phase3b", "phase3c", "phase3d", "windows_helper"],
         "files": ["A8"],
-        "storage": ["keep_choices", "A9", "A10", "A11", "backup_actions"],
+        "storage": ["keep_choices", "A9", "A10", "A11", "restore_reuse", "backup_actions"],
         "package": ["A12"],
     }
     names = [n for arg in sys.argv[1:] for n in groups.get(arg, [arg])] or sum(groups.values(), [])
@@ -439,6 +439,16 @@ def first_install(t):
     for path in ("workflow/plan", "workflow/apply", "workflow/result", "managed/result"):
         t.values[path] = lambda route, body: route.continue_()
 
+    from hcm import managed_runtime as runtime
+
+    def apply(route, body):
+        step = t.app.plans["workflow"][1]["steps"][0]
+        if step.get("setup", {}).get("mode") == "fresh":
+            status = t.page.locator("dialog[open] [role=status]")
+            visible.append(status.inner_text() if status.is_visible() else "")
+        route.continue_()
+
+    t.values["workflow/apply"] = apply
     nft = state / "nft"
     invoke = privilege.invoke
 
@@ -509,8 +519,16 @@ def first_install(t):
     with ExitStack() as stack:
         for fixture in patches:
             stack.enter_context(fixture)
-        for docker, detail, download_fails in ((True, "absent", False), (False, "absent", False),
-                                               (False, "incomplete", False), (False, "absent", True)):
+        image = stack.enter_context(patch.object(runtime.ManagedDocker, "verify_runtime_image"))
+        cases = [(1340, True, "absent", False, None), (1340, False, "incomplete", False, None),
+                 (420, False, "absent", False, None)]
+        for width in (1340, 420):
+            cases.extend([(width, False, "absent", False, runtime.ImageMissing("missing")),
+                          (width, False, "absent", True, runtime.RuntimeRefused("unavailable"))])
+        for width, docker, detail, download_fails, image_error in cases:
+            t.page.set_viewport_size(dict(width=width, height=760))
+            image.side_effect = image_error
+            visible = []
             done, receipt = [], {"status": "absent"}
             t.calls.clear()
             t.app.workflow, t.app.popup = {"status": "idle"}, None
@@ -541,6 +559,11 @@ def first_install(t):
                 assert done == (["docker", "nftables"] if docker else []) + ["inspect-recovery", "managed", "desktop"]
                 expect(t.page.get_by_role("heading", name="Finish Managed Hermes setup")).to_have_count(0)
             expect(dialog).to_have_count(0)
+            if detail == "absent":
+                expected = ("expected to be reused" if not image_error else
+                            "will download the reviewed image" if isinstance(image_error, runtime.ImageMissing)
+                            else "reuse is unverified")
+                assert len(visible) == 1 and expected in visible[0], visible
             applies = [body["code"] for path, body in t.calls if path == "workflow/apply"]
             assert len(set(applies)) == len(applies) == len(done) - int(docker)  # Docker and nftables share one review.
 
@@ -1340,6 +1363,7 @@ def A10(t):
     t.open()
     t.click("Storage & Backups")
     scan(t, inventory())
+    t.see("Restore will not download an image")
     t.button("Replace current data from backup").nth(1).click()
     expect(t.page.get_by_role("dialog")).to_be_visible()
     assert t.calls[-1][1] == dict(operation="portable-restore", backup=ID)
@@ -1658,6 +1682,37 @@ def exercise_keep_choices(t, unit, package):
     t.page.wait_for_load_state("networkidle")
     marker.unlink(missing_ok=True)
     t.app.popup = None
+
+
+def restore_reuse(t):
+    t.overview.update(managedServiceInstalled=False, managedInstallation="Missing", managedRetained="retained",
+                      desktopPackageStatus="absent", desktopVersion=None)
+    t.direct_plans.add("portable-restore")
+    label = "Replace current data from backup"
+    for status, message in (("verified", "expected to be reused"), ("missing", "will download the reviewed image"),
+                            ("unknown", "reuse is unverified")):
+        t.open()
+        t.click("Storage & Backups")
+        s = inventory("retained")
+        s["agentImages"] = [dict(use="retained", status=status)]
+        scan(t, s)
+        inspect(t, "legacy-removed", mode="keep", reference=REF)
+        for width in (1340, 420):
+            t.page.set_viewport_size(dict(width=width, height=760))
+            expect(t.button(label)).to_have_count(3)
+            hints = t.page.get_by_text(message)
+            expect(hints).to_have_count(3, timeout=1500)
+            for hint in hints.all():
+                expect(hint).to_be_visible()
+        t.values["managed/result"] = dict(status="cancelled", message="Restore cancelled.")
+        before = len(t.calls)
+        saved = status == "verified"
+        t.button(label).nth(int(saved)).press("Enter")
+        t.see("Restore cancelled.")
+        expect(t.page.locator("dialog[open]")).to_have_count(0)
+        assert t.calls[before:before+2] == [("managed/plan", dict(operation="portable-restore", **({"backup": ID} if saved else {}))),
+                                           ("managed/apply", {"code": "synthetic"})]
+        expect(t.button(label)).to_have_count(0)
 
 
 def A11(t):

@@ -38,7 +38,7 @@ class SetupTest(unittest.TestCase):
 
         def ownership(path):
             info = original(path)
-            if not path.is_relative_to(root) or path.is_relative_to(home):
+            if not path.is_relative_to(root) or path.is_relative_to(home) or path == private / "backups":
                 return info
             fields = list(info)
             fields[4:6] = [0, 0]
@@ -171,6 +171,208 @@ class SetupTest(unittest.TestCase):
                 archive.writestr("manifest.json", json.dumps(manifest))
                 archive.writestr("cloud-home/00000001", b"test")
             return packed.getvalue()
+
+    def test_protected_failures_give_only_safe_next_steps(self):
+        agent = agent_candidate()
+        secret = "/private/token=secret"
+
+        def release(*args, **kwargs):
+            agent_release.review(agent)
+
+        def refusal(operation, target, error, expected, *args):
+            with (patch("sys.argv", ["service", operation, *args]), patch.object(os, "geteuid", return_value=0),
+                  patch("sys.stderr", new_callable=io.StringIO) as output,
+                  patch.object(service, target, side_effect=error), self.assertRaises(SystemExit) as stopped):
+                service.main()
+            self.assertEqual(output.getvalue(), "HCM-FAILURE:" + expected + "\n")
+            self.assertEqual(stopped.exception.code, protected_engine.FAILURES[expected])
+            self.assertNotIn(secret, stopped.exception.code)
+
+        owner = str(self.state)
+        for op, target, args in (("install", "install", [owner]), ("agent-upgrade", "change_agent", []),
+                                 ("portable-restore", "restore_input", [owner])):
+            with patch.object(agent_release, "_discover", side_effect=OSError(secret)), patch("os.fstat", return_value=Path(__file__).stat()):
+                refusal(op, target, release, "agent-unavailable", *args)
+            with patch.object(agent_release, "_discover", return_value=dict(agent, releaseId=43)), patch("os.fstat", return_value=Path(__file__).stat()):
+                refusal(op, target, release, "agent-changed", *args)
+        for op, target, args in (("agent-rollback", "change_agent", []), ("delete-retained", "delete_managed", []),
+                                 ("portable-restore", "restore_saved", [owner, "--backup", "b"*32])):
+            refusal(op, target, docker.ImageMissing(secret), "agent-missing", *args)
+        for op in ("portable-create", "portable-create-export"):
+            refusal(op, "portable_backup", service.managed_backup.rejected(secret), "portable-creation")
+        refusal("install", "install", ValueError(secret), "protected-service", owner)
+
+    def test_clean_inspection_missing_image_suggests_explicit_restore_without_pulling(self):
+        with (patch.object(service, "verify_absence"), patch.object(agent_release, "discover", return_value=agent_candidate()),
+              patch.object(docker, "inspect", side_effect=docker.ImageMissing("missing")),
+              self.assertRaises(protected_engine.EngineRefused) as stopped):
+            service.restore_input(self.state, io.BytesIO(b"zip"), 3, inspect_only=True)
+        self.assertEqual(stopped.exception.code, "restore-preparation")
+        self.assertIn("Restore from ZIP", protected_engine.FAILURES[stopped.exception.code])
+        self.engine.assert_not_called()
+
+    def recorded_destination(self):
+        agent = agent_candidate()
+        service.STATE.mkdir(mode=0o700)
+        self.config = dict(owner=os.getuid(), installation="a"*32, key="fixture", agent=agent)
+        service.managed_guard.durable_record(service.CONFIG, self.config)
+        service.RETAINED.touch()
+        self.retention = self.enterContext(patch.object(service, "retention_record"))
+        self.kept = self.enterContext(patch.object(service, "verify_kept"))
+        self.removed = self.enterContext(patch.object(service, "verify_removed"))
+        self.enterContext(patch.object(service, "containers_present", return_value={}))
+        self.networks = self.enterContext(patch.object(service, "managed_networks", return_value={}))
+        self.enterContext(patch.object(agent_release, "discover", side_effect=AssertionError("new target")))
+        self.review = self.enterContext(patch.object(service, "review_portable", return_value=False))
+        self.pulls = []
+        self.image_present = False
+
+        def inspect(kind, name):
+            self.assertEqual((kind, name), ("image", agent["image"]))
+            if not self.image_present:
+                raise docker.ImageMissing("missing")
+            return dict(Id=agent["configDigest"], RepoDigests=[name], Os="linux",
+                        Architecture=agent["platform"].split("/")[1], RootFS={"Layers": ["layer"]})
+
+        def engine(*args, **kwargs):
+            if args[:2] == ("image", "pull"):
+                self.assertEqual(args[2], agent["image"])
+                self.pulls.append(args[2])
+                self.image_present = True
+                return b""
+            self.assertEqual(args[:4], ("run", "--rm", "--pull", "never"))
+            self.assertIn(agent["image"], args)
+            return json.dumps([False]*len(json.loads(kwargs["payload"]))).encode()
+
+        self.enterContext(patch.object(docker, "inspect", side_effect=inspect))
+        self.engine.side_effect = engine
+        return agent
+
+    def test_recorded_reinstall_transfers(self):
+        agent = self.recorded_destination()
+        volumes = {k: [1] for k in docker.VOLUMES}
+        self.snapshot.return_value = {**self.config, "volumes": volumes, "image": agent["configDigest"]}
+        with (patch.object(service, "begin_reuse") as reuse,
+              patch.object(service, "completed_purge_reference", return_value="reviewed"),
+              patch.object(service, "begin_reinstall") as begin,
+              patch.object(service, "restore_reinstall")):
+            for mode, choice in (("keep", "reuse"), ("delete", "fresh"), ("backup", "b"*32),
+                                 ("backups-only", "fresh")):
+                for local in ("absent", "present", "unknown"):
+                    with self.subTest(mode=mode, choice=choice, local=local):
+                        service.RETAINED.touch()
+                        self.retention.return_value = dict(schema=2, mode=mode, boundary={"volumes": volumes},
+                                                           reinstall={"volumes": {}, "transaction": None})
+                        self.pulls.clear()
+                        self.image_present = local == "present"
+                        def reinstall():
+                            if mode == "backups-only":
+                                service.install(self.state, after_purge=True)
+                            else:
+                                service.install(self.state, reinstall=True, choice=choice, reviewed="reviewed")
+
+                        if local == "unknown":
+                            with (patch.object(docker, "inspect", side_effect=docker.RuntimeRefused("offline")),
+                                  self.assertRaises(protected_engine.EngineRefused)):
+                                reinstall()
+                        else:
+                            reinstall()
+                            self.assertEqual(self.snapshot.call_args.args[0].identity, agent)
+                            if mode == "keep":
+                                self.assertEqual(reuse.call_args.args[-1], "reviewed")
+                            else:
+                                self.assertEqual(begin.call_args.args[-2:], (choice, "reviewed"))
+                        self.assertEqual(self.pulls, [agent["image"]] if local == "absent" else [])
+                        self.assertEqual(service.owner_configuration(), self.config)
+
+    def saved_portable(self, packed, source):
+        backup = service.managed_backup
+        target = backup.reserve_archive(service.STATE, "portable")
+        path, receipt, _ = backup.archive_paths(service.STATE, target)
+        path.write_bytes(packed)
+        path.chmod(0o600)
+        with path.open("rb") as stream:
+            fd = stream.fileno()
+            record = dict(target, size=len(packed), format=3, runtime=source, installation=self.config["installation"],
+                          owner=os.getuid(), digest=backup.file_digest(fd), file=backup.file_identity(fd))
+        service.managed_guard.durable_record(receipt, record)
+        return target["id"], path
+
+    def test_retained_restore_prepares_before_classifying_only_for_verified_destinations(self):
+        agent = self.recorded_destination()
+        source = agent["image"].replace("c"*64, "b"*64)
+        packed = self.portable_source(source)
+        identifier, path = self.saved_portable(packed, source)
+
+        def restore(saved=False, inspect=False):
+            if saved:
+                return service.restore_saved(self.state, identifier, inspect_only=inspect)
+            service.restore_input(self.state, io.BytesIO(packed), len(packed), inspect_only=inspect)
+
+        for mode, origin in (("keep", "kept"), ("backups-only", "backups-only")):
+            self.retention.return_value = dict(mode=mode, phase=origin)
+            for saved in (False, True):
+                for present in (True, False):
+                    with self.subTest(mode=mode, saved=saved, present=present):
+                        self.image_present = present
+                        self.pulls.clear()
+                        self.review.reset_mock()
+                        with self.assertRaisesRegex(PermissionError, "Cancelled"):
+                            restore(saved)
+                        self.assertEqual(self.pulls, [] if present else [agent["image"]])
+                        self.review.assert_called_once()
+                        self.assertIn("Destination: " + origin, self.review.call_args.kwargs["heading"])
+                        self.assertFalse((service.STATE / service.DATA_JOURNAL).exists())
+                        self.assertEqual(service.owner_configuration(), self.config)
+
+        self.review.reset_mock()
+        self.image_present = False
+        self.pulls.clear()
+        for saved in (False, True):
+            with self.assertRaises(docker.ImageMissing):
+                restore(saved, inspect=True)
+            with patch.dict(os.environ, SUDO_UID=str(os.getuid()+1)), self.assertRaises(PermissionError):
+                restore(saved)
+            with patch.object(docker, "inspect", side_effect=docker.RuntimeRefused("offline")), self.assertRaises(docker.RuntimeRefused):
+                restore(saved)
+            self.removed.side_effect = PermissionError("changed retention")
+            with self.assertRaisesRegex(PermissionError, "changed retention"):
+                restore(saved)
+            self.removed.side_effect = None
+            self.networks.return_value = {docker.CLOUD_NETWORK: "conflict"}
+            with self.assertRaises(protected_engine.EngineRefused):
+                restore(saved)
+            self.networks.return_value = {}
+            journal = service.STATE / service.DATA_JOURNAL
+            service.managed_guard.durable_record(journal, {"operation": "deletion"})
+            with self.assertRaises(PermissionError):
+                restore(saved)
+            pending = dict(operation=service.PORTABLE_OPERATION, phase="preparing", owner=os.getuid(),
+                           package=service.managed_guard.reference(service.digests(service.payload())),
+                           installation=self.config["installation"], ownerState=service.managed_backup.identity(self.state),
+                           source=service.managed_backup.portable_record(service.STATE, identifier)[1]["digest"],
+                           origin="backups-only", review=service.removal_reference(self.retention.return_value))
+            for changed in (dict(source="0"*64), dict(review="0"*64), dict(origin="installed")):
+                service.managed_guard.durable_record(journal, {**pending, **changed})
+                with self.assertRaises(protected_engine.EngineRefused):
+                    restore(saved)
+            journal.unlink()
+            with patch.object(docker, "run_engine", side_effect=docker.RuntimeRefused("registry")) as run:
+                with self.assertRaises(protected_engine.EngineRefused) as failure:
+                    restore(saved)
+                self.assertEqual(failure.exception.code, "docker-pull")
+                self.assertEqual(run.call_args.args, ("image", "pull", agent["image"]))
+                self.assertFalse(journal.exists())
+        path.write_bytes(b"changed")
+        with self.assertRaises(service.managed_backup.BackupRejected):
+            restore(True)
+        service.RETAINED.unlink()
+        with self.assertRaises(docker.ImageMissing):
+            restore()
+        self.assertEqual(self.pulls, [])
+        self.review.assert_not_called()
+        self.assertEqual(service.owner_configuration(), self.config)
+        self.writes.assert_not_called()
 
     def test_clean_restore_classifies_and_installs_only_the_reviewed_image(self):
         agent = agent_candidate()
