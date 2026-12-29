@@ -337,6 +337,8 @@ if __name__ == "__main__":
                     print("PASS fresh restricted Docker review was cancelled before apply")
                     raise SystemExit(0)
                 if args.resume:
+                    # Startup release reads share the POST lock. This exercise uses the installed planner.
+                    page.route("**/api/versions/check", lambda route: route.abort())
                     page.goto(address)
                     expect(page.locator('script[src="/manager.js"]'), "Interrupted setup uses the default interface").to_have_count(1)
                     status = page.request.get(address.split("/#")[0] + "/api/overview",
@@ -351,10 +353,13 @@ if __name__ == "__main__":
                     expect(page.locator("#scan-result")).to_contain_text("Scan complete")
                     page.get_by_text("Recovery options", exact=True).click()
                     page.route("**/api/managed/apply", lambda route: route.abort())
-                    with page.expect_request("**/api/managed/apply") as apply, page.expect_response("**/api/managed/plan") as response:
-                        page.get_by_role("button", name="Check installation status", exact=True).first.click()
-                    assert response.value.ok and response.value.json()["operation"] == "inspect-recovery"
-                    assert apply.value.post_data_json == {"code": response.value.json()["code"]}
+                    with page.expect_request("**/api/managed/apply") as apply:
+                        with page.expect_response("**/api/managed/plan") as response:
+                            page.get_by_role("button", name="Check installation status", exact=True).first.click()
+                        plan = response.value.json()
+                        assert response.value.ok, (response.value.status, plan.get("error"))
+                        assert plan["operation"] == "inspect-recovery"
+                    assert apply.value.post_data_json == {"code": plan["code"]}
                     print("PASS interrupted setup requested protected inspection; execution intercepted")
                     raise SystemExit(0)
                 if args.queue:
