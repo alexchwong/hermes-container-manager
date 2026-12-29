@@ -25,6 +25,7 @@ SUDO = "/usr/bin/sudo"
 STARTUP_NOTICE = ("Provider startup entries and Ollama cloud settings stay in place. Servers may run while HCM is closed. "
                   "To turn startup off first, cancel and open Configure Local Providers → Advanced → Provider startup.")
 UNINSTALL_OPERATIONS = {"remove-managed", "resume-removal", "uninstall-update"}
+DESKTOP_RETIREMENT_WARNING = "Preserve the unverified Desktop receipt and cached AppImages in the private package directory."
 UNCHANGED_REMOVALS = {"removal-unstarted", "removal-changed", "removal-blocked", "removal-holder", "storage-full", "setup-busy"}
 PROVIDER_OPERATIONS = {"cloud-provider", "cloud-provider-online", "cloud-add-openrouter",
                        "cloud-select-default", "cloud-settings-recover", "cloud-approve-servers", "cloud-withdraw-servers"}
@@ -669,7 +670,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
     if mode is not None or choice is not None or operation in {"inspect-cloud", "inspect-storage", "inspect-recovery", "recover-update", "uninstall-update"}:
         return lifecycle_plan(state, nonce, operation, reference, mode, choice)
     if operation in {"remove-managed", "resume-removal", "reinstall", "recover-transaction"}:
-        from hcm.desktop_client import DESKTOP_RECOVERY_EFFECT, desktop_removal_target, malformed_desktop_target
+        from hcm.desktop_client import desktop_removal_target, malformed_desktop_target
 
         removal = operation in {"remove-managed", "resume-removal"}
         installed = CODE / "hcm/managed_service.py"
@@ -690,7 +691,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         }
         return {**with_sudo([action], effects[operation]), "kind": "managed", "operation": operation,
                 "reference": reference, "nonce": nonce, "target": "Managed Hermes", "desktopTarget": target,
-                "warnings": ([STARTUP_NOTICE] + ([DESKTOP_RECOVERY_EFFECT] if malformed_desktop_target(target) else []))
+                "warnings": ([STARTUP_NOTICE] + ([DESKTOP_RETIREMENT_WARNING] if malformed_desktop_target(target) else []))
                 if removal else [],
                 "settings": [*VOLUMES.values(), "Existing independent applications, Docker and models stay in place."]}
 
@@ -918,7 +919,7 @@ DELETE_WARNING = ("Both Hermes environments, their settings, profiles, chats, fi
 
 def lifecycle_plan(state, nonce, operation, reference, mode, choice):
     """Plan uninstall, reinstall and update recovery. No field has a destructive default."""
-    from hcm.desktop_client import DESKTOP_RECOVERY_EFFECT, desktop_removal_target, malformed_desktop_target
+    from hcm.desktop_client import desktop_removal_target, malformed_desktop_target
     from hcm.managed_service import CODE
 
     package = Path(__file__).resolve().with_name("managed_service.py")
@@ -983,7 +984,7 @@ def lifecycle_plan(state, nonce, operation, reference, mode, choice):
             warnings = ["The ZIP includes saved credentials. It is private but not encrypted."]
         warnings.append(STARTUP_NOTICE)
         if malformed_desktop_target(target):
-            warnings.append(DESKTOP_RECOVERY_EFFECT)
+            warnings.append(DESKTOP_RETIREMENT_WARNING)
     return {**with_sudo([["/usr/bin/python3", "-I", *arguments]], effect), "kind": "managed", "operation": operation,
             "reference": reference, "nonce": nonce, "target": "Managed Hermes", "removalMode": mode, "choice": choice,
             "desktopTarget": target, "settings": settings, "warnings": warnings}
