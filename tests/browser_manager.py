@@ -1366,13 +1366,18 @@ def backup_actions(t):
     expect(t.button(label)).to_be_visible()
     expect(t.button("Create backup")).to_be_visible()
     t.see("0 active Kanban tasks")
-    for status, message in (
-        ("cancelled", "Backup destination selection cancelled. Nothing was stopped or created."),
-        ("refused", "Nothing was stopped or created. Review the current installation and start the backup again."),
-    ):
-        t.values["managed/result"] = dict(status=status, message=message)
+    from test_privilege import CombinedBackupTest
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        refusal, starts = CombinedBackupTest().launch(
+            root, root / "private.zip", b"", injections=(patch("builtins.input", side_effect=[EOFError, ""]),))
+    assert refusal["status"] == "refused" and starts == 0, refusal
+    for result in (dict(status="cancelled", message="Backup destination selection cancelled. Nothing was stopped or created."),
+                   refusal):
+        t.values["managed/result"] = result
         t.click_direct(label, {"operation": op, "reference": OTHER})
-        t.see(message)
+        t.see(result["message"])
         expect(t.button(label)).to_be_visible()
         expect(t.button("Create backup")).to_be_visible()
         expect(t.page.get_by_role("heading", name="Storage & Backups")).to_be_visible()
@@ -1420,6 +1425,18 @@ def backup_actions(t):
     expect(t.button(label)).to_have_count(0)
     assert t.calls[before:] == [("managed/plan", {"operation": op, "reference": OTHER}),
                                 ("managed/apply", {"code": "synthetic"})]
+    before = len(t.calls)
+    t.click("Check storage")
+    assert t.calls[before:] == []
+    inspect(t, "installed")
+    assert t.calls[before:] == [("managed/plan", {"operation": "inspect-recovery"}),
+                                ("managed/apply", {"code": "synthetic"})]
+    t.click("Storage & Backups")
+    before = len(t.calls)
+    scan(t, inventory())
+    assert t.calls[before:] == [("managed/plan", {"operation": "inspect-storage"}),
+                                ("managed/apply", {"code": "synthetic"})]
+    expect(t.button(label)).to_be_visible()
 
 
 def keep_choices(t):

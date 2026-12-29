@@ -1363,7 +1363,9 @@ def run(state, code):
         return 1
     os.close(descriptor)
     payload = None
+    operation = plan.get("operation")
     combined_outcome = {}
+    handled_failure = False
     started = False
     migration_started = False
     try:
@@ -1375,7 +1377,6 @@ def run(state, code):
         current = current_plan(state, plan)
         if current != plan:
             raise ValueError(plan_change(plan, current))
-        operation = plan.get("operation")
         if plan["kind"] == "managed" and operation not in {"inspect-recovery", "inspect-storage", "inspect-cloud", "portable-inspect", "portable-export", COMBINED_BACKUP}:
             (state / "managed-post-purge.json").unlink(missing_ok=True)
         if plan["kind"] == "managed" and operation in UNINSTALL_OPERATIONS:
@@ -1698,16 +1699,19 @@ def run(state, code):
         exit_code = outcome.args[0]
         status, message = protected_engine.PROVIDER_RESULTS[exit_code]
         result.update(status=status, message=message, exitCode=exit_code)
-    except PasswordlessPolicy as error:
-        result.update(message=str(error), sudoPolicy="passwordless")
-    except ValueError as error:
-        result["message"] = str(error)
-    except InterruptedError:
-        result["message"] = "Administrator operation interrupted. Rescan before retrying and keep the terminal open until completion."
-    except subprocess.TimeoutExpired:
-        result["message"] = "Administrator operation timed out. Check Activity and rescan before repeating any steps."
-    except (OSError, subprocess.SubprocessError, EOFError):
-        pass
+    except (ValueError, OSError, subprocess.SubprocessError, EOFError) as error:
+        handled_failure = True
+        if isinstance(error, PasswordlessPolicy):
+            result.update(message=str(error), sudoPolicy="passwordless")
+        elif isinstance(error, ValueError):
+            result["message"] = str(error)
+        elif (operation == COMBINED_BACKUP and not combined_outcome.get("started")
+              and isinstance(error, (InterruptedError, EOFError))):
+            result["message"] = "Backup interrupted. Start Create and export backup again when ready."
+        elif isinstance(error, InterruptedError):
+            result["message"] = "Administrator operation interrupted. Rescan before retrying and keep the terminal open until completion."
+        elif isinstance(error, subprocess.TimeoutExpired):
+            result["message"] = "Administrator operation timed out. Check Activity and rescan before repeating any steps."
     finally:
         if migration_started and result["status"] != "verified":
             if os.path.lexists(plan["unit"]):
@@ -1737,6 +1741,9 @@ def run(state, code):
             result["status"] = combined_outcome["status"]
         elif combined_outcome.get("started") and (result["status"] != "verified" or not cleared):
             result["message"] = combined_backup_failure(combined_outcome)
+        elif cleared and operation == COMBINED_BACKUP and handled_failure and not combined_outcome.get("started"):
+            result["status"] = "refused"
+            result["message"] += " Nothing was stopped or created."
         if not cleared:
             result["status"] = "failed"
             result["message"] += " Could not invalidate the sudo ticket. Run sudo -k in Ubuntu before retrying."

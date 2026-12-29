@@ -1,5 +1,6 @@
 # Development
 
+- Retry a combined backup directly when HCM confirms that nothing was stopped or created.
 - Retry a rejected backup destination in the same terminal. Before deletion, review permanent losses and what survives.
 - Create and export a portable backup in one action, including from the retained-data screen.
 - Read-only checks, fresh setup, deletion and new restores start from their action buttons with private safeguards preserved.

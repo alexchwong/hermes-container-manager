@@ -36,7 +36,8 @@ class CombinedBackupTest(unittest.TestCase):
                "size": len(data), "digest": hashlib.sha256(data).hexdigest()}
     stream = json.dumps(receipt).encode() + b"\n" + receipt["digest"].encode() + b"\n"
 
-    def launch(self, root, destination, stream, *, earlier=(), child_setup="", ticket=0, injections=(), notices=None):
+    def launch(self, root, destination, stream, *, earlier=(), child_setup="", ticket=0, injections=(), notices=None,
+               authentication_error=None):
         plan = {**privilege.with_sudo([[sys.executable, "-c", "pass"]], "Test"),
                 "kind": "managed", "operation": privilege.COMBINED_BACKUP,
                 "reviewUntil": int(time.monotonic()) + 600}
@@ -58,7 +59,7 @@ class CombinedBackupTest(unittest.TestCase):
                              patch("builtins.input", side_effect=[*map(str, earlier), str(destination), "", ""]), *injections):
                 stack.enter_context(boundary)
             printed = stack.enter_context(patch("builtins.print"))
-            auth = stack.enter_context(patch.object(privilege, "verify_policy"))
+            auth = stack.enter_context(patch.object(privilege, "verify_policy", side_effect=authentication_error))
             child = stack.enter_context(patch.object(privilege.subprocess, "Popen", side_effect=start))
             privilege.run(root, code)
             self.assertEqual(privilege.run(root, code), 1)
@@ -162,6 +163,31 @@ class CombinedBackupTest(unittest.TestCase):
                     self.assertIn("A protected backup may have been saved", saved["message"])
 
     def test_before_work_outcome_and_ticket_cleanup(self):
+        rechecks = iter((False, True, False))
+
+        def recheck(state, reviewed):
+            return {**reviewed, "effect": "Target changed"} if next(rechecks) else reviewed
+
+        password_error = ValueError("Sudo authentication failed. Use your Ubuntu account password.")
+        drift = (patch.object(privilege, "current_plan", side_effect=recheck),)
+        for reason, auth_error, injections, ticket, expected, guidance in (
+                ("interrupt", None, (patch("builtins.input", side_effect=[InterruptedError, ""]),), 0,
+                 "refused", "Start Create and export backup again when ready"),
+                ("end of input", None, (patch("builtins.input", side_effect=[EOFError, ""]),), 0,
+                 "refused", "Start Create and export backup again when ready"),
+                ("failed password", password_error, (), 0, "refused", "Use your Ubuntu account password"),
+                ("changed review", None, drift, 0, "refused", "Review a new plan"),
+                ("failed cleanup", password_error, (), 1, "failed", "Run sudo -k in Ubuntu")):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                destination = root / "private.zip"
+                saved, starts = self.launch(root, destination, b"", ticket=ticket, injections=injections,
+                                            authentication_error=auth_error)
+                self.assertEqual((saved["status"], starts), (expected, 0))
+                self.assertEqual("Nothing was stopped or created." in saved["message"], expected == "refused")
+                self.assertIn(guidance, saved["message"])
+                self.assertFalse(destination.exists())
+
         for exit_code, ticket, expected in (
                 (protected_engine.BACKUP_UNSTARTED_EXIT, 0, "refused"),
                 (protected_engine.BACKUP_UNSTARTED_EXIT, 1, "failed"),
