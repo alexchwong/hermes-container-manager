@@ -160,10 +160,7 @@ def independent_source(parent, archive):
             assignments[role + "/default"] = {"profile": profiles[role]["default"],
                                                "folder": managed_backup.identity(folder / "default")}
         with archive.open("xb") as output:
-            # The synthetic fixture supplies its own source policy. The destination
-            # still checks all members with the real reviewed Agent classifier.
-            managed_backup.portable_zip(output, roots, profiles, stores, assignments, parent,
-                                        classify=lambda paths: [False] * len(paths))
+            managed_backup.portable_zip(output, roots, profiles, stores, assignments, parent)
 
 
 # Interrupt the child after the third actual rename, before checkpointing it.
@@ -951,7 +948,12 @@ class Lifecycle:
                   "upgrade pulls", upgrade_pulls, "rollback pulls", rollback_pulls, flush=True)
             marker.unlink()
 
-        self.approve_private(args("agent-upgrade", latest), ["SWITCH"])
+        # Return to the same verified newer Agent saved by the completed upgrade.
+        # The installed target and reuse are observable without another vendor lookup.
+        switch = self.status()["agentSwitch"]
+        assert switch["previousVersion"] == latest["version"] and switch["previousRelation"] == "newer"
+        self.approve_private(args("agent-rollback"), ["SWITCH"])
+        assert self.guard.private_record(config)["agent"] == latest
         before_purge = config.read_bytes()
         since = datetime.now(timezone.utc).isoformat()
         self.call("remove-managed", self.status()["uninstall"]["reference"], "--mode", "keep", package=CODE)
@@ -969,9 +971,26 @@ class Lifecycle:
         preflight()
         with tempfile.TemporaryDirectory() as destination:
             archive = Path(destination) / "transfer.zip"
-            with tempfile.TemporaryDirectory() as source:
-                independent_source(Path(source), archive)
-            assert not Path(source).exists()
+            source_image = self.runtime.IMAGE
+
+            def source_image_present():
+                return subprocess.run(["docker", "image", "inspect", source_image],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+            fixture_owned = not source_image_present()
+            # Produce a genuine historical schedule using the independent source image.
+            # Leave any image that was present at provisioning in the store.
+            if fixture_owned:
+                self.docker("image", "pull", source_image)
+            try:
+                with tempfile.TemporaryDirectory() as source:
+                    independent_source(Path(source), archive)
+                assert not Path(source).exists()
+            finally:
+                if fixture_owned:
+                    self.docker("image", "rm", source_image)
+            if fixture_owned:
+                assert not source_image_present(), "The destination must classify with its reviewed Agent"
             with archive.open("rb") as data:
                 digest = self.backup.file_digest(data.fileno())
             operation = ["portable-restore", self.state]
