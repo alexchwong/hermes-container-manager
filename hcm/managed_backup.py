@@ -378,13 +378,14 @@ def portable_settings(data):
     return json.dumps(clean, sort_keys=True, allow_nan=False).encode(), sorted(dropped)
 
 
-def portable_policy(source, paths, profiles=(), *, folder_archive=False, directories=()):
+def portable_policy(source, paths, profiles=(), *, folder_archive=False, directories=(), classify=None):
     """Private planning input only. Recompute from verified paths on both sides of a transfer.
 
     'settings' requires typed rebuilding, never raw copying. 'hold' requires separate
     non-discoverable storage even when a folder archive is unpacked later.
     """
     from hcm import managed_runtime
+    classify = classify or managed_runtime.private_path_batch
 
     if source not in (*HOMES, "library", "safe") or (source in HOMES and folder_archive):
         raise rejected("Unknown portable data source. Review the four managed locations.")
@@ -395,7 +396,7 @@ def portable_policy(source, paths, profiles=(), *, folder_archive=False, directo
     def flush():
         nonlocal batch, originals
         if batch:
-            for path, private in zip(originals, managed_runtime.private_path_batch(batch), strict=True):
+            for path, private in zip(originals, classify(batch), strict=True):
                 if private:
                     decisions[path] = "exclude"
             batch, originals = [], []
@@ -464,11 +465,11 @@ def portable_policy(source, paths, profiles=(), *, folder_archive=False, directo
     return decisions
 
 
-def portable_tree(source, root, profiles=()):
+def portable_tree(source, root, profiles=(), *, classify=None):
     """Classify all aliases together, before producing any archive or disclosure."""
     entries = describe_tree(root, portable=True)
     decisions = portable_policy(source, (entry["path"] for entry in entries if entry["path"]), profiles,
-                                directories={item["path"] for item in entries if item["type"] == "directory"})
+                                directories={item["path"] for item in entries if item["type"] == "directory"}, classify=classify)
     by_path = {entry["path"]: entry for entry in entries}
     for entry in entries:
         path = entry["path"]
@@ -1033,7 +1034,7 @@ def snapshot_dispatch(directory, boundary):
     return selections
 
 
-def inspect_backups(state, usage, boundary, runtimes, volume_keys, units):
+def inspect_backups(state, usage, boundary, runtimes, volume_keys, units, *, classify=None):
     """Read every payload before reporting integrity. No entry grants permission to delete."""
     parent = state / "backups"
     items = []
@@ -1060,7 +1061,7 @@ def inspect_backups(state, usage, boundary, runtimes, volume_keys, units):
                               "compatible": supported, "dispatch": snapshot_dispatch(path, record["boundary"])})
             elif match and match[1] == "portable":
                 binding = {key: boundary[key] for key in ("owner", "installation")}
-                with checked_portable(state, match[2], binding) as (_, record, _, _):
+                with checked_portable(state, match[2], binding, classify=classify) as (_, record, _, _):
                     category = "portable"
                     items.append({"id": match[2], "kind": category, "created": record["created"],
                                   "compatible": True, "size": record["size"], "digest": record["digest"]})
@@ -1143,6 +1144,8 @@ def attached_review(path):
 
 def portable_header():
     from hcm import managed_runtime
+    # This field is the historical v1/v2 interchange marker, not executable
+    # authority. The reader reevaluates members with its own approved classifier.
     header = {"kind": "hcm-portable", "format": 1, "layout": 1, "runtime": managed_runtime.IMAGE}
     managed_runtime.portable_header(header)
     return header
@@ -1171,7 +1174,7 @@ def portable_folders(stores, profiles, assignments):
     return folders
 
 
-def portable_plan(roots, profiles, folders, held=None):
+def portable_plan(roots, profiles, folders, held=None, *, classify=None):
     """The disclosure is private. Only the manifest and admitted bytes belong in the ZIP."""
     from hcm import managed_folders
     if set(roots) != set(PORTABLE_SOURCES) or len({tuple(identity(p)[:2]) for p in roots.values()}) != 4:
@@ -1179,7 +1182,7 @@ def portable_plan(roots, profiles, folders, held=None):
     trees, disclosure = {}, {}
     for source in PORTABLE_SOURCES:
         names = profiles[source.split("-")[0]] if source in HOMES else ()
-        entries, decisions = portable_tree(source, roots[source], names)
+        entries, decisions = portable_tree(source, roots[source], names, classify=classify)
         disclosure[source] = decisions
         tree = trees[source] = []
         with descriptor(roots[source], DIRECTORY) as root:
@@ -1212,7 +1215,7 @@ def portable_plan(roots, profiles, folders, held=None):
                     for item in entries]
             for entry in tree:
                 entry["mode"] &= 0o700
-            disclosure[prefix] = validate_inactive(prefix, tree)
+            disclosure[prefix] = validate_inactive(prefix, tree, classify=classify)
             versions[prefix] = tree
         if versions:
             manifest.update(format=2, inactive=versions)
@@ -1236,12 +1239,12 @@ def held_origins(held):
         yield group + "/" + source, private_directory(held / source)
 
 
-def validate_inactive(prefix, tree):
+def validate_inactive(prefix, tree, *, classify=None):
     parts = prefix.split("/")
     if (len(parts) != 2 or not re.fullmatch("v[0-9]{8}", parts[0]) or parts[1] not in PORTABLE_SOURCES
             or len(tree) < 2 or any(item["type"] not in {"file", "directory"} for item in tree)):
         raise rejected("Unrecognised inactive origin or member. Preserve the original backup.")
-    policy, _ = validate_tree(parts[1], tree)
+    policy, _ = validate_tree(parts[1], tree, classify=classify)
     if "settings" in policy.values():
         raise rejected("Unexpected settings in inactive storage. Review the original installation.")
     return dict.fromkeys(policy, "inactive")
@@ -1260,10 +1263,10 @@ def portable_file(root, path):
             raise rejected("A portable source changed. Review again.")
 
 
-def portable_zip(output, roots, profiles, stores, assignments, scratch, held=None):
+def portable_zip(output, roots, profiles, stores, assignments, scratch, held=None, *, classify=None):
     from hcm import managed_folders
     folders = portable_folders(stores, profiles, assignments)
-    manifest, disclosure = portable_plan(roots, profiles, folders, held)
+    manifest, disclosure = portable_plan(roots, profiles, folders, held, classify=classify)
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         for source, tree in manifest["trees"].items():
             with descriptor(roots[source], DIRECTORY) as root:
@@ -1288,7 +1291,8 @@ def portable_zip(output, roots, profiles, stores, assignments, scratch, held=Non
         for store in managed_folders.ROLES:
             files = stores[store]
             for identifier in sorted(os.listdir(files.staging)):
-                with managed_folders.portable_folder(files, store, identifier, scratch) as (stream, item, decisions):
+                with managed_folders.portable_folder(files, store, identifier, scratch,
+                                                     classify=classify) as (stream, item, decisions):
                     number = len(manifest["private"])
                     with archive.open(f"private/{number:08d}", "w", force_zip64=True) as dst:
                         shutil.copyfileobj(stream, dst, 1024 * 1024)
@@ -1340,7 +1344,7 @@ def bounded_zip(stream, count_limit):
     return zipfile.ZipFile(stream)
 
 
-def validate_tree(source, tree):
+def validate_tree(source, tree, *, classify=None):
     if not isinstance(tree, list) or not tree or len(tree) > MAX_ENTRIES:
         raise rejected("Invalid portable tree size.")
     known = {}
@@ -1357,7 +1361,7 @@ def validate_tree(source, tree):
     profiles = {path.split("/")[1] for path, kind in known.items()
                 if path.startswith("profiles/") and path.count("/") == 1 and kind == "directory"}
     decisions = portable_policy(source, list(known)[1:], profiles,
-                                directories={path for path, kind in known.items() if kind == "directory"})
+                                directories={path for path, kind in known.items() if kind == "directory"}, classify=classify)
     if any((action == "pause" and known[path] != "file") or
            (action == "container" and known[path] != "directory") for path, action in decisions.items()):
         raise rejected("Invalid profile or scheduler store. Review the backup source.")
@@ -1383,7 +1387,7 @@ def check_assignments(folders, actual_dirs, profiles):
             raise rejected("A portable folder belongs to a different profile.")
 
 
-def check_portable(stream, scratch, byte_limit):
+def check_portable(stream, scratch, byte_limit, *, classify=None):
     """Re-evaluate the entire source, even for a local ZIP with a receipt."""
     from hcm import managed_runtime, managed_folders
     from hcm.store_files import MAX_MOVED_ENTRIES, MAX_ARCHIVE
@@ -1425,7 +1429,7 @@ def check_portable(stream, scratch, byte_limit):
 
             for source in PORTABLE_SOURCES:
                 tree = manifest["trees"][source]
-                decisions, names = validate_tree(source, tree)
+                decisions, names = validate_tree(source, tree, classify=classify)
                 disclosure[source] = decisions
                 count += len(tree)
                 if source in HOMES:
@@ -1451,7 +1455,7 @@ def check_portable(stream, scratch, byte_limit):
                             pass
 
             for prefix, tree in manifest.get("inactive", {}).items():
-                disclosure[prefix] = validate_inactive(prefix, tree)
+                disclosure[prefix] = validate_inactive(prefix, tree, classify=classify)
                 count += len(tree)
                 for i, item in enumerate(tree):
                     if item["type"] == "file":
@@ -1477,7 +1481,7 @@ def check_portable(stream, scratch, byte_limit):
                         if byte_limit < 0 or count > MAX_ENTRIES:
                             raise rejected("The expanded folder archive inventory exceeds the reviewed limits.")
                         paths = [entry.filename.removesuffix("/") for entry in entries]
-                        decisions = portable_policy(store, paths, folder_archive=True, directories={
+                        decisions = portable_policy(store, paths, folder_archive=True, classify=classify, directories={
                             path for path, entry in zip(paths, entries, strict=True) if entry.is_dir()})
                         disclosure[store + "/" + identifier] = decisions
                         for entry, path in zip(entries, paths, strict=True):
@@ -1512,7 +1516,7 @@ def portable_record(state, identifier):
 
 
 @contextmanager
-def checked_portable(state, identifier, binding):
+def checked_portable(state, identifier, binding, *, classify=None):
     path, record = portable_record(state, identifier)
     if any(record.get(k) != v for k, v in binding.items()):
         raise rejected("Check the portable backup's installation and owner.")
@@ -1523,7 +1527,7 @@ def checked_portable(state, identifier, binding):
                 or file_identity(fd) != record["file"] or file_digest(fd) != record["digest"]):
             raise rejected("The portable backup changed. Review storage before continuing.")
         with os.fdopen(fd, "rb", closefd=False) as stream:
-            manifest, disclosure = check_portable(stream, state, shutil.disk_usage(state).free)
+            manifest, disclosure = check_portable(stream, state, shutil.disk_usage(state).free, classify=classify)
             if record["format"] != manifest["format"]:
                 raise rejected("The portable format differs from the protected receipt. Review the selected backup.")
             stream.seek(0)
@@ -1537,7 +1541,7 @@ def checked_portable(state, identifier, binding):
             raise rejected("The portable backup changed during use.")
 
 
-def create_portable(state, binding, roots, profiles, stores, assignments, approve, held=None):
+def create_portable(state, binding, roots, profiles, stores, assignments, approve, held=None, *, classify=None):
     """Build privately. Publish only reviewed bytes after rechecking the four source trees."""
     target = reserve_archive(state, "portable")
     final, receipt, partial = archive_paths(state, target)
@@ -1550,8 +1554,8 @@ def create_portable(state, binding, roots, profiles, stores, assignments, approv
     handle = os.open(partial, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(handle, "w+b") as output:
-            manifest, disclosure = portable_zip(output, roots, profiles, stores, assignments, state, held)
-            output.flush()
+            manifest, disclosure = portable_zip(output, roots, profiles, stores, assignments, state, held, classify=classify)
+            checked, _ = check_portable(output, state, shutil.disk_usage(state).free, classify=classify)
             os.fsync(output.fileno())
             checked, _ = check_portable(output, state, shutil.disk_usage(state).free)
             if checked != manifest:
@@ -1570,7 +1574,7 @@ def create_portable(state, binding, roots, profiles, stores, assignments, approv
             if not approve(record, disclosure):
                 raise rejected("Portable backup cancelled. No ZIP was published.")
             folders = portable_folders(stores, profiles, assignments)
-            repeated, private = portable_plan(roots, profiles, folders, held)
+            repeated, private = portable_plan(roots, profiles, folders, held, classify=classify)
             if (repeated.get("inactive") != manifest.get("inactive")
                     or repeated["trees"] != manifest["trees"] or folders != manifest["folders"]
                     or any(private[key] != disclosure[key] for key in PORTABLE_SOURCES)):
@@ -1580,7 +1584,8 @@ def create_portable(state, binding, roots, profiles, stores, assignments, approv
             for store in managed_folders.ROLES:
                 files = stores[store]
                 for name in sorted(os.listdir(files.staging)):
-                    with managed_folders.portable_folder(files, store, name, state) as (_, item, decisions):
+                    with managed_folders.portable_folder(files, store, name, state,
+                                                         classify=classify) as (_, item, decisions):
                         if decisions != disclosure.get(store + "/" + item["id"]):
                             raise rejected("A private archive changed. Review storage again.")
                         rebuilt.append(item)
@@ -1820,9 +1825,9 @@ def deletion_identity(path, *, home=None):
         return {"file": file_identity(fd), "digest": file_digest(fd), "bytes": info.st_size}
 
 
-def permanent_inventory(state, boundary, runtimes, volume_keys, units):
+def permanent_inventory(state, boundary, runtimes, volume_keys, units, *, classify=None):
     usage = StorageUsage()
-    items = inspect_backups(state, usage, boundary, runtimes, volume_keys, units)
+    items = inspect_backups(state, usage, boundary, runtimes, volume_keys, units, classify=classify)
     if usage.incomplete or any(item["kind"] == "temporary" for item in items):
         raise rejected("Resolve incomplete or temporary backups before deleting anything.")
     parent = state / "backups"

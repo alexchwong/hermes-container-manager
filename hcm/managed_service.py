@@ -29,7 +29,7 @@ import warnings
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hcm import managed_profiles, managed_inference, managed_backup, managed_files, managed_runtime, managed_guard, managed_desktop, protected_engine
-from hcm import cloud_boundary, managed_folders, model_channel
+from hcm import agent_release, cloud_boundary, managed_folders, model_channel
 from hcm.publication import descriptor, exchange, mount_identity
 from hcm.store_files import CloudImports, DIRECTORY
 from hcm.vendor_model import HelperClient, HelperClosed, HelperControl, ModelTokenRefused, TOKEN_REFUSED_EXIT, WindowsHelper, Inspection, valid_boot
@@ -42,7 +42,7 @@ STATE = Path("/var/lib/hermes-config-manager")
 CONFIG = STATE / "owner.json"
 RETAINED = STATE / "retained.json"
 UNIT_PATH = Path("/etc/systemd/system") / SERVICE
-MODULES = ("managed_service", "managed_profiles", "managed_backup", "managed_guard", "managed_inference", "model_channel", "managed_runtime", "managed_files", "managed_folders", "protected_engine", "publication", "store_files", "managed_desktop", "vendor_model", "cloud_boundary")
+MODULES = ("managed_service", "managed_profiles", "managed_backup", "managed_guard", "managed_inference", "model_channel", "managed_runtime", "managed_files", "managed_folders", "protected_engine", "publication", "store_files", "managed_desktop", "vendor_model", "cloud_boundary", "agent_release")
 PREVIOUS_UNIT = f"""[Unit]
 Description=Protected Hermes Config Manager
 Requires=docker.service
@@ -122,9 +122,24 @@ def owner_configuration():
     if not stat.S_ISREG(info.st_mode) or info.st_uid or stat.S_IMODE(info.st_mode) != 0o600:
         raise PermissionError("The protected installation identity could not be verified. Sign in as the original owner and review the existing setup in Agents rather than overwriting it.")
     value = json.loads(CONFIG.read_text())
-    if not isinstance(value, dict) or set(value) != {"owner", "installation", "key"}:
+    if not isinstance(value, dict) or set(value) - {"agent"} != {"owner", "installation", "key"}:
         raise ValueError("Invalid owner installation configuration. Sign in as the original owner and review the existing setup in Agents rather than overwriting it.")
     return value
+
+
+def runtime_for(config):
+    try:
+        record = managed_guard.private_record(STATE / "boundary.json")
+    except FileNotFoundError:
+        record = config
+    if (record.get("owner"), record.get("installation")) != (config["owner"], config["installation"]):
+        raise PermissionError("The runtime record belongs to another installation. Review protected recovery.")
+    identity = agent_release.identity(record["agent"]) if "agent" in record else None
+    if record is not config and identity is not None and record.get("image") != identity["configDigest"]:
+        raise PermissionError("The protected boundary does not match the Agent config digest.")
+    if identity is None and "agent" in config:
+        raise PermissionError("The protected boundary is missing the Agent identity.")
+    return managed_runtime.ManagedDocker(config["owner"], config["installation"], identity=identity)
 
 
 def root_directory(path, mode):
@@ -179,7 +194,7 @@ def completed_purge_reference():
 
 
 def install(owner_state, *, reinstall=False, choice=None, reviewed=None, preparing=None, review_until=0,
-            after_purge=False):
+            after_purge=False, agent=None):
     account = pwd.getpwuid(int(os.environ.get("SUDO_UID", "0")))
     if account.pw_uid <= 0:
         raise PermissionError("Run setup in the existing password-required terminal.")
@@ -220,23 +235,31 @@ def install(owner_state, *, reinstall=False, choice=None, reviewed=None, prepari
         try:
             configuration = owner_configuration()
             existing_owner = True
+            if agent is not None:
+                protected_engine.refuse("recovery-changed")
         except FileNotFoundError:
             existing_owner = False
             if reinstall or reviewed or choice in {"resume", "installed"}:
                 protected_engine.refuse("recovery-changed")
             if not preparing:
                 verify_absence(account.pw_uid, docker_root)
+            if not preparing and (agent is not None or choice == "fresh"):
+                agent = agent_release.review(agent)
             configuration = {"owner": account.pw_uid,
                              "installation": preparation["installation"] if preparing else secrets.token_hex(16),
                              "key": secrets.token_urlsafe(32)}
+            if agent is not None:
+                configuration["agent"] = agent
             publish_file(state, CONFIG.name, json.dumps(configuration).encode("utf-8"), 0o600)
         if preparing and configuration["installation"] != preparation["installation"]:
             protected_engine.refuse("recovery-changed")
         if configuration["owner"] != account.pw_uid:
             raise protected_engine.EngineRefused(protected_engine.FAILURES["setup-owner"], "setup-owner")
 
-        runtime = managed_runtime.ManagedDocker(account.pw_uid, configuration["installation"])
         boundary = STATE / "boundary.json"
+        if boundary.is_symlink() or (reviewed and not reinstall and os.path.lexists(boundary)):
+            protected_engine.refuse("recovery-changed")
+        runtime = runtime_for(configuration)
         retained = retention_record() if os.path.lexists(RETAINED) else None
         kept = retained is not None and retained.get("mode") == "keep"
         removed = retained is not None and retained.get("schema") == REMOVAL_SCHEMA and not kept
@@ -308,8 +331,10 @@ def install(owner_state, *, reinstall=False, choice=None, reviewed=None, prepari
         root_directory(CODE / "hcm", 0o755)
         try:
             print("Checking and pulling the managed Hermes image.", flush=True)
-            managed_runtime.run_engine("image", "pull", managed_runtime.IMAGE, timeout=900,
+            managed_runtime.run_engine("image", "pull", runtime.image_reference, timeout=900,
                                        show_pull_output=sys.stdout.isatty())
+            if runtime.identity is not None:
+                runtime.verify_runtime_image()
         except managed_runtime.RuntimeRefused as error:
             raise protected_engine.EngineRefused(protected_engine.FAILURES["docker-pull"], "docker-pull") from error
         root_directory(managed_runtime.POLICY, 0o700)
@@ -715,7 +740,7 @@ def installed_payload_matches(files):
                for name, digest in digests(payload()).items())
 
 
-LEGACY_UPDATE_OMISSIONS = {"managed_desktop.py", "vendor_model.py", "managed_folders.py", "cloud_boundary.py"}
+LEGACY_UPDATE_OMISSIONS = {"managed_desktop.py", "vendor_model.py", "managed_folders.py", "cloud_boundary.py", "agent_release.py"}
 
 
 def service_version():
@@ -997,7 +1022,7 @@ def remove_managed(reviewed=None):
     config = owner_configuration()
     if int(os.environ.get("SUDO_UID", "0")) != config["owner"]:
         raise PermissionError("Run the reviewed removal from the original owner login.")
-    runtime = managed_runtime.ManagedDocker(config["owner"], config["installation"])
+    runtime = runtime_for(config)
     with state_lock() as state:
         if pending_maintenance() or (STATE / "incident.json").exists():
             raise PermissionError("Recover the interrupted maintenance or security incident before removal.")
@@ -1090,7 +1115,15 @@ def remove_managed(reviewed=None):
 
 
 # Uninstall and update recovery. Every journal is written before the change it describes.
-RUNTIMES = {managed_runtime.IMAGE}
+def archive_runtimes(runtime):
+    return {managed_runtime.IMAGE, runtime.image_reference}
+
+
+def portable_classifier(runtime):
+    if runtime.identity is None:
+        return None
+    runtime.verify_runtime_image()
+    return lambda paths: managed_runtime.private_path_batch(paths, image=runtime.image_reference)
 REMOVAL_SCHEMA = 2
 UPDATE_OPERATION = "service-update-restore"
 ACTIVATION = "update-activation.json"
@@ -1114,7 +1147,7 @@ def owner_runtime():
     config = owner_configuration()
     if int(os.environ.get("SUDO_UID", "0")) != config["owner"]:
         raise PermissionError("Run this reviewed operation from the original owner login.")
-    return config, managed_runtime.ManagedDocker(config["owner"], config["installation"])
+    return config, runtime_for(config)
 
 
 @contextmanager
@@ -1133,7 +1166,7 @@ def home_roots(runtime, root):
 
 
 def archive_binding(config):
-    return {"owner": config["owner"], "installation": config["installation"], "runtime": managed_runtime.IMAGE}
+    return {"owner": config["owner"], "installation": config["installation"], "runtime": runtime_for(config).image_reference}
 
 
 def saved_archive(state, roots, target, config, remember):
@@ -1227,7 +1260,7 @@ def removal_review(guard):
     for role, identity in boundary["roles"].items():
         state = managed_runtime.inspect("container", identity)["State"]
         impact[role] = [identity, state["Running"], state["Paused"], state["StartedAt"]]
-    inventory = managed_backup.archive_inventory(STATE, runtime.installation, runtime.owner, RUNTIMES)
+    inventory = managed_backup.archive_inventory(STATE, runtime.installation, runtime.owner, archive_runtimes(runtime))
     return {"reference": managed_guard.reference(["uninstall", boundary, guard.worker, targets, impact, inventory]),
             "running": [role for role, state in impact.items() if state[1]],
             "archivedRuntimes": len(targets["archived"]), **inventory}, targets
@@ -1723,7 +1756,9 @@ def portable_backup(identifier=None, *, stop_reviewed=False, combined=False, ref
             protected_engine.refuse("setup-maintenance")
         binding = archive_binding(config)
         if identifier:
-            with managed_backup.checked_portable(STATE, identifier, binding) as (source, record, manifest, disclosure):
+            owner_binding = {k: binding[k] for k in ("owner", "installation")}
+            with managed_backup.checked_portable(STATE, identifier, owner_binding,
+                                                classify=portable_classifier(runtime)) as (source, record, manifest, disclosure):
                 if sys.stdout.isatty():
                     raise PermissionError("Use the private owner export operation.")
                 choice = choose_private(
@@ -1813,14 +1848,16 @@ def portable_backup(identifier=None, *, stop_reviewed=False, combined=False, ref
                 return before == (runtime.volume_inventory(root), assignment_fingerprint())
 
             with runtime.stores(root=root) as stores:
-                record = managed_backup.create_portable(STATE, binding, roots, profiles, stores, records, approve, held_controls())
+                record = managed_backup.create_portable(STATE, binding, roots, profiles, stores, records, approve,
+                                                        held_controls(), classify=portable_classifier(runtime))
             print(json.dumps({key: record[key] for key in ("id", "name", "size", "digest")}), flush=True)
         finally:
             if guard:
                 guard.check()
                 start_after_review()
         if combined:
-            with managed_backup.checked_portable(STATE, record["id"], binding) as (source, saved, _, __):
+            with managed_backup.checked_portable(STATE, record["id"], binding,
+                                                classify=portable_classifier(runtime)) as (source, saved, _, __):
                 if (saved["digest"], saved["size"]) != (record["digest"], record["size"]):
                     protected_engine.refuse("recovery-changed")
                 send_portable(source, saved["digest"])
@@ -1858,7 +1895,8 @@ def deletion_plan(runtime, root, scope, selection):
     if ((boundary["owner"], boundary["installation"]) != (runtime.owner, runtime.installation)
             or managed_runtime.mounts_below(STATE)):
         protected_engine.refuse("recovery-changed")
-    inventory = managed_backup.permanent_inventory(STATE, boundary, RUNTIMES, managed_runtime.VOLUMES, SUPPORTED_UNITS)
+    inventory = managed_backup.permanent_inventory(STATE, boundary, archive_runtimes(runtime), managed_runtime.VOLUMES,
+                                                    SUPPORTED_UNITS, classify=portable_classifier(runtime))
     if scope == "delete-backup":
         if selection not in inventory:
             raise PermissionError("Select a verified permanent backup.")
@@ -2150,8 +2188,8 @@ def inspect_storage():
             if managed_backup.ARCHIVE_ID.fullmatch(path.name[8:]):
                 usage.scan("inactiveControls" if path / "held" == active_held else "olderGenerations",
                            managed_backup.private_directory(path))
-        items = managed_backup.inspect_backups(STATE, usage, boundary, RUNTIMES, managed_runtime.VOLUMES,
-                                               SUPPORTED_UNITS)
+        items = managed_backup.inspect_backups(STATE, usage, boundary, archive_runtimes(runtime), managed_runtime.VOLUMES,
+                                               SUPPORTED_UNITS, classify=portable_classifier(runtime))
         if runtime.volume_inventory(root, keys) != inventory:
             raise PermissionError("Storage changed during inspection. Repeat the scan.")
         actions = []
@@ -2318,7 +2356,7 @@ def partial_reference(config, runtime, target):
         unit = None
     owner = CONFIG.lstat()
     proof = managed_guard.reference([config, owner.st_dev, owner.st_ino, owner.st_ctime_ns,
-                                     str(target), code, unit, partial_resources(runtime)])
+                                     str(target), code, unit, runtime.identity, partial_resources(runtime)])
     return {"setupReference": proof, "footprint": "Installed" if unit else "Incomplete"}
 
 
@@ -2361,7 +2399,7 @@ def inspect_records(target=None):
     except PermissionError:
         protected_engine.refuse("setup-owner")
     result = {"state": "installed" if (STATE / "boundary.json").exists() else "incomplete",
-              **managed_backup.archive_inventory(STATE, runtime.installation, runtime.owner, RUNTIMES)}
+              **managed_backup.archive_inventory(STATE, runtime.installation, runtime.owner, archive_runtimes(runtime))}
     if os.path.lexists(STATE / "incident.json"):
         return {**result, "state": "incident"}
     if not os.path.lexists(STATE / DATA_JOURNAL) and os.path.lexists(STATE / PORTABLE_ENABLE):
@@ -2945,7 +2983,7 @@ def begin_reinstall(runtime, record, choice, reviewed):
     no_volume_writers()
     target = None
     if choice != "fresh":
-        inventory = managed_backup.archive_inventory(STATE, runtime.installation, runtime.owner, RUNTIMES)
+        inventory = managed_backup.archive_inventory(STATE, runtime.installation, runtime.owner, archive_runtimes(runtime))
         if not any(entry["id"] == choice and entry["compatible"] for entry in inventory["archives"]):
             raise managed_backup.rejected("Choose a compatible saved ZIP.")
         name, = [path.name for path in (STATE / "backups").iterdir()
@@ -3242,7 +3280,8 @@ def portable_handoff(fd, input_fd, reference):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077
                 or file_digest_changed(stream, record["source"])):
             protected_engine.refuse("recovery-changed")
-        manifest, decisions = managed_backup.check_portable(stream, STATE, shutil.disk_usage(STATE).free)
+        manifest, decisions = managed_backup.check_portable(stream, STATE, shutil.disk_usage(STATE).free,
+                                                            classify=portable_classifier(runtime))
         discard_sockets(roots)
         switch_portable(guard, root, roots, stream, manifest, decisions, record["source"], prepared=record)
 
@@ -3331,7 +3370,12 @@ def restore_input(owner_state, stream, size, *, inspect_only=False, managed=None
         if copy.tell() != size:
             protected_engine.refuse("recovery-changed")
         digest = managed_backup.file_digest(copy.fileno())
-        manifest, decisions = managed_backup.check_portable(copy, scratch, shutil.disk_usage(scratch).free)
+        try:
+            _, source_runtime = owner_runtime()
+        except FileNotFoundError:
+            source_runtime = None
+        classify = portable_classifier(source_runtime) if source_runtime else None
+        manifest, decisions = managed_backup.check_portable(copy, scratch, shutil.disk_usage(scratch).free, classify=classify)
         if inspect_only:
             return
         root = managed_runtime.verify_daemon(owner)
@@ -3339,7 +3383,9 @@ def restore_input(owner_state, stream, size, *, inspect_only=False, managed=None
         with state_lock() as fd:
             if managed:
                 config, _ = owner_runtime()
-                with managed_backup.checked_portable(STATE, managed["id"], archive_binding(config)) as (_, item, _, _):
+                binding = {k: config[k] for k in ("owner", "installation")}
+                with managed_backup.checked_portable(STATE, managed["id"], binding,
+                                                    classify=classify) as (_, item, _, _):
                     if item != managed or digest != item["digest"]:
                         protected_engine.refuse("recovery-changed")
             restore_locked(owner_state, fd, copy, digest, root, owner, disclosure=decisions, size=size)
@@ -3902,7 +3948,7 @@ def repair_service(reviewed_package):
     if not installed_payload_matches(expected["files"]):
         maintain(reference, update=reviewed_package)
         return
-    runtime = managed_runtime.ManagedDocker(config["owner"], config["installation"])
+    runtime = runtime_for(config)
     with state_lock() as state:
         if pending_maintenance() or RETAINED.exists():
             raise PermissionError("Recover the interrupted change before attempting service repair.")
@@ -3923,7 +3969,7 @@ def maintain(reviewed, role=None, names=None, credential_profile=None, remove_pr
     if (account.pw_uid != config["owner"] or account.pw_uid == 0
             or (not update and Path(__file__).resolve() != CODE / "hcm/managed_service.py")):
         raise PermissionError("Only the installed service can perform reviewed maintenance. Start maintenance from Agents using the original protected installation.")
-    runtime = managed_runtime.ManagedDocker(config["owner"], config["installation"])
+    runtime = runtime_for(config)
     with state_lock() as state:
         files = installed_files()
         if update:
@@ -3998,6 +4044,8 @@ def maintain(reviewed, role=None, names=None, credential_profile=None, remove_pr
         if guard.blocked or managed_guard.inventory(runtime, files) != guard.expected:
             raise PermissionError("The protected installation changed. Review its current state before maintenance.")
         if data_operation == "migrate-image":
+            if runtime.identity is not None:
+                raise ValueError("This installation already uses a verified platform manifest.")
             target = managed_runtime.platform_image()
             if target != image:
                 raise PermissionError("The reviewed manifest differs from the installed migration policy. Review the installed service version and choose a compatible approved HCM update.")
@@ -4187,7 +4235,7 @@ def verify_new_key(runtime, stage, network, label):
         "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--user", f"{managed_runtime.AGENT[0]}:{managed_runtime.AGENT[1]}", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec",
         "--mount", f"type=bind,src={stage},dst=/opt/data,readonly",
-        "--env", "HOME=/opt/data", "--entrypoint", "/opt/hermes/.venv/bin/python", managed_runtime.IMAGE,
+        "--env", "HOME=/opt/data", "--entrypoint", "/opt/hermes/.venv/bin/python", runtime.image_reference,
         "-I", "-c", OPENROUTER_CHECK, label) as identity:
         reply = managed_runtime.run_engine("start", "--attach", identity, timeout=30)
     if reply != b"accepted\n":
@@ -4268,7 +4316,7 @@ def inspect_cloud():
             home = managed_profiles.profile_directory(runtime, root, "cloud", profile, profiles)
             try:
                 contents = cloud_files(home)
-                review = managed_runtime.choice_review(home)
+                review = managed_runtime.choice_review(home, image=runtime.image_reference)
                 if contents != cloud_files(home):
                     raise ValueError()
                 results.append(cloud_choice_status(profile, review, contents, policy, verdict, detail))
@@ -4290,7 +4338,7 @@ def check_restored_cloud(runtime):
         raise PermissionError("Verify each restored Cloud profile before launch.")
     for profile in profiles:
         home = managed_profiles.profile_directory(runtime, root, "cloud", profile, profiles)
-        review = managed_runtime.choice_review(home)
+        review = managed_runtime.choice_review(home, image=runtime.image_reference)
         if (not review["override"] and len(review["choices"]) == 2
                 and review["choices"][0]["provider"] == "absent"
                 and all(not choice["inline"] for choice in review["choices"])
@@ -4352,7 +4400,7 @@ def stage_cloud_settings(guard, operation, profile, terminal):
     profiles = runtime.profiles(root, "cloud")
     home = managed_profiles.profile_directory(runtime, root, "cloud", profile, profiles)
     original = cloud_files(home)
-    before = managed_runtime.choice_review(home)
+    before = managed_runtime.choice_review(home, image=runtime.image_reference)
     adding = operation == "cloud-add-openrouter"
     print("For additional providers, use Hermes Desktop in an approved Cloud session. Adding a provider and selecting its default are separate actions.", flush=True)
     label = "hcm-" + secrets.token_hex(12)
@@ -4373,21 +4421,21 @@ def stage_cloud_settings(guard, operation, profile, terminal):
             "--security-opt", "no-new-privileges", "--user", f"{managed_runtime.AGENT[0]}:{managed_runtime.AGENT[1]}",
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec", "--mount", f"type=bind,src={stage},dst=/opt/data",
             "--mount", f"type=bind,src={policy},dst=/etc/hermes,readonly", "--env", "HOME=/opt/data",
-            "--env", f"TERM={terminal}", "--entrypoint", managed_runtime.GATEWAY, managed_runtime.IMAGE, *args,
+            "--env", f"TERM={terminal}", "--entrypoint", managed_runtime.GATEWAY, runtime.image_reference, *args,
         ], env=managed_runtime.ENGINE_ENV, check=False)
         if process.returncode:
             return protected_engine.PROVIDER_CANCELLED if process.returncode in (130, -signal.SIGINT) else protected_engine.PROVIDER_FAILED
         staged = cloud_files(stage)
         if original == staged:
             return protected_engine.PROVIDER_UNCHANGED
-        after = managed_runtime.choice_review(stage)
+        after = managed_runtime.choice_review(stage, image=runtime.image_reference)
         if not provider_change(operation, before, after, original, staged):
             return protected_engine.PROVIDER_INVALID
         if adding:
             verify_new_key(runtime, stage, network, label)
         guard.check()
         if (cloud_files(home) != original or runtime.profiles(root, "cloud") != profiles
-                or managed_runtime.choice_review(home) != before or cloud_files(stage) != staged):
+                or managed_runtime.choice_review(home, image=runtime.image_reference) != before or cloud_files(stage) != staged):
             protected_engine.refuse("recovery-changed")
         transaction = secrets.token_hex(16)
         directory = STATE / ("provider-" + transaction)
@@ -4413,7 +4461,7 @@ def stage_cloud_settings(guard, operation, profile, terminal):
             for key, data in staged.items():
                 if original.get(key) != data:
                     replace_private(home / key, data, 0o600, managed_runtime.AGENT)
-            if (cloud_files(home) != staged or managed_runtime.choice_review(home) != after
+            if (cloud_files(home) != staged or managed_runtime.choice_review(home, image=runtime.image_reference) != after
                     or review_cloud_provider(runtime)[1] not in {"configured", "absent"}):
                 protected_engine.refuse("recovery-changed")
             record["phase"] = "committed"
@@ -4428,7 +4476,7 @@ def configure_cloud(reviewed, *, online=False, operation=None, profile="default"
     if (int(os.environ.get("SUDO_UID", "0")) != config["owner"] or not sys.stdin.isatty()
             or Path(__file__).resolve() != CODE / "hcm/managed_service.py"):
         raise PermissionError("Review Cloud provider setup from the verified owner terminal.")
-    runtime = managed_runtime.ManagedDocker(config["owner"], config["installation"])
+    runtime = runtime_for(config)
     with state_lock() as state:
         guard = managed_guard.Guard(runtime, STATE, installed_files())
         remove_setup(runtime)
@@ -4481,7 +4529,7 @@ def configure_cloud(reviewed, *, online=False, operation=None, profile="default"
                     "--mount", f"type=bind,src={home},dst=/opt/data",
                     "--mount", f"type=bind,src={policy},dst=/etc/hermes,readonly",
                     "--env", "HOME=/opt/data", "--env", f"TERM={terminal}",
-                    "--entrypoint", managed_runtime.GATEWAY, managed_runtime.IMAGE, "model"]
+                    "--entrypoint", managed_runtime.GATEWAY, runtime.image_reference, "model"]
                 if online:
                     with setup_container(runtime, network, *arguments) as identity:
                         process = subprocess.run([*engine, "start", "--attach", "--interactive", identity],
@@ -5465,7 +5513,7 @@ def select_model(reference, role=None, source=None, *, recover_writer=False):
     if (int(os.environ.get("SUDO_UID", "0")) != config["owner"]
             or Path(__file__).resolve() != CODE / "hcm/managed_service.py"):
         raise PermissionError("Use the installed service through the verified owner login.")
-    runtime = managed_runtime.ManagedDocker(config["owner"], config["installation"])
+    runtime = runtime_for(config)
     with state_lock() as state:
         guard = managed_guard.Guard(runtime, STATE, installed_files())
         prior = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None
@@ -6889,7 +6937,7 @@ class RunningModel:
                     # fresh offline review without mutating the supervisor's
                     # cache or taking the guard lock needed to drain this call.
                     runtime = self.guard.runtime
-                    reader = managed_runtime.ManagedDocker(runtime.owner, runtime.installation)
+                    reader = managed_runtime.ManagedDocker(runtime.owner, runtime.installation, identity=runtime.identity)
                     self.checked_cloud_profile(reader, cloud_home, observed)
             current = managed_guard.private_record(MODEL_ROUTE)
             if (self.guard.blocked or interrupted_maintenance() or self.role != role or current.get("revision") != revision
@@ -7281,11 +7329,11 @@ def serve():
         # operation nor the prior session receipt authorises a survivor.
         if os.path.lexists(STATE / SESSION_RECORD) and not os.path.lexists(STATE / "incident.json"):
             config = owner_configuration()
-            runtime = managed_runtime.ManagedDocker(config["owner"], config["installation"])
+            runtime = runtime_for(config)
             managed_guard.Guard(runtime, STATE, installed_files()).trip()
         raise PermissionError("Interrupted maintenance. Preserve the verified backup for recovery. Review the interrupted change in Agents and complete recovery before making further changes.")
     configuration = owner_configuration()
-    runtime = managed_runtime.ManagedDocker(configuration["owner"], configuration["installation"])
+    runtime = runtime_for(configuration)
     guard = managed_guard.Guard(runtime, STATE, installed_files())
     model = RunningModel(guard)
     model.stored = cloud_boundary.inherited()
@@ -7426,7 +7474,7 @@ def serve():
             except protected_engine.EngineRefused:
                 pass
         try:
-            evidence["migrationImage"] = managed_runtime.platform_image()
+            evidence["migrationImage"] = managed_runtime.platform_image() if runtime.identity is None else None
         except managed_runtime.RuntimeRefused:
             evidence["migrationImage"] = None
         root = managed_runtime.verify_daemon(configuration["owner"])
@@ -7639,14 +7687,18 @@ def main():
     parser.add_argument("--stop-binding")
     parser.add_argument("--image")
     parser.add_argument("--assignments")
+    parser.add_argument("--agent")
     parser.add_argument("--review-until", type=int, default=0)
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit("The protected service operation requires the system installer. Launch protected setup from Agents as the original owner.")
     try:
+        if args.agent is not None and (args.operation != "install" or args.choice != "fresh" or args.reference):
+            raise ValueError("A reviewed Agent is accepted only for a fresh installation.")
         if args.operation == "install" and args.owner_state is not None:
             if args.reference or args.choice:
-                install(args.owner_state, reviewed=args.reference, choice=args.choice, review_until=args.review_until)
+                install(args.owner_state, reviewed=args.reference, choice=args.choice, review_until=args.review_until,
+                        agent=agent_release.identity(json.loads(args.agent)) if args.agent is not None else None)
             else:
                 install(args.owner_state)
         elif args.operation == "install-after-purge" and args.owner_state is not None:
@@ -7664,8 +7716,10 @@ def main():
         elif args.operation == "portable-recover" and args.owner_state:
             recover_portable(args.owner_state)
         elif args.operation in {"portable-inspect", "portable-restore"} and args.owner_state and args.backup:
-            config, _ = owner_runtime()
-            with managed_backup.checked_portable(STATE, args.backup, archive_binding(config)) as (source, item, _, _):
+            config, runtime = owner_runtime()
+            binding = {k: config[k] for k in ("owner", "installation")}
+            with managed_backup.checked_portable(STATE, args.backup, binding,
+                                                classify=portable_classifier(runtime)) as (source, item, _, _):
                 restore_input(args.owner_state, source, item["size"], inspect_only=args.operation == "portable-inspect",
                               managed=item)
         elif args.operation in {"portable-inspect", "portable-restore"} and args.owner_state:

@@ -30,6 +30,7 @@ PLATFORM_MANIFESTS = {
 DOCKER = "/usr/bin/docker"
 ENGINE_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/var/lib/hermes-config-manager", "LC_ALL": "C"}
 AGENT = (10000, 10000)
+IMAGE_REFERENCE = re.compile(r"docker\.io/nousresearch/hermes-agent@sha256:[0-9a-f]{64}")
 LABEL = "io.hermes-config-manager.installation"
 VOLUMES = {
     "library": "hcm-cloud-library",
@@ -123,7 +124,8 @@ def role_environment(role, *, native=True):
 
 
 def run_engine(*arguments, timeout=30, payload=None, show_pull_output=False):
-    if show_pull_output and (arguments != ("image", "pull", IMAGE) or payload is not None):
+    if show_pull_output and (len(arguments) != 3 or arguments[:2] != ("image", "pull")
+                             or not IMAGE_REFERENCE.fullmatch(arguments[2]) or payload is not None):
         raise ValueError("Live output is limited to the approved Hermes image pull.")
     try:
         result = subprocess.run([DOCKER, "--host", "unix:///run/docker.sock", *arguments],
@@ -167,7 +169,7 @@ print(json.dumps([private(relative) for relative in json.load(sys.stdin)]))
 """
 
 
-def private_path_batch(paths):
+def private_path_batch(paths, *, image=IMAGE):
     """Evaluate relative names, one batch per verified root. A false result is not export approval."""
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 512
             or any(not isinstance(path, str) or "\\" in path or "\x00" in path
@@ -180,7 +182,7 @@ def private_path_batch(paths):
         "run", "--rm", "--pull", "never", "-i", "--network", "none", "--read-only", "--user", "10000:10000",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec",
         "--env", "HOME=/tmp", "--env", "HERMES_HOME=/tmp/empty",
-        "--entrypoint", "/opt/hermes/.venv/bin/python", IMAGE, "-I", "-c", PRIVATE_PATH_CHECK,
+        "--entrypoint", "/opt/hermes/.venv/bin/python", image, "-I", "-c", PRIVATE_PATH_CHECK,
         payload=payload, timeout=30)
     try:
         result = json.loads(output)
@@ -568,15 +570,28 @@ def private_servers(text):
 
 
 class ManagedDocker:
-    def __init__(self, owner, installation):
+    def __init__(self, owner, installation, *, identity=None):
         if type(owner) is not int or owner <= 0 or not re.fullmatch(r"[0-9a-f]{32}", installation):
             raise ValueError("Invalid managed installation identity. Refresh Agents and select the original protected installation.")
         self.owner = owner
         self.installation = installation
+        self.identity = identity
         self.agent_versions = {}
         self.cloud_review = None
         # Private model servers in the reviewed settings. For the protected service only, never for a report.
         self.cloud_servers = {"servers": [], "localNames": False, "unread": False}
+
+    @property
+    def image_reference(self):
+        return self.identity["image"] if self.identity is not None else IMAGE
+
+    def verify_runtime_image(self, images=None):
+        image = self.resolve_image(self.image_reference, images)
+        if self.identity is not None and (image.get("Id") != self.identity["configDigest"]
+                or image.get("Os") != "linux" or "linux/" + image.get("Architecture", "") != self.identity["platform"]
+                or not (image.get("RootFS") or {}).get("Layers")):
+            raise ResourceConflict("The installed image does not match the reviewed Agent digest and platform. Review recovery in Agents.")
+        return image
 
     def cloud_home(self):
         return self.volume(verify_daemon(self.owner), "cloud-home")
@@ -584,11 +599,11 @@ class ManagedDocker:
     def inspect_role_config(self, role, script, *args, preview=None):
         home = self.volume(verify_daemon(self.owner), role + "-home")
         return run_engine(
-            "run", "--rm", "--network", "none", "--read-only", "--user", f"{AGENT[0]}:{AGENT[1]}",
+            "run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--user", f"{AGENT[0]}:{AGENT[1]}",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec",
             "--mount", f"type=bind,src={home},dst=/opt/data,readonly",
             "--mount", f"type=bind,src={preview or POLICY / role},dst=/etc/hermes,readonly",
-            "--env", "HOME=/opt/data", "--entrypoint", "/opt/hermes/.venv/bin/python", IMAGE,
+            "--env", "HOME=/opt/data", "--entrypoint", "/opt/hermes/.venv/bin/python", self.image_reference,
             "-I", "-c", script, *args, timeout=24,
         )
 
@@ -635,7 +650,7 @@ class ManagedDocker:
         return image
 
     def image(self):
-        return self.resolve_image(IMAGE)["Id"]
+        return self.verify_runtime_image()["Id"]
 
     def compatible_platform_image(self, current, images=None):
         original = self.resolve_image(IMAGE, images)
@@ -712,7 +727,7 @@ class ManagedDocker:
         if not named or state["Running"] or state.get("Paused") or (config.get("Labels") or {}).get(LABEL) != self.installation:
             return False
         role = named[1]
-        platform = config.get("Image", "").removeprefix("docker.io/") == platform_image().removeprefix("docker.io/")
+        platform = self.identity is None and config.get("Image", "").removeprefix("docker.io/") == platform_image().removeprefix("docker.io/")
         mounts = {(entry.get("Type"), entry.get("Name") or entry.get("Source"), entry.get("Destination"), entry.get("RW"))
                   for entry in container["Mounts"]}
         expected = {("volume", VOLUMES[key], target, write) for key, (target, write) in ROLES[role]["volumes"].items()}
@@ -757,7 +772,7 @@ class ManagedDocker:
         config = container.get("Config", {})
         selected = container.get("Image")
         if selected != image:
-            if (config.get("Image", "").removeprefix("docker.io/") != platform_image().removeprefix("docker.io/")
+            if (self.identity is not None or config.get("Image", "").removeprefix("docker.io/") != platform_image().removeprefix("docker.io/")
                     or selected != self.compatible_platform_image(image, images)):
                 raise ResourceConflict("The selected runtime image differs from the reviewed image contents. Do not run this image. Rescan Agents and prepare the approved image again.")
         mounts = {(entry.get("Type"), entry.get("Name") or entry.get("Source"), entry.get("Destination"), entry.get("RW")) for entry in container.get("Mounts", [])}
@@ -814,7 +829,7 @@ class ManagedDocker:
             arguments.extend(("--mount", mount if write else mount + ",readonly"))
         if transaction:
             arguments.extend(("--label", "io.hermes-config-manager.migration=" + transaction))
-        run_engine(*arguments, image or IMAGE, *GATEWAY_ARGS)
+        run_engine(*arguments, image or self.image_reference, *GATEWAY_ARGS)
 
     def prepare(self, *, retained=False, created=None, remember=None, reuse=False, all_new=False):
         """Create missing resources. After an uninstall, accept only recorded new volumes."""
@@ -892,7 +907,7 @@ class ManagedDocker:
                 "--mount", f"type=volume,src={VOLUMES['library']},dst=/library,volume-nocopy,readonly",
                 "--mount", f"type=volume,src={VOLUMES['copy']},dst=/copy,volume-nocopy",
                 "--mount", f"type=bind,src={code},dst=/app,readonly",
-                IMAGE, *COPIER_COMMAND,
+                self.image_reference, *COPIER_COMMAND,
             )
         container = inspect("container", COPIER)
         if expected_id and container["Id"] != expected_id:
@@ -964,7 +979,9 @@ class ManagedDocker:
             profiles = self.profiles(root, role)
             state = found["State"]
             runtime_image = found["Image"]
-            if runtime_image not in self.agent_versions:
+            if self.identity is not None:
+                self.agent_versions[runtime_image] = self.identity["version"]
+            elif runtime_image not in self.agent_versions:
                 version = installed_agent_version(found)
                 if version is not None:
                     self.agent_versions[runtime_image] = version
@@ -1134,13 +1151,13 @@ print(json.dumps(result))
 """
 
 
-def choice_review(home):
-    data = run_engine("run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+def choice_review(home, *, image=IMAGE):
+    data = run_engine("run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL",
                       "--security-opt", "no-new-privileges", "--user", f"{AGENT[0]}:{AGENT[1]}",
                       "--tmpfs", "/tmp:rw,nosuid,nodev,noexec",
                       "--mount", f"type=bind,src={home},dst=/opt/data,readonly",
                       "--mount", f"type=bind,src={POLICY / 'cloud'},dst=/etc/hermes,readonly",
-                      "--env", "HOME=/opt/data", "--entrypoint", "/opt/hermes/.venv/bin/python", IMAGE,
+                      "--env", "HOME=/opt/data", "--entrypoint", "/opt/hermes/.venv/bin/python", image,
                       "-I", "-c", CHOICE_REVIEW, timeout=30)
     result = json.loads(data)
     if len(result["choices"]) != 2:

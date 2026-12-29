@@ -14,6 +14,15 @@ from hcm import desktop_client as desk, privilege as priv
 from hcm.server import LocalServer
 
 
+def reviewed_agent():
+    from hcm import agent_release
+
+    return dict(version="1.2.3", commit="a"*40, tagObject="b"*40, releaseId=42,
+                platform=agent_release.host_platform(), tag="rc.1-v1.2.3",
+                image=agent_release.IMAGE + "@sha256:" + "c"*64,
+                indexDigest="sha256:" + "d"*64, configDigest="sha256:" + "e"*64)
+
+
 class SetupEvidenceTest(unittest.TestCase):
     def test_discovery_distinguishes_inaccessible_from_missing(self):
         from hcm import inventory, managed_service, server
@@ -469,7 +478,7 @@ class LocalSessionTest(unittest.TestCase):
     @patch("hcm.inventory.managed_installation", return_value="Incomplete")
     def test_setup_inspection_bound_to_both_review_routes(self, inventory):
         from types import SimpleNamespace
-        from hcm import server
+        from hcm import agent_release, server
         state = self.server.workspace.state
         record = state / "privilege-test.json"
         completed = SimpleNamespace(poll=lambda: 0)
@@ -521,7 +530,9 @@ class LocalSessionTest(unittest.TestCase):
             self.assertEqual(post("managed/plan", {})[0], 409)
 
             inventory.return_value = "Missing"
-            with patch("hcm.managed_service.STATE", state):
+            candidate = reviewed_agent()
+            with (patch("hcm.managed_service.STATE", state),
+                  patch.object(agent_release, "discover", return_value=candidate) as discover):
                 self.assertEqual(post("managed/plan", {})[0], 409)
                 self.server.popup = completed, record
                 priv.write_record(record, dict(evidence, detailState="absent", recovery={"state": "absent"},
@@ -529,13 +540,23 @@ class LocalSessionTest(unittest.TestCase):
                 _, overview = self.request("/api/overview", **self.auth())
                 self.assertEqual(overview["setupMode"], "fresh")
                 _, plan = post("workflow/plan", {"operation": "setup"})
-                self.assertEqual(plan["steps"][0]["setup"]["mode"], "fresh")
+                step = plan["steps"][0]
+                self.assertEqual(step["setup"]["mode"], "fresh")
+                self.assertEqual(step["setup"]["agent"], candidate)
+                action = step["actions"][0]
+                self.assertEqual(json.loads(action[action.index("--agent") + 1]), candidate)
+                _, direct = post("managed/plan", {})
+                discover.return_value = {**candidate, "configDigest": "sha256:" + "f"*64}
+                self.assertEqual(post("managed/apply", {"code": direct["code"]})[0], 409)
+                discover.return_value = candidate
+                _, plan = post("workflow/plan", {"operation": "setup"})
                 inventory.return_value = "Incomplete"
                 self.assertEqual(post("workflow/apply", {"code": plan["code"]})[0], 409)
                 launch.assert_called_once()
 
     def test_install_preview_does_not_inspect_owner_docker_access(self):
         with (patch("hcm.server.inventory.managed_installation", return_value="Missing"),
+              patch("hcm.agent_release.discover", return_value=reviewed_agent()),
               patch("hcm.managed_service.STATE", self.home / "missing-service"),
               patch("hcm.server.shutil.which", return_value="/usr/bin/xterm"),
               patch("os.getgrouplist", return_value=[100, 101]) as groups,

@@ -393,7 +393,7 @@ def first_install(t):
     import json
     from types import SimpleNamespace
     from unittest.mock import patch
-    from hcm import desktop_client, discovery, inventory, managed_service, privilege, versions
+    from hcm import agent_release, desktop_client, discovery, inventory, managed_service, privilege, versions
 
     state = t.app.workspace.state
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -449,6 +449,11 @@ def first_install(t):
         patch.object(server, "subprocess", SimpleNamespace(Popen=terminal, SubprocessError=RuntimeError, TimeoutExpired=TimeoutError)),
         patch.object(server, "sudo_terminal", return_value="fixture"),
         patch.object(server, "workflow_status", return_value=t.status),
+        patch.object(agent_release, "discover", return_value={
+            "version": "1.2.3", "commit": "a" * 40, "tagObject": "b" * 40, "releaseId": 42,
+            "tag": "rc.1-v1.2.3", "platform": agent_release.host_platform(),
+            "indexDigest": "sha256:" + "c" * 64, "image": agent_release.IMAGE + "@sha256:" + "d" * 64,
+            "configDigest": "sha256:" + "e" * 64}),
         patch.object(managed_service, "STATE", state / "missing-service"),
         patch.object(inventory, "managed_installation", side_effect=lambda: t.overview["managedInstallation"]),
         patch.object(discovery, "docker_evidence", return_value={"socketState": "valid"}),

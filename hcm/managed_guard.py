@@ -54,14 +54,15 @@ def fingerprint(files):
 def retained_inventory(runtime, files, *, root=None, images=None):
     if root is None:
         root = engine.verify_daemon(runtime.owner)
-    image = runtime.resolve_image(engine.IMAGE, images)["Id"]
+    image = runtime.verify_runtime_image(images)["Id"]
     stores = {}
     for key in engine.VOLUMES:
         path = runtime.volume(root, key)
         with descriptor(path, DIRECTORY) as fd:
             stores[key] = engine.directory_identity(fd)
     return {"schema": 1, "installation": runtime.installation, "owner": runtime.owner,
-            "image": image, "volumes": stores, "files": fingerprint(files)}
+            "image": image, "volumes": stores, "files": fingerprint(files),
+            **({"agent": runtime.identity} if runtime.identity is not None else {})}
 
 
 def inventory(runtime, files, *, root=None):

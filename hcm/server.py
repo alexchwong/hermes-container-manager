@@ -280,6 +280,8 @@ def setup_decision(server, installation):
 
 
 def setup_plan(server, nonce, decision):
+    from hcm import agent_release
+
     mode = decision["mode"]
     if mode == "check":
         raise ValueError("Check the previous installation before reviewing setup.")
@@ -287,11 +289,24 @@ def setup_plan(server, nonce, decision):
         workflow_status(server)
     if mode == "clean":
         decision = {"mode": "fresh"}
+    if decision["mode"] == "fresh":
+        decision = {**decision, "agent": agent_release.discover()}
     return managed_plan(server.workspace.state, nonce, setup=decision)
 
 
 def setup_step(plan):
     return next((step["setup"] for step in plan.get("steps", [plan]) if step.get("setup")), None)
+
+
+def setup_matches(server, plan):
+    proof = setup_step(plan)
+    if not proof:
+        return True
+    decision = setup_decision(server, inventory.managed_installation())
+    if decision == {"mode": "clean"}:
+        decision = {"mode": "fresh"}
+    # Compare local setup evidence here. The executor separately rechecks the release.
+    return {key: value for key, value in proof.items() if key != "agent"} == decision
 
 
 def invalidate_setup(server, plan):
@@ -321,15 +336,14 @@ def workflow_result(server):
     plan = result.get("next") or result
     if plan.get("operation") == "setup" and plan.get("stage") == "review":
         approved = server.plans.get("workflow")
-        proof = setup_step(plan)
         if (not approved or plan.get("code") != approved[0] or time.monotonic() >= server.managed_deadline
-                or (proof and proof != setup_decision(server, inventory.managed_installation()))):
+                or not setup_matches(server, plan)):
             return {"status": "interrupted"}
     return result
 
 
 def workflow_plan(server, operation, nonce):
-    from hcm import application_update, desktop_client, discovery, managed_service, managed_runtime
+    from hcm import agent_release, application_update, desktop_client, discovery, managed_service
     home, state = server.workspace.home, server.workspace.state
     setup = operation == "setup"
     installation = inventory.managed_installation()
@@ -337,7 +351,7 @@ def workflow_plan(server, operation, nonce):
     version = managed_service.service_version() if installation == "Installed" else None
     parts = {"service": {"installed": version, "available": code_for(managed_service.digests(managed_service.payload()))},
              "desktop": {"installed": desktop}, "hcm": {"installed": server.app_version},
-             "agent": {"pin": managed_runtime.IMAGE, "eligible": False, "reason": "Pinned runtime is unchanged."}}
+             "agent": {"eligible": False, "reason": "Maintenance does not change the installed runtime."}}
     result = {"operation": operation, "nonce": nonce, "installation": installation,
               "components": parts, "steps": [], "stage": "review"}
     steps = result["steps"]
@@ -387,8 +401,8 @@ def workflow_plan(server, operation, nonce):
     parts["agent"].update(installed=status.get("agentVersion"), image=status.get("image"))
     if not setup:
         try:
-            parts["agent"]["available"] = versions.official_hermes_release()[1]
-        except (HTTPException, OSError, TypeError, ValueError):
+            parts["agent"]["available"] = agent_release.discover()["version"]
+        except ValueError:
             parts["agent"]["available"] = None
     parts["service"].update(eligible=version == "different" and not setup, reference=status["reference"])
     if version == "different":
@@ -957,8 +971,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.workflow = {"status": "cancelled"}
                     self.reply(200, self.server.workflow)
                 else:
-                    proof = setup_step(approved[1])
-                    if proof and proof != setup_decision(self.server, inventory.managed_installation()):
+                    if not setup_matches(self.server, approved[1]):
                         raise ValueError("Setup changed. Check the previous installation again.")
                     record = self.server.workspace.state / ("workflow-" + approved[0] + ".json")
                     write_record(record, {"status": "pending", "operation": approved[1]["operation"],

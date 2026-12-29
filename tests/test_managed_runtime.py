@@ -11,6 +11,25 @@ from hcm.managed_runtime import (
 
 
 class RuntimeInspectionTest(unittest.TestCase):
+    def test_reviewed_runtime_checks_manifest_config_and_platform(self):
+        reference = "docker.io/nousresearch/hermes-agent@sha256:" + "c" * 64
+        config = "sha256:" + "e" * 64
+        runtime = ManagedDocker(1000, "a" * 32, identity={
+            "image": reference, "configDigest": config, "platform": "linux/amd64"})
+        metadata = {"Id": config, "Os": "linux", "Architecture": "amd64",
+                    "RepoDigests": [reference.removeprefix("docker.io/")],
+                    "RootFS": {"Layers": ["sha256:" + "b" * 64]}}
+        with patch("hcm.managed_runtime.inspect", return_value=metadata) as inspect:
+            self.assertEqual(runtime.image(), config)
+            inspect.assert_called_once_with("image", reference)
+            for field, value in (("Architecture", "arm64"), ("Os", "windows"), ("RepoDigests", []),
+                                 ("Id", "sha256:" + "f" * 64), ("RootFS", {})):
+                with self.subTest(field=field), patch.dict(metadata, {field: value}), self.assertRaises(RuntimeRefused):
+                    runtime.image()
+        with patch("hcm.managed_runtime.run_engine") as engine:
+            runtime.create_role("local")
+            self.assertIn(reference, engine.call_args.args)
+
     def test_move_checks_writer_identity_before_releasing_a_pause(self):
         runtime = ManagedDocker(1000, "1" * 32)
         state = {"Pid": 0, "StartedAt": "first", "Running": False, "Paused": False}

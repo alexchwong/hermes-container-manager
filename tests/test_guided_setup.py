@@ -8,7 +8,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from hcm import inventory, managed_runtime as docker, managed_service as service, protected_engine
+from hcm import agent_release, inventory, managed_runtime as docker, managed_service as service, protected_engine
+
+
+def agent_candidate():
+    return dict(version="1.2.3", commit="a"*40, tagObject="b"*40, releaseId=42, tag="rc.1-v1.2.3",
+                platform=agent_release.host_platform(), image=agent_release.IMAGE + "@sha256:" + "c"*64,
+                indexDigest="sha256:" + "d"*64, configDigest="sha256:" + "e"*64)
 
 
 class SetupTest(unittest.TestCase):
@@ -99,6 +105,44 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(service.CONFIG.stat().st_ino, owner)
         self.assertTrue((service.STATE / "boundary.json").is_file())
         self.refuse(second["setupReference"])
+
+    def test_fresh_agent_drift_refuses_before_owner_publication_or_pull(self):
+        agent = agent_candidate()
+        with patch.object(agent_release, "discover", return_value={**agent, "releaseId": 43}):
+            with self.assertRaisesRegex(ValueError, "official Agent release changed"):
+                service.install(self.state, choice="fresh", agent=agent)
+        self.assertFalse(service.CONFIG.exists())
+        self.assertFalse(any(call.args[:2] == ("image", "pull") for call in self.engine.call_args_list))
+        self.prepare.assert_not_called()
+
+    def test_interrupted_verified_install_keeps_selected_agent_and_refuses_wrong_image(self):
+        agent = agent_candidate()
+        local_image = {"Id": "sha256:" + "f"*64, "Os": "linux", "Architecture": agent["platform"].split("/")[1],
+                       "RepoDigests": [agent["image"]], "RootFS": {"Layers": ["layer"]}}
+        with (patch.object(agent_release, "discover", return_value=agent),
+              patch.object(docker, "inspect", return_value=local_image)):
+            with self.assertRaises(protected_engine.EngineRefused) as failure:
+                service.install(self.state, choice="fresh", agent=agent)
+        self.assertEqual(failure.exception.code, "docker-pull")
+        self.prepare.assert_not_called()
+        self.enable.assert_not_called()
+        self.assertIn(agent["image"], self.engine.call_args.args)
+        self.assertEqual(json.loads(service.CONFIG.read_text())["agent"], agent)
+        with patch.object(agent_release, "discover", side_effect=AssertionError("Must load offline")):
+            config = service.owner_configuration()
+            self.assertEqual(service.runtime_for(config).identity, agent)
+            boundary = service.STATE / "boundary.json"
+            record = {"owner": config["owner"], "installation": config["installation"],
+                      "agent": agent, "image": agent["configDigest"]}
+            boundary.write_text(json.dumps(record))
+            boundary.chmod(0o600)
+            self.assertEqual(service.runtime_for(config).image_reference, agent["image"])
+            boundary.write_text(json.dumps({**record, "image": local_image["Id"]}))
+            with self.assertRaisesRegex(PermissionError, "config digest"):
+                service.runtime_for(config)
+            boundary.write_text(json.dumps({k: v for k, v in record.items() if k != "agent"}))
+            with self.assertRaisesRegex(PermissionError, "missing the Agent identity"):
+                service.runtime_for(config)
 
     def test_owner_change_or_disappearance_never_creates_a_new_install(self):
         ref = self.interrupt()

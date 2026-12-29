@@ -6,9 +6,6 @@ import json
 import platform
 import re
 
-from hcm import versions
-
-
 REPOSITORY = "nousresearch/hermes-agent"
 IMAGE = "docker.io/" + REPOSITORY
 GITHUB = "api.github.com"
@@ -17,7 +14,37 @@ INDICES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.di
 MANIFESTS = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 CONFIGS = ("application/vnd.oci.image.config.v1+json", "application/vnd.docker.container.image.v1+json")
 LIMIT = 1024 * 1024
-UNAVAILABLE = "The official stable Hermes Agent image could not be verified."
+UNAVAILABLE = "The official stable Hermes Agent image could not be verified. Check registry and release access, then try again."
+VERSION = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}")
+
+
+def identity(value):
+    if (not isinstance(value, dict) or set(value) != {"version", "commit", "releaseId", "tagObject", "tag",
+                                                       "platform", "indexDigest", "image", "configDigest"}
+            or not isinstance(value["version"], str) or not VERSION.fullmatch(value["version"])
+            or not git_sha(value["commit"]) or not git_sha(value["tagObject"])
+            or type(value["releaseId"]) is not int or value["releaseId"] <= 0
+            or not isinstance(value["tag"], str)
+            or not re.fullmatch(rf"rc\.[1-9][0-9]{{0,5}}-v{re.escape(value['version'])}", value["tag"])
+            or value["platform"] != host_platform() or not digest(value["indexDigest"])
+            or not isinstance(value["image"], str) or not value["image"].startswith(IMAGE + "@")
+            or not digest(value["image"].split("@", 1)[1]) or not digest(value["configDigest"])):
+        raise ValueError(UNAVAILABLE)
+    return value
+
+
+def host_platform():
+    return {"x86_64": "linux/amd64", "aarch64": "linux/arm64"}.get(platform.machine())
+
+
+def review(value):
+    if identity(value) != discover():
+        raise ValueError("The official Agent release changed. Check releases and review the current candidate again.")
+    return value
+
+
+def github(path):
+    return document(request(GITHUB, API + path)[0])
 
 
 def digest(value):
@@ -75,17 +102,21 @@ def discover():
 
 
 def _discover():
-    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
-    release, version = versions.official_hermes_release()
-    if not arch or not version or release.get("tag_name") != f"v{version}" or type(release.get("id")) is not int:
+    platform_name = host_platform()
+    release = github("/releases/latest")
+    tag_name = release.get("tag_name")
+    version = tag_name[1:] if isinstance(tag_name, str) and tag_name.startswith("v") else ""
+    if (not platform_name or not VERSION.fullmatch(version) or release.get("draft") is not False
+            or release.get("prerelease") is not False or type(release.get("id")) is not int):
         raise ValueError(UNAVAILABLE)
-    ref = document(versions.fetch(GITHUB, f"{API}/git/ref/tags/v{version}"))
+    arch = platform_name.split("/")[1]
+    ref = github(f"/git/ref/tags/v{version}")
     tag_object = ref.get("object")
     if (ref.get("ref") != f"refs/tags/v{version}" or not isinstance(tag_object, dict)
             or tag_object.get("type") != "tag" or not git_sha(tag_object.get("sha"))):
         raise ValueError(UNAVAILABLE)
     tag_sha = tag_object["sha"]
-    tag = document(versions.fetch(GITHUB, f"{API}/git/tags/{tag_sha}"))
+    tag = github(f"/git/tags/{tag_sha}")
     commit = tag.get("object")
     if (tag.get("sha") != tag_sha or tag.get("tag") != f"v{version}" or not isinstance(commit, dict)
             or commit.get("type") != "commit" or not git_sha(commit.get("sha"))):
@@ -115,6 +146,6 @@ def _discover():
     manifest = registry_manifest(token, child["digest"], child["digest"], MANIFESTS, child["size"])
     if manifest["mediaType"] != child["mediaType"] or not descriptor(manifest.get("config"), CONFIGS):
         raise ValueError(UNAVAILABLE)
-    return {"version": version, "commit": commit["sha"], "releaseId": release["id"], "tagObject": tag_sha,
+    return identity({"version": version, "commit": commit["sha"], "releaseId": release["id"], "tagObject": tag_sha,
             "tag": attempt, "platform": "linux/" + arch, "indexDigest": index_digest,
-            "image": IMAGE + "@" + child["digest"], "configDigest": manifest["config"]["digest"]}
+            "image": IMAGE + "@" + child["digest"], "configDigest": manifest["config"]["digest"]})

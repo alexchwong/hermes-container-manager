@@ -127,7 +127,7 @@ def checked_folder_members(identifier, archive):
 
 
 @contextmanager
-def portable_folder(files, store, identifier, scratch):
+def portable_folder(files, store, identifier, scratch, *, classify=None):
     """Rebuild a verified private copy without source metadata or excluded members."""
     from hcm.managed_backup import portable_policy, portable_settings
 
@@ -135,7 +135,7 @@ def portable_folder(files, store, identifier, scratch):
         entries = checked_folder_members(identifier, archive)
         folder, timestamp, _ = ARCHIVE.fullmatch(identifier).groups()
         paths = [member.filename.removesuffix("/") for member in entries]
-        decisions = portable_policy(store, paths, folder_archive=True, directories={
+        decisions = portable_policy(store, paths, folder_archive=True, classify=classify, directories={
             path for path, entry in zip(paths, entries, strict=True) if entry.is_dir()})
         if decisions[folder] == "exclude":
             raise FileRequestError("Folder identity conflicts with a private path. Review the archive before export.")

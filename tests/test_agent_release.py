@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from hcm import agent_release as agent, versions
+from hcm import agent_release as agent
 
 
 class AgentReleaseTest(unittest.TestCase):
@@ -21,7 +21,7 @@ class AgentReleaseTest(unittest.TestCase):
         self.child = dict(mediaType=agent.MANIFESTS[0], digest=self.child_digest, size=len(self.child_raw),
                           platform=dict(os="linux", architecture="amd64"))
         self.children = [self.child, dict(self.child, platform=dict(os="linux", architecture="arm64", variant="v8"))]
-        self.enterContext(patch.object(versions, "fetch", side_effect=self.fetch))
+        self.enterContext(patch.object(agent, "github", side_effect=self.fetch))
         self.request = self.enterContext(patch.object(agent, "request", side_effect=self.registry))
         self.machine = self.enterContext(patch.object(agent.platform, "machine", return_value="x86_64"))
         self.corrupt_manifest = None
@@ -34,15 +34,14 @@ class AgentReleaseTest(unittest.TestCase):
     def index(self):
         return self.encode(dict(schemaVersion=2, mediaType=agent.INDICES[0], manifests=self.children))
 
-    def fetch(self, host, path):
-        self.assertEqual(host, "api.github.com")
-        return json.dumps({
-            versions.HERMES_RELEASE_PATH: self.release,
-            f"{agent.API}/git/ref/tags/v1.2.3": self.ref,
-            f"{agent.API}/git/tags/{self.tag_sha}": dict(sha=self.tag_sha, tag="v1.2.3",
+    def fetch(self, path):
+        return {
+            "/releases/latest": self.release,
+            "/git/ref/tags/v1.2.3": self.ref,
+            f"/git/tags/{self.tag_sha}": dict(sha=self.tag_sha, tag="v1.2.3",
                 message=json.dumps({"dockerManifestDigest": self.index()[1], **self.receipt}),
                 object=dict(type="commit", sha=self.commit)),
-        }[path])
+        }[path]
 
     def registry(self, host, path, headers=None):
         if host == "auth.docker.io":

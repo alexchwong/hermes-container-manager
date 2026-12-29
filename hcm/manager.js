@@ -1313,7 +1313,7 @@
         ) +
         small("Storage checks cannot establish LAN or VPN protection.") +
         "<h3>Versions</h3>" +
-        line("Hermes Agent · pinned", boundary?.agentVersion, "gateway") +
+        line("Hermes Agent", boundary?.agentVersion, "gateway") +
         line("Hermes Desktop", release(data.desktopVersion, "desktop-linux"), "monitor") +
         line("HCM", release(data.appVersion, "hcm"), "box") +
         line("Service compatibility", data.serviceVersion) +

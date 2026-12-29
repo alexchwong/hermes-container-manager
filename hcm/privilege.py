@@ -828,6 +828,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
     source = Path(__file__).resolve().parent
     fingerprints = {name: hashlib.sha256((source / (name + ".py")).read_bytes()).hexdigest() for name in MODULES}
     action = ["/usr/bin/python3", "-I", str(source / "managed_service.py"), "install", str(state)]
+    image_settings = []
     if setup:
         action.extend(["--choice", setup["mode"]])
         if setup.get("deadline"):
@@ -836,11 +837,16 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
             action.extend(["--review-until", str(setup["deadline"])])
         if setup["mode"] == "resume":
             action.extend(["--reference", setup["reference"]])
+        if setup["mode"] == "fresh":
+            from hcm import agent_release
+            candidate = agent_release.identity(setup.get("agent"))
+            action.extend(["--agent", json.dumps(candidate, sort_keys=True, separators=(",", ":"))])
+            image_settings = ["Hermes Agent " + candidate["version"], "Image " + candidate["image"]]
     effect = "Prepare the protected Cloud and Local containers, persistent stores and owner file service."
     return {
         **with_sudo([action], effect), **({"setup": setup} if setup else {}),
         "kind": "managed", "nonce": nonce, "sourceDigests": fingerprints, "target": str(CODE),
-        "settings": ["Image " + IMAGE, "Service " + SERVICE, *VOLUMES.values(),
+        "settings": [*image_settings, "Service " + SERVICE, *VOLUMES.values(),
                      "Apply folder guidance for each role, taking precedence over personal environment hints."],
         "warnings": ["Both runtimes remain stopped until their model and client routes are verified.",
                      "Existing Hermes installations are preserved."],

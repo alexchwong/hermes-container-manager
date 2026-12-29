@@ -631,13 +631,14 @@ class HomeArchiveTest(unittest.TestCase):
 
     def test_interrupted_deletion_only_resumes_after_exact_fresh_confirmation(self):
         first, second = self.archive(), self.archive()
-        runtime = Mock(owner=self.binding["owner"], installation=self.binding["installation"])
+        runtime = Mock(owner=self.binding["owner"], installation=self.binding["installation"],
+                       identity=None, image_reference=self.binding["runtime"])
         config = self.state / "owner.json"
         managed_guard.durable_record(config, self.binding)
         boundary = {**self.binding, "files": managed_guard.fingerprint([config])}
         managed_guard.durable_record(self.state / "boundary.json", boundary)
         for name, value in dict(STATE=self.state, RETAINED=self.state / "retained.json",
-                                CONFIG=config, RUNTIMES={"image"}).items():
+                                CONFIG=config).items():
             self.enterContext(patch.object(managed_service, name, value))
         self.enterContext(patch.object(managed_service, "owner_runtime", return_value=(self.binding, runtime)))
         self.enterContext(patch.object(managed_runtime, "verify_daemon", return_value=self.state))
