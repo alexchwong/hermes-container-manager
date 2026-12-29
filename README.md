@@ -74,7 +74,7 @@ Choose **Check storage** to verify saved copies and estimate managed storage. Ma
 
 **Create and export backup** saves a protected backup and writes a full unencrypted ZIP to a new absolute path you choose privately. On an installed system, the button shows which sessions and Kanban tasks will stop. Enter your Ubuntu password once, choose a destination and approve the exact contents in the terminal. Both gateways stay stopped. On the retained-data screen, HCM verifies the retained installation and keeps its data in place.
 
-If the chosen folder fails the destination check, HCM stops before interrupting work. Choose a folder on a Linux filesystem that passes. If needed, copy the finished ZIP to a private location afterward. The ZIP may contain private files and chats. If export fails after the protected backup is saved, check the destination privately, use **Check installation status** and **Check storage**, then use **Export a copy** on the saved backup if needed.
+If a path or folder fails the destination check, the same terminal explains why and asks for another path before stopping work. Press Enter to cancel. Choose a folder on a Linux filesystem that passes the check. If needed, copy the finished ZIP to a private location afterward. The ZIP may contain private files and chats. If the protected result is uncertain, use **Check installation status** and **Check storage**, then use **Export a copy** on the saved backup if needed. If the copy may already exist, check the destination privately first.
 
 **Create backup** saves just the protected ZIP. **Export a copy** on a verified backup offers either the full ZIP or inactive hooks and plugins only. Use a new absolute path in either case.
 

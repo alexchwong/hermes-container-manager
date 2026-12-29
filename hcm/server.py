@@ -108,6 +108,28 @@ def recovery_overview(installation, marker, result):
     return installation, status, mode if mode in ("backup", "delete") else None
 
 
+def popup_overview(server):
+    """Read the private popup result that supplies display evidence."""
+    from hcm.confinement import private_text
+
+    job = server.popup
+    if not job:
+        return False, None
+    process, record = job
+    try:
+        result = json.loads(private_text(record, 512 * 1024))
+        if not isinstance(result, dict) or not isinstance(result.get("recovery", {}), dict):
+            return True, None
+    except (OSError, ValueError):
+        return True, None
+    prior = server.retained_backup_overview
+    if prior and prior[0] == record and (
+            result.get("status") in ("cancelled", "refused")
+            or result.get("status") == "pending" and process is not None and process.poll() is None):
+        return prior[1]
+    return True, result
+
+
 def launcher_terminal():
     try:
         return all(os.isatty(fd) and os.tcgetpgrp(fd) == os.getpgrp() for fd in (0, 1, 2))
@@ -483,6 +505,7 @@ class LocalServer(ThreadingHTTPServer):
         self.managed_deadline = 0
         self.deletion = None
         self.popup = None
+        self.retained_backup_overview = None
         self.vendor_job = None
         self.desktop = desktop
         self.desktop_processes = {}
@@ -779,7 +802,7 @@ class Handler(BaseHTTPRequestHandler):
             desktop_version = desktop["version"]
             from hcm.managed_service import CODE, STATE, service_version
             managed_installation = inventory.managed_installation()
-            marker = result = None
+            marker = None
             try:
                 marker = json.loads(private_text(state / "managed-retained.json", 128))
                 if not isinstance(marker, dict):
@@ -789,14 +812,7 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, ValueError):
                 marker = {}
             # Re-read the terminal result even after a lost HTTP acknowledgement.
-            job = self.server.popup
-            if job:
-                try:
-                    result = json.loads(private_text(job[1], 512 * 1024))
-                    if not isinstance(result, dict) or not isinstance(result.get("recovery", {}), dict):
-                        result = None
-                except (OSError, ValueError):
-                    pass
+            has_display_job, result = popup_overview(self.server)
             # A storage check supersedes recovery evidence. Only the display may
             # follow an unchanged keep marker across that check and its recheck.
             latest = result or {}
@@ -804,7 +820,7 @@ class Handler(BaseHTTPRequestHandler):
             scan = latest.get("storage")
             kept = kept_layout(managed_installation, marker)
             # Display only: the protected service binds reuse to the exact record and volumes.
-            landing = kept and not job and inventory.setup_marker(state / "managed-update.json") == "missing"
+            landing = kept and not has_display_job and inventory.setup_marker(state / "managed-update.json") == "missing"
             reuse = None
             if kept and (landing or (latest.get("status") == "verified" and latest.get("detailState") == "removed"
                                      and latest.get("removalMode") == "keep")):
@@ -1538,6 +1554,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Could not launch xterm. Test xterm from your Ubuntu desktop terminal. "
                                      "On WSL2 check WSLg, then review a new plan.") from None
                 managed_started = kind == "managed"
+                if managed_started and plan.get("operation") == COMBINED_BACKUP and plan.get("reference") is None:
+                    self.server.retained_backup_overview = (record, popup_overview(self.server))
+                else:
+                    self.server.retained_backup_overview = None
                 self.server.popup = (process, record)
                 self.reply(202, {"status": "pending"})
             else:

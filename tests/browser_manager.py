@@ -140,6 +140,15 @@ class Screen:
         self.page.wait_for_timeout(130)
         assert not self.errors, self.errors
 
+    def click_direct(self, name, request, *, index=0):
+        self.direct_plans.add(request["operation"])
+        before = len(self.calls)
+        self.button(name).nth(index).click()
+        self.page.wait_for_timeout(130)
+        expect(self.page.locator("dialog[open]")).to_have_count(0)
+        assert [(path, body) for path, body in self.calls[before:] if path.startswith("managed/")] == [
+            ("managed/plan", request), ("managed/apply", {"code": "synthetic"})]
+
     def see(self, text):
         expect(self.page.locator("body")).to_contain_text(text)
 
@@ -1230,9 +1239,38 @@ def A9(t):
     t.click("Create backup")
     t.see("This ZIP is unencrypted")
     t.click("Cancel")
+    for width in (1340, 420):
+        t.page.set_viewport_size({"width": width, "height": 760})
+        for copy in ("Verify ZIP integrity. No files are replaced.",
+                     "Restore clears both Kanban dispatch lists.",
+                     "Choose the full ZIP or only inactive hooks and plugins in the terminal."):
+            shared = t.page.get_by_text(copy)
+            expect(shared).to_have_count(1)
+            expect(shared).to_be_visible()
+    t.values["managed/result"] = dict(status="verified", portable=dict(id=ID, size=12, digest=REF))
+    t.click_direct("Create backup", {"operation": "portable-create"})
+    t.see("Portable ZIP verified")
     s["backups"].reverse()
     scan(t, s)
+    t.values["managed/result"] = dict(status="verified", portable=dict(id=SECOND, size=12, digest=REF, exported=True))
+    t.click_direct("Export a copy", {"operation": "portable-export", "backup": SECOND})
+    t.see("Private copy verified")
+    for label, fields in (("Verify external ZIP", {}), ("Verify", {"backup": SECOND})):
+        scan(t, s)
+        t.values["managed/result"] = dict(status="verified", message="ZIP integrity verified.")
+        t.click_direct(label, {"operation": "portable-inspect", **fields})
+        t.see("ZIP integrity verified.")
+    scan(t, s)
+
+    def changed_copy(route, body):
+        plan = t.plan_details(body)
+        route.fulfill(json={**plan, "effect": plan["effect"] + " Review the chosen file.", "code": "synthetic"})
+
+    t.values["managed/plan"] = changed_copy
+    before = len(t.calls)
     t.click("Export a copy")
+    expect(t.page.get_by_role("dialog")).to_be_visible()
+    assert t.calls[before:] == [("managed/plan", {"operation": "portable-export", "backup": SECOND})]
     t.see("only inactive hooks and plugins")
     assert t.calls[-1][1] == dict(operation="portable-export", backup=SECOND)
     t.values["managed/result"] = dict(
@@ -1240,6 +1278,7 @@ def A9(t):
     )
     t.approve()
     t.see("Private copy verified")
+    t.values.pop("managed/plan")
     scan(t, dict(s, lowerBound=True, incomplete=["unknown"]))
     expect(t.button("Delete")).to_have_count(0)
     expect(t.button("Restore")).to_have_count(0)
@@ -1263,6 +1302,12 @@ def A10(t):
     t.approve()
     t.see("Both gateways stopped")
     t.see("paused schedules")
+    for fields, index in (({"backup": ID}, 1), ({}, 0)):
+        t.click("Storage & Backups")
+        scan(t, inventory())
+        t.values["managed/result"] = {"status": "verified"}
+        t.click_direct("Replace current data from backup", {"operation": "portable-restore", **fields}, index=index)
+        t.see("Both gateways stopped")
     t.click("Managed Hermes")
     for op, phase, label in (
         ("portable-restore", "preparing", "Resume interrupted restore"),
@@ -1287,7 +1332,7 @@ def backup_actions(t):
     t.rows[0].pop("activeWorkers")
     t.rows[1].pop("activeWorkers")
     impact = [dict(role="cloud", running=True, paused=False, workers=0), dict(role="local", running=False, paused=False)]
-    t.status.update(backupStop=dict(binding=REF, roles=impact), serverStop=dict(role="cloud", workers=0))
+    t.status.update(backupStop=dict(binding=REF, roles=impact))
     t.open()
     t.click("Storage & Backups")
     scan(t, inventory())
@@ -1318,15 +1363,32 @@ def backup_actions(t):
     scan(t, inventory())
     t.rows[0]["activeWorkers"] = 1
     t.focus()
-    expect(t.button(label)).to_have_count(0)
-    t.see("Worker counts changed")
+    expect(t.button(label)).to_be_visible()
+    expect(t.button("Create backup")).to_be_visible()
+    t.see("0 active Kanban tasks")
+    for status, message in (
+        ("cancelled", "Backup destination selection cancelled. Nothing was stopped or created."),
+        ("refused", "Nothing was stopped or created. Review the current installation and start the backup again."),
+    ):
+        t.values["managed/result"] = dict(status=status, message=message)
+        t.click_direct(label, {"operation": op, "reference": OTHER})
+        t.see(message)
+        expect(t.button(label)).to_be_visible()
+        expect(t.button("Create backup")).to_be_visible()
+        expect(t.page.get_by_role("heading", name="Storage & Backups")).to_be_visible()
+        expect(t.page.locator("#outcome")).not_to_contain_text("Check both gateways and recovery")
     t.rows[0].pop("activeWorkers")
-    t.status.pop("serverStop")
+    t.status.pop("backupStop")
     t.focus()
     expect(t.button(label)).to_have_count(0)
     t.click("Create backup")
     expect(t.confirmation()).to_have_text("Create backup")
     t.click("Cancel")
+    t.status["checkedAt"] = None
+    t.focus()
+    expect(t.button(label)).to_have_count(0)
+    expect(t.button("Create backup")).to_have_count(0)
+    t.status["checkedAt"] = 1
     t.rows[0]["running"] = None
     t.focus()
     expect(t.button("Create backup")).to_have_count(0)
@@ -1336,14 +1398,24 @@ def backup_actions(t):
     t.see("Review incident before backing up")
     t.status.pop("incident")
     t.rows[0]["running"] = False
-    t.status["backupStop"]["roles"][0] = dict(role="cloud", running=False, paused=False)
+    impact[0] = dict(role="cloud", running=False, paused=False)
+    t.status["backupStop"] = dict(binding=REF, roles=impact)
     t.focus()
     scan(t, inventory())
     t.see("Stopped")
-    t.values["managed/result"] = {"status": "failed", "message": "Protected backup was saved. Check storage."}
+    t.values["managed/result"] = {"status": "interrupted"}
+    t.click_direct(label, {"operation": op, "reference": OTHER})
+    t.see("The backup or export may have finished")
+    expect(t.button(label)).to_have_count(0)
+    t.open()
+    t.click("Storage & Backups")
+    scan(t, inventory())
+    t.values["managed/result"] = {
+        "status": "failed",
+        "message": "This attempt did not publish a copy. A protected backup may have been saved."}
     before = len(t.calls)
     t.button(label).evaluate("b => { b.click(); b.click() }")
-    t.see("Protected backup was saved")
+    t.see("This attempt did not publish a copy")
     expect(t.page.locator("dialog[open]")).to_have_count(0)
     expect(t.button(label)).to_have_count(0)
     assert t.calls[before:] == [("managed/plan", {"operation": op, "reference": OTHER}),
@@ -1381,6 +1453,9 @@ def exercise_keep_choices(t, unit, package):
 
     def apply(route, body):
         result = t.values["managed/result"]
+        op = t.calls[-2][1]["operation"]
+        t.app.retained_backup_overview = ((t.app.popup[1], server.popup_overview(t.app))
+                                          if op == "portable-create-export" else None)
         if result.get("removalMode") == "keep":
             unit.unlink()
             t.overview.update(desktopPackageStatus="absent", desktopVersion=None)
@@ -1463,14 +1538,17 @@ def exercise_keep_choices(t, unit, package):
             expect(t.button("Review reinstall")).to_be_focused()
 
     remove_keep()
-    t.direct_plans.add("portable-create-export")
-    t.values["managed/result"] = dict(status="cancelled", message="Backup destination selection cancelled before any work stopped.")
-    before = len(t.calls)
-    t.click("Create and export backup")
+    t.values["managed/result"] = dict(status="cancelled", message="Backup destination selection cancelled. Nothing was stopped or created.")
+    t.click_direct("Create and export backup", {"operation": "portable-create-export"})
     t.see("Backup destination selection cancelled")
-    expect(t.page.locator("dialog[open]")).to_have_count(0)
-    assert [(path, body) for path, body in t.calls[before:] if path.startswith("managed/")] == [
-        ("managed/plan", {"operation": "portable-create-export"}), ("managed/apply", {"code": "synthetic"})]
+    expect(t.button("Create and export backup")).to_be_visible()
+    expect(t.button("Reinstall Hermes")).to_be_visible()
+    for width in (1340, 420):
+        t.page.set_viewport_size({"width": width, "height": 760})
+        warning = t.page.get_by_text("Permanent deletion. No backup is made. External copies remain.")
+        expect(warning).to_have_count(1)
+        expect(warning).to_be_visible()
+    t.page.set_viewport_size({"width": 1340, "height": 760})
     t.direct_plans.remove("portable-create-export")
     remove_keep()
     for label, op in (("Create and export backup", "portable-create-export"), ("Delete retained data", "delete-retained")):
@@ -1481,13 +1559,9 @@ def exercise_keep_choices(t, unit, package):
             ("managed/plan", {"operation": op})]
         expect(t.button("Check storage")).to_have_count(0)
         t.click("Cancel")
-    before = len(t.calls)
-    t.click("Delete retained data")
     t.values["managed/result"] = dict(status="verified", purged=True, message="Deletion and setup readiness verified.")
-    t.click("Review deletion in terminal")
+    t.click_direct("Delete retained data", {"operation": "delete-retained"})
     expect(t.button("Install Managed Hermes")).to_be_visible()
-    assert [(path, body) for path, body in t.calls[before:] if path in {"managed/plan", "managed/apply"}] == [
-        ("managed/plan", {"operation": "delete-retained"}), ("managed/apply", {"code": "synthetic"})]
     t.app.popup = None
     t.open()
     expect(t.page.get_by_text("Recovery options", exact=True)).to_have_count(0)
@@ -1495,6 +1569,9 @@ def exercise_keep_choices(t, unit, package):
     expect(t.page.get_by_role("dialog")).to_be_visible()
     assert t.calls[-1] == ("managed/plan", dict(operation="reinstall", choice="fresh", reference=REF))
     t.click("Cancel")
+    t.values["managed/result"] = dict(status="verified", message="Fresh installation verified.")
+    t.click_direct("Install Managed Hermes", dict(operation="reinstall", choice="fresh", reference=REF))
+    t.see("Fresh installation verified.")
     (t.app.workspace.state / "managed-post-purge.json").unlink()
     evidence = {key: "missing" for key in ("systemd unit", "retention marker", "update marker",
                 "HCM-labeled Docker containers", "HCM-labeled Docker volumes", "HCM-labeled Docker networks")}
@@ -1506,6 +1583,9 @@ def exercise_keep_choices(t, unit, package):
         expect(t.page.get_by_role("dialog")).to_be_visible()
         assert t.calls[-1] == ("managed/plan", {"operation": "install-after-purge"})
         t.click("Cancel")
+        t.values["managed/result"] = dict(status="verified", message="Setup after deletion verified.")
+        t.click_direct("Install Managed Hermes", {"operation": "install-after-purge"})
+        t.see("Setup after deletion verified.")
     # Drain the post-scan overview before removing the simulated service layout.
     t.page.wait_for_load_state("networkidle")
     marker.unlink(missing_ok=True)
@@ -1534,6 +1614,15 @@ def A11(t):
     expect(t.button("Delete all backups")).not_to_be_visible()
     t.page.locator("summary").click()
     expect(t.page.locator("details")).to_contain_text("Permanent loss")
+    for width in (1340, 420):
+        t.page.set_viewport_size({"width": width, "height": 760})
+        warnings = t.page.get_by_text("Permanent deletion. No backup is made. External copies remain.")
+        expect(warnings).to_have_count(2)
+        for warning in warnings.all():
+            expect(warning).to_be_visible()
+        for loss in ("All eligible protected permanent backups go.", "Retained volumes, assignments, older data and private folder archives go.",
+                     "Permanent loss of all retained volumes"):
+            expect(t.page.get_by_text(loss)).to_have_count(1)
     for label, op in (
         ("Delete all backups", "delete-backups"),
         ("Delete retained data", "delete-retained"),
@@ -1546,11 +1635,26 @@ def A11(t):
         expect(t.page.locator("dialog").get_by_role("button", name="Review deletion in terminal", exact=True)).to_have_class("hc-btn hc-danger")
         t.see("External copies")
         t.click("Cancel")
+    for label, op, fields in (
+        ("Delete", "delete-backup", {"backup": ID}),
+        ("Delete all backups", "delete-backups", {}),
+        ("Delete retained data", "delete-retained", {}),
+        ("Delete all managed data", "delete-all", {}),
+    ):
+        t.click("Storage & Backups")
+        scan(t, s)
+        inspect(t, "legacy-removed", mode="keep", reference=REF)
+        if label != "Delete" and not t.button(label).is_visible():
+            t.page.get_by_text("Danger zone", exact=True).click()
+        t.values["managed/result"] = dict(status="verified", message="Reviewed deletion verified.")
+        t.click_direct(label, {"operation": op, **fields})
+        t.see("Reviewed deletion verified.")
     t.click("Managed Hermes")
     inspect(t, "maintenance", resume="delete-backup", selection=SECOND, completed=[])
     t.click("Delete")
     assert t.calls[-1][1] == dict(operation="delete-backup", backup=SECOND)
     t.click("Cancel")
+    t.direct_plans.discard("reinstall")
     t.overview.update(managedInstallation="Review required", managedRetained=None)
     t.focus()
     t.values["managed/result"] = dict(status="verified", detailState="backups-only",

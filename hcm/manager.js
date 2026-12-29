@@ -622,6 +622,7 @@
   const protectedOriginal = "Back up both homes, Library and Safe. The protected backup stays.";
   const stopCopy = "Stop managed sessions and the Library copier. Both gateways stay stopped.";
   const zipPlanWarning = "Unencrypted ZIP. Review private contents, replacements and sign-in requirements.";
+  const deleteWarning = "Permanent deletion. No backup is made. External copies remain.";
   const emptyStores = "Verify prior deletion, then install with empty homes and stores. Existing backups stay.";
   const inspectEffects = {
     "inspect-recovery": "Read the protected recovery records. This changes nothing.",
@@ -637,7 +638,7 @@
       [protectedOriginal], [combinedCopy]);
     if (op === "install-after-purge") return fields(emptyStores, [], ["Setup stops if protected records do not verify completed deletion."]);
     if (op.startsWith("delete-")) return fields("Check the complete inventory and confirm deletion privately.",
-      body.backup ? [body.backup] : [], ["Permanent deletion. No backup is made. External copies remain."]);
+      body.backup ? [body.backup] : [], [deleteWarning]);
     if (op === "reinstall" && body.choice === "fresh") return image(p.settings?.[0]) && fields(
       "Reinstall Hermes with two new, empty homes.", [p.settings[0], "Existing Library and Safe stay unchanged. Backups-only setup creates empty stores."],
       ["Ubuntu contacts the image registry to pull the approved image."]);
@@ -861,6 +862,8 @@
           return stage(p.next, null, entry.body.operation);
         }
         if (p.status === "verified") await verified(entry, p, savedInventory);
+        else if (entry.body.operation === combinedBackup && ["cancelled", "refused"].includes(p.status))
+          return notice(p.message);
         else {
           keepScreen = keepIntent = storage = recovery = null;
           if (entry.body.operation === "inspect-recovery") return notice(p.message || "Verification failed. Preserve setup files and check recovery.");
@@ -1389,7 +1392,7 @@
     const choices = [
       ["reuse", "Reinstall Hermes", "Reuse your existing data in place.", "hc-primary"],
       [combinedBackup, combinedLabel, protectedOriginal + " " + combinedCopy],
-      ["delete-retained", "Delete retained data", scopes["delete-retained"][1], "hc-danger"],
+      ["delete-retained", "Delete retained data", scopes["delete-retained"][1] + " " + deletionDisclosure, "hc-danger"],
     ];
     const checkedKeep = retainedKeep() && recovery.phase !== "reinstalling";
     const record = recovery;
@@ -4500,6 +4503,10 @@
     "This ZIP is unencrypted. Known credentials are excluded, but files and chats can still contain secrets.";
   const restoreWarning =
     "Both homes, Cloud Library and Local Safe restore together, replacing any newer data there. The source ZIP and existing backups remain. Both gateways will stay stopped. Cloud may need fresh sign-in. An unverified provider choice can block launch.";
+  const restoreDisclosure = restoreWarning + " Restore clears both Kanban dispatch lists. Review paused schedules before enabling them.";
+  const verifyDisclosure = "Verify ZIP integrity. No files are replaced.";
+  const exportDisclosure = "Choose the full ZIP or only inactive hooks and plugins in the terminal. The protected original stays.";
+  const deletionDisclosure = deleteWarning + " Review secure-erasure needs and revoke credentials separately.";
   const scopes = {
     "delete-backup": [
       "Delete",
@@ -4575,23 +4582,23 @@
 
   function backupEvidence() {
     if (boundary?.incident || statusStale() || !checked(boundary)) return null;
-    const stop = boundary.serverStop;
     const sessions = roles.map(role => rowFor(role));
-    if (sessions.some(row => typeof row.running !== "boolean" || typeof row.paused !== "boolean")) return null;
-    const count = value => Number.isSafeInteger(value) && value >= 0;
-    const conflict = sessions.some(row => row.running && stop?.role === row.environment &&
-      count(row.activeWorkers) && count(stop.workers) && row.activeWorkers !== stop.workers);
-    const impact = sessions.map(({environment: role, running, paused, activeWorkers}) => ({role, running, paused,
-      ...(running ? {workers: count(activeWorkers) ? activeWorkers : stop?.role === role && count(stop.workers) ? stop.workers : null} : {})}));
-    return {reference: boundary.uninstall?.reference, sessions: sessions.map(sessionKey), impact, conflict};
+    if (sessions.some(row => typeof row?.running !== "boolean" || typeof row?.paused !== "boolean")) return null;
+    const reviewed = boundary.backupStop?.roles;
+    const impact = sessions.map(({environment: role, running, paused}) => {
+      const stop = Array.isArray(reviewed) ? reviewed.find(row => row?.role === role) : null;
+      const workers = stop?.running === running && stop.paused === paused && Number.isSafeInteger(stop.workers) && stop.workers >= 0
+        ? stop.workers : null;
+      return {role, running, paused, ...(running ? {workers} : {})};
+    });
+    return {reference: boundary.uninstall?.reference, impact, reviewed: same(impact, reviewed)};
   }
 
   function backupActions() {
     const local = installed();
     const evidence = local ? backupEvidence() : null;
     const completeImpact = evidence?.impact.every(row => !row.running || row.workers !== null);
-    if (local && (!evidence || evidence.conflict)) return desc(evidence?.conflict ?
-      "Worker counts changed. Check installation status and review the running environments before backing up." :
+    if (local && !evidence) return desc(
       "Running state could not be verified. Check installation status before backing up.");
     const impact = evidence?.impact || [];
     const context = () => local ? same(evidence, backupEvidence()) : removed();
@@ -4599,13 +4606,14 @@
       row.paused ? "Paused" : !row.running ? "Stopped" : row.workers === null ? "Running · active workers unknown" :
         "Running · " + row.workers + " active Kanban tasks")).join("");
     return disclose + desc(protectedOriginal) + (local ? desc(stopCopy) : "") + desc(combinedCopy) +
-      actions((!local || valid(evidence.reference) && completeImpact) ? managed(combinedLabel, combinedBackup,
+      actions((!local || valid(evidence.reference) && evidence.reviewed && completeImpact) ? managed(combinedLabel, combinedBackup,
         local ? {reference: evidence.reference} : {}, {direct: true, stopImpact: impact, current: context,
           note: disclose + desc(protectedOriginal) + desc(combinedCopy)}) : "",
       managed("Create backup", "portable-create", {}, {
         direct: !local || completeImpact, current: context,
         note: disclose + desc(protectedOriginal) + (local ? desc(stopCopy) : "") + desc(zipWarning),
-      })) + (local && !completeImpact ? desc("Check current worker activity or stop the running environment first to create and export a backup.") : "");
+      })) + (local && (!evidence.reviewed || !completeImpact)
+        ? desc("Check current worker activity or stop the running environment first to create and export a backup.") : "");
   }
   function copyAction(operation, item, resuming = false) {
     const id = item?.id,
@@ -4655,18 +4663,12 @@
     if (resuming)
       note += line("Completed", Array.isArray(record.completed) ? record.completed.join(", ") : record.phase);
     const disclosure = resuming ? "" : Object.hasOwn(scopes, operation) ? desc(scopes[operation][1]) :
-      operation === "portable-restore" ? desc((id ? "" : "Source: external ZIP. ") + restoreWarning +
-        " Restore clears both Kanban dispatch lists. Review paused schedules before enabling them.") :
-      operation === "portable-inspect" ? desc("Verify ZIP integrity. No files are replaced.") :
-      operation === "portable-export" ? desc("Choose the full ZIP or only inactive hooks and plugins in the terminal. The protected original stays.") : "";
+      !id && operation === "portable-restore" ? desc("Choose the external ZIP privately in the terminal.") : "";
     return disclosure + managed(title, operation, fields, {
       ...(resuming ? inspected(record, current) : { current }),
       direct: !resuming, note,
       confirm: Object.hasOwn(scopes, operation) ? "Review deletion in terminal" : undefined,
     }, style);
-  }
-  function restoreButton() {
-    return storageReady() ? copyAction("portable-restore") : "";
   }
   function resumeStorage(r) {
     if (["portable-restore", "portable-recover"].includes(r.resume)) return copyAction(r.resume, null, true);
@@ -4674,6 +4676,9 @@
     if (r.resume === "delete-backup")
       return fullID(r.selection) ? copyAction(r.resume, { id: r.selection }, true) : "";
     return r.selection === null ? copyAction(r.resume, null, true) : "";
+  }
+  function restoreButton() {
+    return storageReady() ? desc(zipWarning) + desc(restoreDisclosure) + copyAction("portable-restore") : "";
   }
   function backupRow(item, s) {
     const eligible =
@@ -4688,7 +4693,8 @@
       s.actions.includes("delete-backup") &&
       item.id !== recovery?.archive &&
       (s.detailState !== "retained" || removed());
-    return (
+    const exportable = portable && s.actions.includes("portable-export");
+    const html =
       `<article><h3>${esc(summary(item))}</h3>` +
       line(
         "Compatibility",
@@ -4704,12 +4710,12 @@
       }).join("") : "") +
       actions(
         portable && s.actions.includes("portable-inspect") ? copyAction("portable-inspect", item) : "",
-        portable && s.actions.includes("portable-export") ? copyAction("portable-export", item) : "",
+        exportable ? copyAction("portable-export", item) : "",
         portable ? copyAction("portable-restore", item) : "",
         deletable ? copyAction("delete-backup", item) : "",
       ) +
-      "</article>"
-    );
+      "</article>";
+    return {html, deletable, exportable};
   }
   function storagePanel() {
     const s = storage;
@@ -4773,9 +4779,10 @@
             (op) =>
               s.actions.includes(op) && (op === "delete-backups" || (s.detailState === "retained" && removed())),
           )
-          .map((op) => "<div>" + copyAction(op) + desc(scopes[op][1]) + "</div>")
+          .map((op) => "<div>" + copyAction(op) + "</div>")
           .join("")
       : "";
+    const rows = s?.backups?.map(item => backupRow(item, s)) || [];
     return (
       '<h1 class="storage-title">Storage &amp; Backups</h1>' +
       card('<div class="usage"><h2>Storage usage</h2>' + usage + controls + "</div>") +
@@ -4788,16 +4795,19 @@
             : "") +
           (storageReady()
             ? (allowed && s.actions.includes("portable-create") ? backupActions() : "") +
-              actions(copyAction("portable-inspect"), restoreButton())
+              desc(verifyDisclosure) + desc(restoreDisclosure) +
+              (rows.some(row => row.exportable) ? desc(exportDisclosure) : "") +
+              actions(copyAction("portable-inspect"), copyAction("portable-restore"))
             : desc(
                 boundary?.incident ? "Use Managed Hermes → Review incident before backing up." :
                   "Check installation status and finish cleanup or review service compatibility under Managed Hermes.",
               )) +
-          (s?.backups?.map((item) => backupRow(item, s)).join("") ||
+          (rows.some(row => row.deletable) ? desc(deletionDisclosure) : "") +
+          (rows.map(row => row.html).join("") ||
             desc(allowed ? "No saved copies found." : "Inventory unverified.")),
       ) +
       (bulk
-        ? `<details class="manager-card" ${dangerOpen ? "open" : ""}><summary>Danger zone</summary>${bulk}</details>`
+        ? `<details class="manager-card" ${dangerOpen ? "open" : ""}><summary>Danger zone</summary>${desc(deletionDisclosure)}${bulk}</details>`
         : "")
     );
   }

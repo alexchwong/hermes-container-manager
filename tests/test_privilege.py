@@ -8,11 +8,12 @@ import select
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import mock_open, patch
 from subprocess import CompletedProcess
 
-from hcm import privilege
+from hcm import privilege, protected_engine
 from hcm.privilege import DEFAULTS, SUDO, supported_listing, verify_policy
 
 
@@ -35,9 +36,10 @@ class CombinedBackupTest(unittest.TestCase):
                "size": len(data), "digest": hashlib.sha256(data).hexdigest()}
     stream = json.dumps(receipt).encode() + b"\n" + receipt["digest"].encode() + b"\n"
 
-    def launch(self, root, destination, stream, *, child_setup="", ticket=0, injections=()):
+    def launch(self, root, destination, stream, *, earlier=(), child_setup="", ticket=0, injections=(), notices=None):
         plan = {**privilege.with_sudo([[sys.executable, "-c", "pass"]], "Test"),
-                "kind": "managed", "operation": privilege.COMBINED_BACKUP}
+                "kind": "managed", "operation": privilege.COMBINED_BACKUP,
+                "reviewUntil": int(time.monotonic()) + 600}
         code = privilege.code_for(plan)
         record = root / f"privilege-{code}.json"
         privilege.write_record(record, {"status": "pending", "plan": plan})
@@ -50,18 +52,23 @@ class CombinedBackupTest(unittest.TestCase):
 
         with ExitStack() as stack:
             for boundary in (patch.object(privilege, "open", mock_open(), create=True), patch("sys.stdin.isatty", return_value=True),
-                             patch("sys.stdout.isatty", return_value=True), patch("signal.signal"), patch("builtins.print"),
+                             patch("sys.stdout.isatty", return_value=True), patch("signal.signal"),
                              patch.object(privilege, "current_plan", return_value=plan),
                              patch.object(privilege, "invoke", return_value=result(ticket)),
-                             patch("builtins.input", side_effect=[str(destination), ""]), *injections):
+                             patch("builtins.input", side_effect=[*map(str, earlier), str(destination), "", ""]), *injections):
                 stack.enter_context(boundary)
+            printed = stack.enter_context(patch("builtins.print"))
             auth = stack.enter_context(patch.object(privilege, "verify_policy"))
             child = stack.enter_context(patch.object(privilege.subprocess, "Popen", side_effect=start))
             privilege.run(root, code)
             self.assertEqual(privilege.run(root, code), 1)
             auth.assert_called_once_with(plan)
+            if notices is not None:
+                notices.extend(str(item.args[0]) for item in printed.call_args_list if item.args)
         saved = json.loads(record.read_text())
-        self.assertNotIn(str(destination), record.read_text())
+        for path in (*earlier, destination):
+            if path:
+                self.assertNotIn(str(path), record.read_text())
         self.assertFalse(any(path.name.startswith((".hcm-", ".partial-")) for path in root.iterdir()))
         return saved, child.call_count
 
@@ -109,15 +116,33 @@ class CombinedBackupTest(unittest.TestCase):
                     injections = (patch.object(privilege.os, "stat", side_effect=unavailable),)
                 elif scenario == "no-publication":
                     injections = (patch.object(privilege, "publish_owner_zip", side_effect=OSError),)
-                saved, starts = self.launch(root, path, self.stream + self.data, injections=injections)
-                self.assertEqual((saved["status"], starts), ("failed", 0))
+                notices = []
+                saved, starts = self.launch(root, "", self.stream + self.data, earlier=(path,),
+                                            injections=injections, notices=notices)
+                self.assertEqual((saved["status"], starts), ("cancelled", 0))
+                self.assertIn("Nothing was stopped or created.", saved["message"])
                 if scenario in ("no-publication", "lookup"):
-                    self.assertIn("Linux filesystem", saved["message"])
-                    self.assertIn("unencrypted", saved["message"])
+                    self.assertTrue(any("Linux filesystem" in message and "unencrypted" in message for message in notices))
                 if scenario == "existing":
                     self.assertEqual(path.read_bytes(), b"existing")
                 elif scenario != "length":
                     self.assertFalse(path.exists())
+
+    def test_correct_destination_in_same_authenticated_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            occupied = root / "occupied.zip"
+            occupied.write_bytes(b"existing")
+            destination = root / "valid.zip"
+            notices = []
+            saved, starts = self.launch(root, destination, self.stream + self.data,
+                                        earlier=(root / "missing" / "first.zip", occupied), notices=notices)
+            self.assertEqual((saved["status"], starts), ("verified", 1))
+            self.assertTrue(any("folder does not exist" in message for message in notices))
+            self.assertTrue(any("Existing files are preserved" in message for message in notices))
+            self.assertEqual(occupied.read_bytes(), b"existing")
+            self.assertEqual(destination.read_bytes(), self.data)
+            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o600)
 
     def test_stream_failures_leave_no_copy(self):
         for stream, saved_receipt in ((b"", False), (b"instrumentation\n" + self.stream, False),
@@ -132,6 +157,24 @@ class CombinedBackupTest(unittest.TestCase):
                 self.assertFalse(path.exists())
                 self.assertEqual(self.receipt["name"] in saved["message"], saved_receipt)
                 self.assertIn("Check installation status", saved["message"])
+                self.assertIn("This attempt did not publish a copy", saved["message"])
+                if not saved_receipt:
+                    self.assertIn("A protected backup may have been saved", saved["message"])
+
+    def test_before_work_outcome_and_ticket_cleanup(self):
+        for exit_code, ticket, expected in (
+                (protected_engine.BACKUP_UNSTARTED_EXIT, 0, "refused"),
+                (protected_engine.BACKUP_UNSTARTED_EXIT, 1, "failed"),
+                (1, 0, "failed")):
+            with self.subTest(exit_code=exit_code, ticket=ticket), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                destination = root / "private.zip"
+                saved, starts = self.launch(root, destination, b"", child_setup=f"raise SystemExit({exit_code})", ticket=ticket)
+                self.assertEqual((saved["status"], starts), (expected, 1))
+                self.assertEqual("Nothing was stopped or created" in saved["message"],
+                                 exit_code == protected_engine.BACKUP_UNSTARTED_EXIT)
+                self.assertEqual("sudo -k" in saved["message"], bool(ticket))
+                self.assertFalse(destination.exists())
 
     def test_late_failure_preserves_published_copy(self):
         for directory_sync in (False, True):

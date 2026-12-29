@@ -1165,7 +1165,11 @@ def receive_combined_backup(command, output, outcome):
             return bytes(line)
 
         try:
-            receipt = backup_receipt(header(1024))
+            line = header(1024)
+            if not line and child.wait(timeout=60) == protected_engine.BACKUP_UNSTARTED_EXIT:
+                outcome["status"] = "refused"
+                raise ValueError(protected_engine.FAILURES["backup-unstarted"])
+            receipt = backup_receipt(line)
             outcome["receipt"] = receipt
             if header(65) != (receipt["digest"] + "\n").encode():
                 raise ValueError("The backup digest did not match the protected receipt.")
@@ -1210,6 +1214,12 @@ def create_export_portable(command, destination, outcome):
                 outcome["published"] = True
                 os.fsync(directory)
                 outcome["synced"] = True
+    except InterruptedError:
+        raise
+    except (FileNotFoundError, NotADirectoryError) as error:
+        if outcome.get("started"):
+            raise
+        raise ValueError("The folder does not exist or a parent is not a directory. Choose a ZIP in an existing folder.") from error
     except (OSError, RuntimeError) as error:
         if outcome.get("started"):
             raise
@@ -1223,8 +1233,8 @@ def create_export_portable(command, destination, outcome):
 def combined_backup_failure(outcome):
     receipt = outcome.get("receipt")
     if not receipt:
-        return ("The backup or export may have finished. Check installation status and storage, and inspect "
-                "the selected destination privately before exporting again.")
+        return ("This attempt did not publish a copy. A protected backup may have been saved. "
+                "Check installation status and Check storage, then use Export a copy from the protected backup if needed.")
     message = "Protected backup " + receipt["name"] + " was saved. "
     if outcome.get("synced"):
         message += "The unencrypted copy was verified at the selected destination. "
@@ -1424,10 +1434,22 @@ def run(state, code):
                 path = Path(input("New private ZIP destination (absolute path): "))
                 process = export_portable([SUDO, "-n", "--", *action], path)
             elif operation == COMBINED_BACKUP:
-                selected = input("New private ZIP destination (absolute path, Enter cancels): ")
-                if not selected:
-                    raise ValueError("Backup destination selection cancelled before any work stopped.")
-                process = create_export_portable([SUDO, "-n", "--", *action], Path(selected), combined_outcome)
+                while True:
+                    selected = input("New private ZIP destination (absolute path, Enter cancels): ")
+                    if not selected:
+                        combined_outcome["status"] = "cancelled"
+                        raise ValueError("Backup destination selection cancelled. Nothing was stopped or created.")
+                    if time.monotonic() >= plan["reviewUntil"]:
+                        combined_outcome["status"] = "refused"
+                        raise ValueError("The backup review expired. Nothing was stopped or created. Start the backup again.")
+                    try:
+                        process = create_export_portable([SUDO, "-n", "--", *action], Path(selected), combined_outcome)
+                    except ValueError as error:
+                        if combined_outcome.get("started"):
+                            raise
+                        print(str(error), flush=True)
+                    else:
+                        break
             else:
                 process = invoke([SUDO, "-n", "--", *action],
                                  capture=not stream_install and not interactive and operation != "portable-recover",
@@ -1711,7 +1733,9 @@ def run(state, code):
             cleared = invoke([SUDO, "-k"], capture=True).returncode == 0
         except (OSError, subprocess.SubprocessError):
             cleared = False
-        if combined_outcome.get("started") and (result["status"] != "verified" or not cleared):
+        if combined_outcome.get("status"):
+            result["status"] = combined_outcome["status"]
+        elif combined_outcome.get("started") and (result["status"] != "verified" or not cleared):
             result["message"] = combined_backup_failure(combined_outcome)
         if not cleared:
             result["status"] = "failed"

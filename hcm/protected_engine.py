@@ -36,6 +36,9 @@ ASSIGNMENT_EXITS = {
 }
 ASSIGNMENT_FAILURES = {status: code for code, status in ASSIGNMENT_EXITS.items()}
 
+# The combined backup stream stays empty when its protected review is refused before work.
+BACKUP_UNSTARTED_EXIT = 72
+
 
 def assignment_failure(status):
     from hcm.vendor_model import TOKEN_REFUSED_EXIT
@@ -87,6 +90,7 @@ FAILURES = {
     "backup-missing": "Required backup data is missing. Keep the snapshot and select another verified backup.",
     "backup-changed": "Backup contents differ from the verified snapshot. Choose another backup.",
     "backup-rejected": "The selected backup could not be verified. Keep it for inspection and review another backup.",
+    "backup-unstarted": "Nothing was stopped or created. Review the current installation and start the backup again.",
     "archive-rejected": "The selected ZIP could not be verified. Nothing was restored from it. Keep it for inspection, then choose another backup or start fresh.",
     "archive-destination": "A new Hermes home already contains data. Nothing was overwritten. Check the managed volumes before retrying the reinstall.",
     "removal-changed": "The installation changed after review. Nothing was removed. Rescan and review the uninstall again.",

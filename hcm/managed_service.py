@@ -1700,7 +1700,7 @@ def send_portable(source, digest):
     shutil.copyfileobj(source, sys.stdout.buffer, 1024 * 1024)
 
 
-def backup_stop_impact(review, observed, active):
+def backup_stop_impact(review, observed, active, *, refusal="recovery-changed"):
     roles = []
     for role in managed_runtime.ROLES:
         state = observed[role]["State"]
@@ -1711,7 +1711,7 @@ def backup_stop_impact(review, observed, active):
     running = [row["role"] for row in roles if row["running"]]
     if (not review.get("reference") or set(running) != set(review["running"])
             or running != ([active["role"]] if active else [])):
-        protected_engine.refuse("recovery-changed")
+        protected_engine.refuse(refusal)
     return {"roles": roles, "binding": managed_guard.reference([review["reference"], roles, active])}
 
 
@@ -1746,7 +1746,7 @@ def portable_backup(identifier=None, *, stop_reviewed=False, combined=False, ref
         if combined and (sys.stdout.isatty() or time.monotonic() >= review_until
                          or retained_path != (reference is None)
                          or retained_path and os.path.lexists(UNIT_PATH)):
-            protected_engine.refuse("recovery-changed")
+            protected_engine.refuse("backup-unstarted")
         root = managed_runtime.verify_daemon(runtime.owner)
         guard = None
         if retained_path:
@@ -1765,12 +1765,15 @@ def portable_backup(identifier=None, *, stop_reviewed=False, combined=False, ref
                 protected_engine.refuse("recovery-changed")
             if combined:
                 observed = {role: runtime.role(role, guard.expected["image"]) for role in managed_runtime.ROLES}
-                active = assignment_session(guard, observed)
+                try:
+                    active = assignment_session(guard, observed)
+                except (AssignmentRefused, PermissionError):
+                    protected_engine.refuse("backup-unstarted")
                 current = removal_review(guard)[0]
-                impact = backup_stop_impact(current, observed, active)
+                impact = backup_stop_impact(current, observed, active, refusal="backup-unstarted")
                 if (reference != current["reference"] or stop_binding != impact["binding"]
                         or time.monotonic() >= review_until):
-                    protected_engine.refuse("recovery-changed")
+                    protected_engine.refuse("backup-unstarted")
             else:
                 review, _ = removal_review(guard)
                 if not stop_reviewed and not choose_private(
@@ -7780,6 +7783,9 @@ def main():
         if args.operation == "assign-servers" and code in protected_engine.ASSIGNMENT_EXITS:
             print(protected_engine.FAILURES[code], file=sys.stderr)
             raise SystemExit(protected_engine.ASSIGNMENT_EXITS[code]) from None
+        if args.operation == "portable-create-export" and code == "backup-unstarted":
+            print(protected_engine.FAILURES[code], file=sys.stderr)
+            raise SystemExit(protected_engine.BACKUP_UNSTARTED_EXIT) from None
         if code == "update-cleanup":
             raise SystemExit(UPDATE_CLEANUP_EXIT) from None
         raise SystemExit(protected_engine.FAILURES[code]) from None

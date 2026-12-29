@@ -95,8 +95,9 @@ class CombinedBackupTest(unittest.TestCase):
                         self.active["workers"] = 1
                     else:
                         self.session.side_effect = PermissionError("count unavailable")
-                    with self.assertRaises((PermissionError, protected_engine.EngineRefused)):
+                    with self.assertRaises(protected_engine.EngineRefused) as refusal:
                         self.run_backup()
+                    self.assertEqual(refusal.exception.code, "backup-unstarted")
                 self.quiesce.assert_not_called()
                 self.create.assert_not_called()
                 self.start.assert_not_called()
@@ -114,6 +115,22 @@ class CombinedBackupTest(unittest.TestCase):
         with self.assertRaises(OSError):
             self.run_backup()
         self.checked.assert_not_called()
+        self.assertEqual(json.loads(self.output.buffer.getvalue()), self.record)
+
+    def test_installed_cancellation_and_reopen_drift_follow_quiesce(self):
+        self.review_private.return_value = False
+        with self.assertRaises(managed_backup.BackupRejected):
+            self.run_backup()
+        self.assertEqual(self.events, ["stop", "start"])
+        self.assertFalse(self.output.buffer.getvalue())
+
+        self.events.clear()
+        self.review_private.return_value = True
+        self.checked.side_effect = lambda *args: protected_engine.refuse("recovery-changed")
+        with self.assertRaises(protected_engine.EngineRefused) as refusal:
+            self.run_backup()
+        self.assertEqual(refusal.exception.code, "recovery-changed")
+        self.assertEqual(self.events, ["stop", "saved", "start"])
         self.assertEqual(json.loads(self.output.buffer.getvalue()), self.record)
 
     def test_retained_success_and_cancellation_start_no_service(self):
@@ -135,8 +152,9 @@ class CombinedBackupTest(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.run_backup(retained=True)
         self.unit.touch()
-        with self.assertRaises(protected_engine.EngineRefused):
+        with self.assertRaises(protected_engine.EngineRefused) as refusal:
             self.run_backup(retained=True)
+        self.assertEqual(refusal.exception.code, "backup-unstarted")
         self.verify_kept.assert_called_once()
         self.create.assert_not_called()
         self.quiesce.assert_not_called()

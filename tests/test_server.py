@@ -797,6 +797,7 @@ class LocalSessionTest(unittest.TestCase):
     def test_combined_backup_shapes_and_single_use(self):
         import io
         from contextlib import nullcontext
+        from types import SimpleNamespace
 
         reference = "a" * 64
         roles = [{"role": role, "running": False, "paused": False} for role in ("cloud", "local")]
@@ -828,6 +829,12 @@ class LocalSessionTest(unittest.TestCase):
             start.assert_not_called()
             install.return_value = "Missing"
             retained.return_value = "retained"
+            state = self.server.workspace.state
+            previous = state / "previous-recovery.json"
+            priv.write_record(state / "managed-retained.json", {"status": "retained", "mode": "keep"})
+            priv.write_record(previous, {"status": "verified", "detailState": "legacy-removed",
+                                         "recovery": {"state": "legacy-removed", "mode": "keep"}})
+            self.server.popup = (SimpleNamespace(poll=lambda: 0), previous)
             with patch("hcm.managed_service.UNIT_PATH", self.server.workspace.state / "missing.service"):
                 code, plan = post("plan", operation)
                 self.assertEqual(code, 200, plan)
@@ -844,6 +851,21 @@ class LocalSessionTest(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(public["message"], message)
             self.assertNotIn("portable", public)
+            _, overview = self.request("/api/overview", **self.auth())
+            self.assertIsNone(overview["managedRetained"])
+            for known in ("cancelled", "refused"):
+                message = "Nothing was stopped or created. Review the current installation and start the backup again."
+                write_record(path, {"status": known, "message": message})
+                code, public = self.request("/api/managed/result", **self.auth())
+                self.assertEqual((code, public["status"], public["message"]), (200, known, message))
+                _, overview = self.request("/api/overview", **self.auth())
+                self.assertEqual(overview["managedRetained"], "retained")
+            write_record(path, {"status": "pending", "plan": operation})
+            code, public = self.request("/api/managed/result", **self.auth())
+            self.assertEqual((code, public["status"]), (200, "interrupted"))
+            self.assertIn("The backup or export may have finished", public["message"])
+            _, overview = self.request("/api/overview", **self.auth())
+            self.assertIsNone(overview["managedRetained"])
 
     def test_storage_never_uses_xterm(self):
         with (patch("hcm.server.sudo_terminal") as xterm,
