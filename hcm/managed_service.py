@@ -1227,20 +1227,23 @@ def finish_agent_switch(record):
     def containers():
         return set(managed_runtime.run_engine("container", "ls", "--all", "--format", "{{.Names}}").decode().splitlines())
 
+    found = containers()
+    retired = []
     for role, name in AGENT_RESOURCES.items():
         old_id = record["originals"][role]
         archived = "hcm-agent-" + record["transaction"] + "-" + role
-        present = containers()
         if committed:
-            if archived in present:
+            identity = record["newCopier"] if role == "copier" else chosen["roles"][role]
+            agent_switch_container(current, role, name, chosen["image"], identity)
+            if archived in found:
                 old = agent_switch_container(prior, role, archived, record["before"]["image"], old_id)
-                managed_runtime.run_engine("rm", old["Id"])
+                retired.append(old["Id"])
             continue
-        if archived not in present:
+        if archived not in found:
             agent_switch_container(prior, role, name, chosen["image"], old_id)
             continue
         agent_switch_container(prior, role, archived, chosen["image"], old_id)
-        if name in present:
+        if name in found:
             if other is None:
                 raise PermissionError("An unexpected container occupies a protected name. Preserve both states and review recovery.")
             replacement = agent_switch_container(other, role, name, record["after"]["image"])
@@ -1259,6 +1262,8 @@ def finish_agent_switch(record):
             "activeAgent": chosen.get("agent"), "version": record["previousVersion"],
             "boundary": record["before"], "owner": record["beforeOwner"], "snapshot": record["snapshot"],
         })
+        for identity in retired:
+            managed_runtime.run_engine("rm", identity)
     (STATE / DATA_JOURNAL).unlink()
     sync_state()
 

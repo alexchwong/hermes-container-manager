@@ -269,7 +269,7 @@ from pathlib import Path
 mode = sys.argv.pop(1)
 entry = Path(sys.argv.pop(1))
 sys.path.insert(0, str(entry.parent.parent))
-from hcm import agent_release, managed_service
+from hcm import agent_release, managed_guard, managed_service
 if mode == "agent-historical":
     receipt = json.loads(sys.argv[sys.argv.index("--agent") + 1])
     github = agent_release.github
@@ -283,10 +283,18 @@ else:
     managed_service.agent_switch_checkpoint = interrupt
     replace = managed_service.replace_private
     def interrupt_pair(path, data, permissions, *args):
+        if path == managed_service.CONFIG and mode == "agent-before":
+            os._exit(73)
         replace(path, data, permissions, *args)
         if path == managed_service.CONFIG and mode == "agent-between":
             os._exit(73)
     managed_service.replace_private = interrupt_pair
+    durable = managed_guard.durable_record
+    def interrupt_boundary(path, record):
+        durable(path, record)
+        if path == managed_service.STATE / "boundary.json" and mode == "agent-boundary":
+            os._exit(73)
+    managed_guard.durable_record = interrupt_boundary
 sys.argv[0] = str(entry)
 managed_service.main()
 """
@@ -762,7 +770,11 @@ class Lifecycle:
             if cut == "staging":
                 probe = probe.replace("managed_backup.exchange_generation = stop",
                                       "managed_backup.stage_portable = lambda *args: os._exit(73)")
-            prefix = ["-c", AGENT_FIXTURE, fixture or cut] if fixture or cut in {"agent-between", "agent-after"} else (["-c", probe] if cut else [])
+            prefix = []
+            if fixture or isinstance(cut, str) and cut.startswith("agent-"):
+                prefix = ["-c", AGENT_FIXTURE, fixture or cut]
+            elif cut:
+                prefix = ["-c", probe]
             os.execve(PYTHON, [PYTHON, "-I", *prefix, str(self.package / "hcm/managed_service.py"), *map(str, args)], self.env)
         buffer = b""
         deadline = time.monotonic() + 1200
@@ -805,6 +817,7 @@ class Lifecycle:
                 os.waitpid(pid, 0)
 
     def agent_versions(self):
+        from datetime import datetime, timezone
         from unittest.mock import patch
         from hcm import agent_release
 
@@ -814,9 +827,17 @@ class Lifecycle:
         if os.environ.get("HCM_TEST_IMAGE_STORE"):
             assert store == os.environ["HCM_TEST_IMAGE_STORE"], (store, driver)
         print("Agent switch test image store", store, driver, flush=True)
-        releases = json.loads(agent_release.request(agent_release.GITHUB, agent_release.API + "/releases?per_page=100")[0])
+
+        def recent_releases():
+            for page in range(1, 11):
+                path = f"{agent_release.API}/releases?per_page=10&page={page}"
+                releases = json.loads(agent_release.request(agent_release.GITHUB, path)[0])
+                yield from releases
+                if len(releases) < 10:
+                    break
+
         previous = None
-        for candidate in releases:
+        for candidate in recent_releases():
             name = candidate["tag_name"]
             if (candidate["draft"] or candidate["prerelease"]
                     or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", name)
@@ -840,6 +861,34 @@ class Lifecycle:
             command = [operation, "--reference", switches["reference"], "--review-until", int(time.monotonic()) + 600]
             return command + (["--agent", json.dumps(target)] if target else [])
 
+        def switch_with_recovery(operation, before_commit, target=None):
+            reviewed_owner = config.read_bytes()
+            reviewed_boundary = self.guard.private_record(boundary)
+            pulls = []
+            for cut in (*before_commit, "agent-after"):
+                since = datetime.now(timezone.utc).isoformat()
+                self.approve_private(args(operation, target), ["SWITCH"], cut=cut)
+                interrupted = self.records()
+                assert interrupted["resume"] == "agent-recover", interrupted
+                assert interrupted["phase"] == ("committed" if cut == "agent-after" else "switching")
+                assert not self.active()
+                recovery = ["agent-recover", "--reference", interrupted["reference"]]
+                if cut == "agent-between":
+                    self.approve_private(recovery, ["RECOVER"], cut="agent-between")
+                    assert self.records() == interrupted and not self.active()
+                self.approve_private(recovery, ["RECOVER"])
+                assert self.active() and self.records()["state"] == "installed"
+                assert all(not row["running"] for row in self.status()["environments"])
+                if cut != "agent-after":
+                    assert config.read_bytes() == reviewed_owner
+                    assert self.guard.private_record(boundary) == reviewed_boundary
+                events = self.docker("events", "--since", since, "--until", datetime.now(timezone.utc).isoformat(),
+                                     "--filter", "type=image", "--format", "{{.Action}}").splitlines()
+                assert not {"delete", "untag"}.intersection(events), events
+                pulls.append(events.count("pull"))
+            assert sum(pulls if target is None else pulls[1:]) == 0, (operation, pulls)
+            return sum(pulls)
+
         assert "agent" not in self.guard.private_record(config), "Begin with the verified legacy installation"
         original_documents = self.documents()
         for start in (None, previous):
@@ -850,17 +899,11 @@ class Lifecycle:
             prior_boundary = self.guard.private_record(boundary)
             prior_reference = start["image"] if start else self.runtime.IMAGE
             prior_image = self.docker("image", "inspect", "--format", "{{.Id}}", prior_reference)
-            for cut in ("agent-between", "agent-after"):
-                self.approve_private(args("agent-upgrade", latest), ["SWITCH"], cut=cut)
-                interrupted = self.records()
-                assert interrupted["resume"] == "agent-recover", interrupted
-                assert not self.active()
-                self.approve_private(["agent-recover", "--reference", interrupted["reference"]], ["RECOVER"])
-                assert self.active()
-                assert all(not row["running"] for row in self.status()["environments"])
-                if cut == "agent-between":
-                    assert config.read_bytes() == prior_owner
-                    assert self.guard.private_record(boundary) == prior_boundary
+            # Cover each protected-file cut across both starts within the public API budget.
+            upgrade_cuts = ("agent-between", "agent-boundary") if start else ("agent-before",)
+            upgrade_pulls = switch_with_recovery("agent-upgrade", upgrade_cuts, latest)
+            if start:
+                assert upgrade_pulls == 0, upgrade_pulls
             assert self.guard.private_record(config)["agent"] == latest
             expected_id = latest["image"].split("@", 1)[1] if store == "containerd" else latest["configDigest"]
             assert self.guard.private_record(boundary)["image"] == expected_id
@@ -868,7 +911,7 @@ class Lifecycle:
             marker = self.home("local") / "after-agent-upgrade"
             marker.write_text("synthetic newer work")
             os.chown(marker, *self.runtime.AGENT)
-            self.approve_private(args("agent-rollback"), ["SWITCH"])
+            rollback_pulls = switch_with_recovery("agent-rollback", ("agent-before", "agent-between", "agent-boundary"))
             status = self.status()
             assert config.read_bytes() == prior_owner
             assert marker.read_text() == "synthetic newer work"
@@ -887,7 +930,8 @@ class Lifecycle:
                     assert installed["HostConfig"]["NetworkMode"] == "none"
                     assert any(row.get("Name") == self.runtime.VOLUMES["copy"] and not row["RW"] for row in mounts)
             print("PASS Agent switch recovery and rollback", "official" if start else "legacy",
-                  prior_boundary["image"], latest["image"], flush=True)
+                  latest["platform"], prior_reference, prior_boundary["image"], latest["image"], expected_id,
+                  "upgrade pulls", upgrade_pulls, "rollback pulls", rollback_pulls, flush=True)
             marker.unlink()
 
     def clean_restore(self):

@@ -6,6 +6,14 @@ On disposable Ubuntu and WSL2 installations, check both interfaces after stoppin
 
 Use the keyboard at wide and narrow widths. Check update warnings, progress, launch logs, assignment changes and exit without saving. On disposable copies, exercise all three retained data choices, backup selection, empty homes, folder archive and upload recheck. Confirm preserved backups and verify restored contents independently.
 
+## Agent version changes and package reuse
+
+The candidate ZIP with SHA-256 `ee692968f5d8c474c322a970f70116752ab8606be1324f0d6fd6bff73284da18` launched from a clean extraction as an ordinary Ubuntu user. The entry page and Manager script loaded, and the authenticated overview responded. Owner acceptance is pending.
+
+On disposable native Ubuntu and Ubuntu WSL2, record the candidate digest, Docker store, installed and reviewed immutable Agent identities and transfer counts. Review an upgrade and a rollback on each host. Add synthetic work between them. Read the warnings about compatibility and separate approval for restoring data. Check that both gateways stay stopped after recovery and that the newer work and both recovery copies are available. Check that Cloud lacks access to Safe and Local has read-only access to the published Library copy.
+
+Uninstall and reinstall against the same approved versions. Observe package reuse and confirm the selected data choice. Review cleanup for unused Desktop AppImages, then cancel and reopen the review. Check the reviewed names and resulting retained package state. Record the observed outcomes and the owner's acceptance against the exact candidate SHA-256 before release.
+
 ## Pending provider and manager qualification
 
 These checks require the owner’s separate qualification session. Use new disposable accounts and the same candidate digest. Keep credentials, endpoint details, prompts and private documents out of shared evidence.

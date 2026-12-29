@@ -109,6 +109,28 @@ class AgentSwitchTest(unittest.TestCase):
         self.assertFalse(pending.exists())
         guard.return_value.inspect.assert_called_once()
 
+    def test_committed_recovery_retains_original_containers_until_boundary_verification(self):
+        service = managed_service
+        transaction = "f" * 32
+        roles = {name: "new-" + name for name in managed_runtime.ROLES}
+        originals = {name: "old-" + name for name in service.AGENT_RESOURCES}
+        archives = ["hcm-agent-" + transaction + "-" + name for name in originals]
+        record = {"phase": "committed", "transaction": transaction, "originals": originals,
+                  "before": {"image": "old"}, "after": {"image": "new", "roles": roles},
+                  "root": "/docker", "volumes": {}, "newCopier": "new-copier", "afterOwner": "e30="}
+        runtime = Mock()
+        runtime.volume_inventory.return_value = {}
+        with (patch.object(service, "agent_switch_runtime", return_value=runtime),
+              patch.object(service, "agent_switch_container", return_value={"Id": "archive"}),
+              patch.object(service, "agent_switch_pair"), patch.object(service, "no_volume_writers"),
+              patch.object(managed_runtime, "verify_daemon", return_value=Path("/docker")),
+              patch.object(managed_runtime, "run_engine", return_value="\n".join(archives).encode()) as engine,
+              patch.object(managed_guard, "Guard") as guard):
+            guard.return_value.inspect.side_effect = PermissionError("The protected boundary changed.")
+            with self.assertRaisesRegex(PermissionError, "boundary changed"):
+                service.finish_agent_switch(record)
+        engine.assert_called_once_with("container", "ls", "--all", "--format", "{{.Names}}")
+
     def test_current_portable_source_must_name_an_approved_repository(self):
         reference = managed_runtime.IMAGE.split("@")[0] + "@sha256:" + "f"*64
         header = managed_backup.portable_header(reference)
