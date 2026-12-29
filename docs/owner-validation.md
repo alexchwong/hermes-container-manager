@@ -8,7 +8,7 @@ Use the keyboard at wide and narrow widths. Check update warnings, progress, lau
 
 ## Agent version changes and package reuse
 
-The candidate ZIP with SHA-256 `ee692968f5d8c474c322a970f70116752ab8606be1324f0d6fd6bff73284da18` launched from a clean extraction as an ordinary Ubuntu user. The entry page and Manager script loaded, and the authenticated overview responded. Owner acceptance is pending.
+The candidate ZIP with SHA-256 `4e3e5088a4b6c080975940448628bc86055bb25192dde515c8dc1718b241d928` launched from a clean extraction as an ordinary Ubuntu user. Both layouts loaded their entry pages and scripts, and the authenticated overview responded. Owner acceptance is pending.
 
 On disposable native Ubuntu and Ubuntu WSL2, record the candidate digest, Docker store, installed and reviewed immutable Agent identities and transfer counts. Review an upgrade and a rollback on each host. Add synthetic work between them. Read the warnings about compatibility and separate approval for restoring data. Check that both gateways stay stopped after recovery and that the newer work and both recovery copies are available. Check that Cloud lacks access to Safe and Local has read-only access to the published Library copy.
 

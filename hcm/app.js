@@ -329,11 +329,6 @@
       try { detailCache[managedStatusRoute] = await api(managedStatusRoute); }
       catch { detailCache[managedStatusRoute] = {error: true}; }
     }
-    if (tab === 1 && !opened && !detailCache.models && data.managedServiceInstalled) {
-      try {
-        detailCache.models = await api("models");
-      } catch { /* Keep Cloud controls and explicit source review available. */ }
-    }
     if (route && !detailCache[route]) {
       try {
         detailCache[route] = await api(route);

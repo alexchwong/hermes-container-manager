@@ -925,6 +925,7 @@ def check_session_controls():
             platform = "Ubuntu WSL2"
             source = "wsl"
             settings = dict(source="wsl", model="saved", gpu="off", context=4096)
+            defer_models = False
 
             def intercept(route):
                 path = route.request.url.split("/api/")[1]
@@ -946,6 +947,8 @@ def check_session_controls():
                 if path == "models/startup":
                     return route.fulfill(json=dict(rows=[], paired=False))
                 if path == "models":
+                    if defer_models:
+                        return
                     return route.fulfill(json={"listener": listener, "settings": settings})
                 if path in ("managed/desktop/stop", "managed/desktop/restart"):
                     calls.append((path, route.request.post_data_json))
@@ -1051,6 +1054,10 @@ def check_session_controls():
                 settings["source"] = source
 
             try:
+                defer_models = True
+                page.goto("http://" + server.authority + "/#" + server.token)
+                expect(button("Stop Cloud Hermes")).to_be_enabled()
+                defer_models = False
                 for width in (1340, 420):
                     page.set_viewport_size({"width": width, "height": 800})
                     failure = busy
