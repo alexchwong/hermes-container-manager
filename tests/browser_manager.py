@@ -287,6 +287,18 @@ def partial_setup(t):
         expect(t.button("Install Managed Hermes")).to_have_count(0)
     assert not any(path.startswith(("managed/", "workflow/")) for path, _ in t.calls)
 
+    t.overview.update(desktopDisplay="unavailable", setupFailure=None)
+    t.open()
+    t.see("Restore your graphical session")
+    expect(t.button("Rescan installation")).to_be_visible()
+    expect(t.button("Resume installation")).to_have_count(0)
+    t.page.get_by_text("Recovery options", exact=True).click()
+    t.click("Check installation status")
+    assert t.calls[-2:] == [("managed/plan", {"operation": "inspect-recovery"}),
+                            ("managed/apply", {"code": "synthetic"})]
+    t.overview.pop("desktopDisplay")
+    t.calls.clear()
+
     # Only protected state remains. Use overview's actual footprint projection.
     write = live_overview(t)
     state = t.app.workspace.state / "private-fixture"

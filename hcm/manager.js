@@ -1546,6 +1546,13 @@
         return names.length ? desc(label + ": " + names.join(", ") + ".") : "";
       }).join("");
   }
+  function setupRecoveryChecks() {
+    return button("Rescan installation", rescanSetup, "scan", "hc-primary", "rescan-setup") +
+      `<p id="scan-result" role="status" class="hc-desc">${esc(scanMessage || "Checks visible files and Docker resources only. Nothing is changed.")}</p>` +
+      `<details id="setup-recovery" ${view.querySelector("#setup-recovery")?.open ? "open" : ""}><summary>Recovery options</summary>` +
+      desc("Confirm ownership and recovery options in the Ubuntu terminal where you started HCM.") +
+      managed(inspectStatus, "inspect-recovery", {}, { verifySetup: true }) + "</details>";
+  }
   function setupAction() {
     if (overviewStale) return desc(staleMessage);
     if (data.managedInstallation !== "Missing" || data.setupMode === "check" || recovery?.state === "incomplete" ||
@@ -1556,7 +1563,7 @@
            data.desktopDisplay === "unavailable")) {
         return setupFindings() + desc(noDocker ? "Docker is needed to verify conflicts before resuming." :
           "Repair missing prerequisites, then check the previous installation.") +
-          (data.desktopDisplay === "unavailable" ? desc("Restore your graphical session or WSLg and return here.") :
+          (data.desktopDisplay === "unavailable" ? desc("Restore your graphical session or WSLg before continuing setup.") + setupRecoveryChecks() :
             grouped("Repair prerequisites", "setup"));
       }
       if (canResume()) return grouped("Resume installation", "setup");
@@ -1571,11 +1578,7 @@
       return setupFindings() + (data.setupFailure || recovery?.state === "incomplete" ?
           desc("HCM couldn’t verify an earlier installation.") +
           desc("Check the previous installation before continuing.") + desc(reasons[data.setupFailure] || "Verification is inconclusive.") : "") +
-        button("Rescan installation", rescanSetup, "scan", "hc-primary", "rescan-setup") +
-        `<p id="scan-result" role="status" class="hc-desc">${esc(scanMessage || "Checks visible files and Docker resources only. Nothing is changed.")}</p>` +
-        `<details id="setup-recovery" ${view.querySelector("#setup-recovery")?.open ? "open" : ""}><summary>Recovery options</summary>` +
-        desc("Only needed to confirm ownership and recovery options before continuing setup. Enter your Ubuntu password in the Hermes Container Manager terminal. Use Alt+Tab if it is behind the browser.") +
-        managed(inspectStatus, "inspect-recovery", {}, { verifySetup: true }) + "</details>";
+        setupRecoveryChecks();
     }
     return (
       desc("One click approves these steps. Keep the private terminal open for password prompts. Models can wait.") +

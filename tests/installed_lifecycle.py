@@ -754,7 +754,9 @@ class Lifecycle:
                 if b"Review: 1) Every path" in buffer:
                     os.write(fd, b"2\n")
                     buffer = b""
-                elif answers and b"Choose an action [Enter cancels]:" in buffer:
+                elif b"Choose an action [Enter cancels]:" in buffer:
+                    if not answers:
+                        raise AssertionError((args[0], "Unexpected private confirmation"))
                     os.write(fd, b"2\n" if answers.pop(0) == "CONTROLS" else b"1\n")
                     buffer = b""
             else:
@@ -791,7 +793,7 @@ class Lifecycle:
             self.approve_private(operation, ["RESTORE"], archive, cut="prepare")
             assert not self.active() and self.records()["phase"] == "preparing"
             self.call("install", self.state, failure="setup-maintenance")
-            self.approve_private(operation, ["RESTORE"], archive)
+            self.approve_private(operation, [], archive)
             status = self.status()
             assert not any(item["running"] for item in status["environments"])
             for store, role in self.service.managed_folders.ROLES.items():
