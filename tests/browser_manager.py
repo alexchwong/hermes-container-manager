@@ -1216,7 +1216,7 @@ def scan(t, s):
     t.click("Check storage")
     if "inspect-storage" not in t.direct_plans:
         t.approve()
-    t.page.locator("dialog").wait_for(state="detached")
+    t.page.locator("dialog[open], #guided-progress").first.wait_for(state="detached")
 
 
 def A9(t):
