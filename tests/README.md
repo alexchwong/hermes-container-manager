@@ -94,10 +94,12 @@ Selecting `installed-ubuntu:recovery` or `installed-wsl:recovery` schedules **wr
 
 Ubuntu has nine independent parts and WSL has ten. Each part gets a fresh host. Only `upgrade-maintenance` installs the pinned older service. The timed groups within a job depend on earlier state. Retry the whole failed job on a fresh host, never an individual group, including model checks, refusals and failed backups.
 
+Agent switch qualification uses the classic Docker image store on disposable native Ubuntu and the containerd image store on disposable WSL2. The older official starting point comes from a verified historical release tag and registry manifest. The fixture prepares that state before exercising the current review and dispatch. Interruption checks cover the protected owner and boundary writes and the durable commit. Record an unavailable receipt or storage backend as an open qualification check.
+
 | Part | Coverage |
 | --- | --- |
 | `files` | Interrupted setup, packaged File Browser, restart, interrupted policy, service drift, managed removal and reinstall |
-| `upgrade-maintenance` | Mixed versions, interrupted upgrade and rollback, backup, storage and image migration, repair, post-migration model check, uninstall choices, cancellation, refusals and profile preservation |
+| `upgrade-maintenance` | Mixed versions, interrupted upgrade and rollback, backup, storage and image migration, repair, model check, uninstall choices, profile preservation and Agent version switches from legacy and earlier official receipts |
 | `restore-reinstall` | Restore from an independent portable ZIP before installing, recover interruptions, reinstall, exercise schedule controls and verify both stopped roles and assignments after deleting the second ZIP |
 | `deletion-recovery` | Fresh install with empty backup inventory, backups-only reinstall and bulk deletion, then current install with synthetic profiles, documents in both stores and a prior backup; incomplete removal, failed backup, interrupted uninstall, reinstall, archive restoration and update recovery |
 | `desktop` | `.github/actions/ubuntu-desktop` checks pinned Hermes entry points and Cloud routing, verifies the official Linux package against the stable feed and exercises Desktop against the pinned gateway HTTP listener | Ubuntu 24.04, Docker and Xvfb |

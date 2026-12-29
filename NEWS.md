@@ -1,6 +1,7 @@
 # Development
 
 - Reuse verified Agent images and Desktop packages on reinstall. Managed uninstall retains Desktop packages and removes its launch entries.
+- Review Agent upgrades and rollback, recover interrupted switches, and remove unused Desktop packages from storage.
 - Retry a combined backup directly when HCM confirms that nothing was stopped or created.
 - Retry a rejected backup destination in the same terminal. Before deletion, review permanent losses and what survives.
 - Create and export a portable backup in one action, including from the retained-data screen.

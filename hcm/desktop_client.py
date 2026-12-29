@@ -154,16 +154,22 @@ def installed_package_evidence(state):
         except FileNotFoundError:
             return {"status": "absent", "version": None, "path": None}
         file, release = installed_package(state)
-        info = file.lstat()
-        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size == release["size"]:
-            return {"status": "installed", "version": release["version"], "path": str(file)}
+        try:
+            info = file.lstat()
+        except FileNotFoundError:
+            return {"status": "damaged", "version": release["version"], "path": None}
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+            if info.st_size == release["size"]:
+                return {"status": "installed", "version": release["version"], "path": str(file)}
+            return {"status": "damaged", "version": release["version"], "path": None}
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return {"status": "unverified", "version": None, "path": None}
 
 
 def installed_version(state):
-    return installed_package_evidence(state)["version"]
+    package = installed_package_evidence(state)
+    return package["version"] if package["status"] == "installed" else None
 
 
 def check_install_receipt(state, plan):
@@ -228,47 +234,45 @@ def stage_cached_package(directory, filename, staged, release, record):
 def install_package(state, plan, record):
     release = plan["release"]
     try:
-        verified = (linux_desktop_repair_release(plan["installedVersion"]) if plan.get("operation") == "repair"
-                    else linux_desktop_release())
-        if verified != release:
-            raise ValueError("The official release changed after review. Check versions and review the new package.")
-        directory = state / "desktop-packages"
-        private_directory(directory)
-        if directory.resolve() != directory or not Path(BWRAP).is_file():
-            raise ValueError("Desktop needs a private package directory and bubblewrap in Ubuntu.")
-        with package_directory(directory) as parent:
-            original = os.fstat(parent)
-            directory_id = [original.st_dev, original.st_ino]
-            target = desktop_receipt(parent)
-        filename = package_name(release)
-        with tempfile.TemporaryDirectory(prefix="stage-", dir=directory) as temporary:
-            staged = Path(temporary) / "Hermes.AppImage"
-            progress(record, "Preparing the Desktop package…")
-            if plan.get("source"):
-                stage_application(Path(plan["source"]), staged, release, record)
-            elif not stage_cached_package(directory, filename, staged, release, record) and not any(
-                stage_cached_package(path, filename, staged, release, record)
-                for path in sorted(state.glob("retired-desktop-*"))
-                if re.fullmatch(r"retired-desktop-[0-9a-f]{32,64}", path.name)
-            ):
-                connection = HTTPSConnection(HERMES_ASSETS, timeout=35)
-                try:
-                    connection.request("GET", urlsplit(release["url"]).path,
-                                       headers={"User-Agent": "Hermes-Config-Manager"})
-                    with connection.getresponse() as response:
-                        if response.status != 200:
-                            raise ValueError("Official Desktop download unavailable. Retry or review a matching local copy.")
-                        verify_package_bytes(response, staged, release, record, "Downloading Desktop")
-                finally:
-                    connection.close()
-            extract = Path(temporary) / "verify"
-            extract.mkdir(mode=0o700)
-            progress(record, "Extracting and validating Desktop…")
-            bundle = unpack(staged, extract)
-            progress(record, "Installing verified Desktop…")
-            with desktop_lock(state, "local") as local, desktop_lock(state, "cloud") as cloud:
-                if not (local and cloud):
-                    raise ValueError("Close managed Desktop before activating this package.")
+        with locked_packages(state):
+            verified = (linux_desktop_repair_release(plan["installedVersion"]) if plan.get("operation") == "repair"
+                        else linux_desktop_release())
+            if verified != release:
+                raise ValueError("The official release changed after review. Check versions and review the new package.")
+            directory = state / "desktop-packages"
+            private_directory(directory)
+            if directory.resolve() != directory or not Path(BWRAP).is_file():
+                raise ValueError("Desktop needs a private package directory and bubblewrap in Ubuntu.")
+            with package_directory(directory) as parent:
+                original = os.fstat(parent)
+                directory_id = [original.st_dev, original.st_ino]
+                target = desktop_receipt(parent)
+            filename = package_name(release)
+            with tempfile.TemporaryDirectory(prefix="stage-", dir=directory) as temporary:
+                staged = Path(temporary) / "Hermes.AppImage"
+                progress(record, "Preparing the Desktop package…")
+                if plan.get("source"):
+                    stage_application(Path(plan["source"]), staged, release, record)
+                elif not stage_cached_package(directory, filename, staged, release, record) and not any(
+                    stage_cached_package(path, filename, staged, release, record)
+                    for path in sorted(state.glob("retired-desktop-*"))
+                    if re.fullmatch(r"retired-desktop-[0-9a-f]{32,64}", path.name)
+                ):
+                    connection = HTTPSConnection(HERMES_ASSETS, timeout=35)
+                    try:
+                        connection.request("GET", urlsplit(release["url"]).path,
+                                           headers={"User-Agent": "Hermes-Config-Manager"})
+                        with connection.getresponse() as response:
+                            if response.status != 200:
+                                raise ValueError("Official Desktop download unavailable. Retry or review a matching local copy.")
+                            verify_package_bytes(response, staged, release, record, "Downloading Desktop")
+                    finally:
+                        connection.close()
+                extract = Path(temporary) / "verify"
+                extract.mkdir(mode=0o700)
+                progress(record, "Extracting and validating Desktop…")
+                bundle = unpack(staged, extract)
+                progress(record, "Installing verified Desktop…")
                 with package_directory(directory) as parent:
                     current = os.fstat(parent)
                     if [current.st_dev, current.st_ino] != directory_id or desktop_receipt(parent) != target:
@@ -279,7 +283,7 @@ def install_package(state, plan, record):
                     os.fsync(parent)
                 register_desktop_entries()
                 cache_mark(state, bundle, release)
-        write_record(record, {"status": "verified", "message": "Official Desktop installed. Open Agents to connect it to a managed gateway."})
+            write_record(record, {"status": "verified", "message": "Official Desktop installed. Open Agents to connect it to a managed gateway."})
     except ValueError as error:
         write_record(record, {"status": "failed", "message": str(error)})
     except (OSError, HTTPException, subprocess.SubprocessError):
@@ -330,6 +334,14 @@ def desktop_lock(state, role):
             yield False
         else:
             yield True
+
+
+@contextmanager
+def locked_packages(state):
+    with desktop_lock(state, "local") as local, desktop_lock(state, "cloud") as cloud:
+        if not (local and cloud):
+            raise PermissionError("Close managed Desktop and finish any package operation before retrying.")
+        yield
 
 
 # Desktop 1.0.8's shared UI store also accepts arbitrary keys. Keep the
@@ -429,8 +441,8 @@ def desktop_receipt(directory):
             data = os.read(receipt, info.st_size + 1)
             if len(data) != info.st_size or signature(os.fstat(receipt)) != signature(info):
                 raise ValueError("The Desktop receipt changed. Review it before making changes.")
-            package_name(json.loads(data))
-            return [*signature(info), hashlib.sha256(data).hexdigest()]
+            name = package_name(json.loads(data))
+            return [*signature(info), hashlib.sha256(data).hexdigest(), name]
     except FileNotFoundError:
         return None
 
@@ -447,17 +459,13 @@ def desktop_removal_target(state):
     directory = state / "desktop-packages"
     if not os.path.lexists(directory):
         return None
-    with desktop_lock(state, "local") as local, desktop_lock(state, "cloud") as cloud:
-        if not (local and cloud):
-            raise ValueError("Close managed Desktop before reviewing its removal.")
+    with locked_packages(state):
         with package_directory(directory) as parent:
             return desktop_target(parent)
 
 
 def retire_desktop(state, target):
-    with desktop_lock(state, "local") as local, desktop_lock(state, "cloud") as cloud:
-        if not (local and cloud):
-            raise PermissionError("Close managed Desktop and resume the uninstall.")
+    with locked_packages(state):
         directory = state / "desktop-packages"
         if target is None and not os.path.lexists(directory):
             remove_desktop_entries()
@@ -471,6 +479,79 @@ def retire_desktop(state, target):
                     raise PermissionError("The Desktop receipt changed. Review the remaining items before retrying.")
                 os.unlink("current.json", dir_fd=parent)
                 os.fsync(parent)
+
+
+def desktop_cache_inventory(directory):
+    info = os.fstat(directory)
+    receipt = desktop_receipt(directory)
+    entries = []
+    for name in sorted(os.listdir(directory)):
+        if not re.fullmatch("[a-f0-9]{128}\\.AppImage", name):
+            continue
+        item = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if (item.st_uid == os.getuid() and item.st_nlink == 1 and
+                stat.S_ISREG(item.st_mode) and stat.S_IMODE(item.st_mode) == 0o500):
+            entries.append({"name": name, "size": item.st_size, "identity": list(signature(item)),
+                            "active": bool(receipt and receipt[-1] == name)})
+    return {"directory": [info.st_dev, info.st_ino], "receipt": receipt, "entries": entries}
+
+
+def desktop_cache_status(state):
+    try:
+        if not os.path.lexists(state / "desktop-packages"):
+            return {"count": 0, "bytes": 0, "unused": 0}
+        with package_directory(state / "desktop-packages") as directory:
+            entries = desktop_cache_inventory(directory)["entries"]
+        return {"count": len(entries), "bytes": sum(item["size"] for item in entries),
+                "unused": sum(not item["active"] for item in entries)}
+    except (OSError, ValueError):
+        return {"count": None, "bytes": None, "unused": None}
+
+
+def review_desktop_cache(state):
+    with locked_packages(state), package_directory(state / "desktop-packages") as directory:
+        inventory = desktop_cache_inventory(directory)
+    inventory["entries"] = [item for item in inventory["entries"] if not item["active"]]
+    if not inventory["entries"]:
+        raise ValueError("No unused managed Desktop packages are available to remove.")
+    return inventory
+
+
+def clean_desktop_cache(state, reviewed):
+    removed, kept = [], []
+    with locked_packages(state), package_directory(state / "desktop-packages") as directory:
+        current = desktop_cache_inventory(directory)
+        if any(current[field] != reviewed[field] for field in ("directory", "receipt")):
+            raise ValueError("The Desktop installation changed. Review the unused packages again.")
+        observed = {item["name"]: item for item in current["entries"]}
+        for index, item in enumerate(reviewed["entries"]):
+            name = item["name"]
+            if observed.get(name) != item or item["active"]:
+                kept.append(name)
+                continue
+            try:
+                with descriptor(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, directory) as fd:
+                    if list(signature(os.fstat(fd))) != item["identity"]:
+                        kept.append(name)
+                        continue
+                    with os.fdopen(fd, "rb", closefd=False) as source:
+                        checksum = hashlib.file_digest(source, "sha512").hexdigest()
+                    if checksum + ".AppImage" != name or list(signature(
+                            os.stat(name, dir_fd=directory, follow_symlinks=False))) != item["identity"]:
+                        kept.append(name)
+                        continue
+                    os.unlink(name, dir_fd=directory)
+            except OSError:
+                kept.append(name)
+                continue
+            removed.append(name)
+            try:
+                os.fsync(directory)
+            except OSError:
+                kept.extend(pending["name"] for pending in reviewed["entries"][index + 1:])
+                return {"removed": removed, "kept": kept,
+                        "warning": "Disk verification stopped. Refresh the package list before retrying."}
+    return {"removed": removed, "kept": kept}
 
 
 def relay(role, application):

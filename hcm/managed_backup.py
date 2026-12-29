@@ -922,6 +922,8 @@ def archive_inventory(state, installation, owner, runtimes):
                     entry.update(created=record["created"], size=record["size"])
                     if (record["installation"], record["owner"]) != (installation, owner):
                         entry["reason"] = "Belongs to another installation"
+                    elif target["purpose"] == "portable" and record["format"] in (1, 2, 3):
+                        entry.update(compatible=True, reason=None)
                     elif record["format"] != ARCHIVE_FORMAT or record["runtime"] not in runtimes:
                         entry["reason"] = "Needs a different HCM version"
                     else:
@@ -1142,11 +1144,13 @@ def attached_review(path):
 
 
 
-def portable_header():
+def portable_header(runtime=None):
     from hcm import managed_runtime
     # This field is the historical v1/v2 interchange marker, not executable
     # authority. The reader reevaluates members with its own approved classifier.
     header = {"kind": "hcm-portable", "format": 1, "layout": 1, "runtime": managed_runtime.IMAGE}
+    if runtime is not None and runtime != managed_runtime.IMAGE:
+        header.update(format=3, runtime=runtime)
     managed_runtime.portable_header(header)
     return header
 
@@ -1174,7 +1178,7 @@ def portable_folders(stores, profiles, assignments):
     return folders
 
 
-def portable_plan(roots, profiles, folders, held=None, *, classify=None):
+def portable_plan(roots, profiles, folders, held=None, *, classify=None, runtime=None):
     """The disclosure is private. Only the manifest and admitted bytes belong in the ZIP."""
     from hcm import managed_folders
     if set(roots) != set(PORTABLE_SOURCES) or len({tuple(identity(p)[:2]) for p in roots.values()}) != 4:
@@ -1204,7 +1208,7 @@ def portable_plan(roots, profiles, folders, held=None, *, classify=None):
         admitted = {row["path"] for row in trees[store] if row["type"] == "directory"
                     and row["path"] and "/" not in row["path"]}
         check_assignments(folders[store], admitted, profiles[role])
-    manifest = {**portable_header(), "trees": trees, "folders": folders, "private": []}
+    manifest = {**portable_header(runtime), "trees": trees, "folders": folders, "private": []}
     if held is not None:
         versions = {}
         for prefix, origin in held_origins(held):
@@ -1218,7 +1222,9 @@ def portable_plan(roots, profiles, folders, held=None, *, classify=None):
             disclosure[prefix] = validate_inactive(prefix, tree, classify=classify)
             versions[prefix] = tree
         if versions:
-            manifest.update(format=2, inactive=versions)
+            manifest["inactive"] = versions
+            if manifest["format"] == 1:
+                manifest["format"] = 2
     return manifest, disclosure
 
 
@@ -1263,10 +1269,10 @@ def portable_file(root, path):
             raise rejected("A portable source changed. Review again.")
 
 
-def portable_zip(output, roots, profiles, stores, assignments, scratch, held=None, *, classify=None):
+def portable_zip(output, roots, profiles, stores, assignments, scratch, held=None, *, classify=None, runtime=None):
     from hcm import managed_folders
     folders = portable_folders(stores, profiles, assignments)
-    manifest, disclosure = portable_plan(roots, profiles, folders, held, classify=classify)
+    manifest, disclosure = portable_plan(roots, profiles, folders, held, classify=classify, runtime=runtime)
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         for source, tree in manifest["trees"].items():
             with descriptor(roots[source], DIRECTORY) as root:
@@ -1404,7 +1410,7 @@ def check_portable(stream, scratch, byte_limit, *, classify=None):
             manifest = json.loads(archive.read("manifest.json"), object_pairs_hook=unique_fields)
             managed_runtime.portable_header(manifest)
             fields = {*portable_header(), "trees", "folders", "private"}
-            if manifest["format"] == 2:
+            if manifest["format"] == 2 or manifest["format"] == 3 and "inactive" in manifest:
                 fields.add("inactive")
                 if not isinstance(manifest.get("inactive"), dict) or not manifest["inactive"]:
                     raise rejected("Missing inactive generation inventory.")
@@ -1528,8 +1534,9 @@ def checked_portable(state, identifier, binding, *, classify=None):
             raise rejected("The portable backup changed. Review storage before continuing.")
         with os.fdopen(fd, "rb", closefd=False) as stream:
             manifest, disclosure = check_portable(stream, state, shutil.disk_usage(state).free, classify=classify)
-            if record["format"] != manifest["format"]:
-                raise rejected("The portable format differs from the protected receipt. Review the selected backup.")
+            if (record["format"] != manifest["format"]
+                    or manifest["format"] == 3 and record["runtime"] != manifest["runtime"]):
+                raise rejected("The portable format or source differs from the protected receipt. Review the selected backup.")
             stream.seek(0)
             for source, changes in review_inventory(path.with_suffix(".zip.review"), record).items():
                 for relative, action in changes.items():
@@ -1554,7 +1561,8 @@ def create_portable(state, binding, roots, profiles, stores, assignments, approv
     handle = os.open(partial, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(handle, "w+b") as output:
-            manifest, disclosure = portable_zip(output, roots, profiles, stores, assignments, state, held, classify=classify)
+            manifest, disclosure = portable_zip(output, roots, profiles, stores, assignments, state, held,
+                                                classify=classify, runtime=binding.get("runtime"))
             checked, _ = check_portable(output, state, shutil.disk_usage(state).free, classify=classify)
             os.fsync(output.fileno())
             checked, _ = check_portable(output, state, shutil.disk_usage(state).free)
@@ -1574,7 +1582,7 @@ def create_portable(state, binding, roots, profiles, stores, assignments, approv
             if not approve(record, disclosure):
                 raise rejected("Portable backup cancelled. No ZIP was published.")
             folders = portable_folders(stores, profiles, assignments)
-            repeated, private = portable_plan(roots, profiles, folders, held, classify=classify)
+            repeated, private = portable_plan(roots, profiles, folders, held, classify=classify, runtime=binding.get("runtime"))
             if (repeated.get("inactive") != manifest.get("inactive")
                     or repeated["trees"] != manifest["trees"] or folders != manifest["folders"]
                     or any(private[key] != disclosure[key] for key in PORTABLE_SOURCES)):

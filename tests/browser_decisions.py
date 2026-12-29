@@ -27,6 +27,7 @@ from hcm.server import LocalServer
 
 @patch.dict(os.environ, HCM_UI="preserved")
 def check_decisions():
+    from test_guided_setup import agent_candidate
 
     def release(v):
         bs = b"fake package"
@@ -56,6 +57,7 @@ def check_decisions():
             patch("hcm.hermes_assets.require_paused"),
             patch("hcm.ssh_setup.managed_port", return_value=2222),
             patch("hcm.server.sudo_terminal"),
+            patch("hcm.agent_release.discover", return_value=agent_candidate()),
             patch("hcm.versions.linux_desktop_release", return_value=release("1.10.0")),
         ):
             (checkout / ".git").mkdir()
@@ -432,6 +434,8 @@ def check_decisions():
                     click("Cancel")
 
             def check_prompts():
+                # The preceding Desktop cases leave an intentionally damaged receipt.
+                (state / "desktop-packages" / "current.json").unlink(missing_ok=True)
                 overview.update(
                     managedDesktop=False,
                     managedRetained="removing",

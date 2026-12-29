@@ -330,7 +330,7 @@ def current_plan(state, plan):
                             plan.get("backup"), model=plan.get("model"), generation=plan.get("generation"),
                             model_vendor=plan.get("modelVendor"), mode=plan.get("removalMode"), choice=plan.get("choice"),
                             assignments=plan.get("assignments"), review_until=plan.get("reviewUntil"),
-                            setup=plan.get("setup"))
+                            setup=plan.get("setup"), agent=plan.get("agent"))
         return current
     if plan.get("kind") == "docker":
         return {**docker_plan(), "nonce": plan.get("nonce")}
@@ -537,9 +537,56 @@ def combined_backup_plan(state, nonce, reference, deadline):
 
 def managed_plan(state, nonce, operation="install", reference=None, environment=None, profiles=None,
                  profile=None, keys=None, backup=None, *, model=None, generation=None, model_vendor=None, mode=None, choice=None,
-                 assignments=None, review_until=None, setup=None):
+                 assignments=None, review_until=None, setup=None, agent=None):
     from hcm.managed_runtime import IMAGE, VOLUMES
-    from hcm.managed_service import CODE, DATA_OPERATIONS, MODULES, SERVICE
+    from hcm.managed_service import AGENT_OPERATIONS, CODE, DATA_OPERATIONS, MODULES, SERVICE
+
+    if operation in AGENT_OPERATIONS or operation == "agent-recover":
+        from hcm import agent_release, versions
+        from hcm.managed_files import FileClient
+        from hcm.managed_service import service_version
+
+        if (not isinstance(reference, str) or not re.fullmatch("[0-9a-f]{64}", reference)
+                or any(item is not None for item in (environment, profiles, profile, keys, backup,
+                                                     model, generation, model_vendor, mode, choice, assignments, setup))
+                or agent is not None and operation != "agent-upgrade"):
+            raise ValueError("Review the exact Agent version or interrupted operation in Agents.")
+        entry = CODE / "hcm/managed_service.py"
+        action = ["/usr/bin/python3", "-I", str(entry), operation, "--reference", reference]
+        if operation == "agent-recover":
+            return {**with_sudo([action], "Verify the completed switch or return to the recorded prior Agent."),
+                    "kind": "managed", "operation": operation, "nonce": nonce, "reference": reference,
+                    "target": "Agent recovery", "settings": ["Both gateways stay stopped."], "warnings": []}
+        if service_version() != "current":
+            raise ValueError("Update the protected service and rescan Agents before changing the runtime.")
+        if review_until is None:
+            review_until = int(time.monotonic()) + 600
+        if type(review_until) is not int or not time.monotonic() < review_until <= time.monotonic() + 600:
+            raise ValueError("The Agent review expired. Rescan Agents and review again.")
+        with FileClient(state).request("GET", "/status?store=safe&path=", secrets.token_urlsafe(32)) as response:
+            evidence = json.load(response) if response.status == 200 else {}
+        switch = evidence.get("agentSwitch") or {}
+        if reference != switch.get("reference") or evidence.get("incident"):
+            raise ValueError("The protected Agent state changed. Check System status and review again.")
+        if operation == "agent-upgrade":
+            agent = agent_release.identity(agent)
+            target = agent["version"]
+            if versions.comparison("hermes", switch.get("version"), target) != "Newer version available":
+                raise ValueError("Check the current Agent release and review a verified newer version.")
+            action.extend(("--agent", json.dumps(agent, sort_keys=True)))
+        else:
+            target = switch.get("previousVersion")
+            if not target:
+                raise ValueError("A verified predecessor is unavailable. Review Agents and protected backups.")
+        action.extend(("--review-until", str(review_until)))
+        return {**with_sudo([action], "Stop both gateways and Library publication. Verify a recovery copy before switching Agent versions."),
+                "kind": "managed", "operation": operation, "nonce": nonce, "reference": reference,
+                "target": "Agent " + target, "agent": agent, "reviewUntil": review_until,
+                "settings": ["Installed Agent " + switch["version"], "Reviewed Agent " + target, "Cloud and Local stay stopped."],
+                "warnings": ["The selected Agent may be unable to open newer work. Restoring older data requires separate approval."]}
+
+    if agent is not None:
+        raise ValueError("A reviewed release applies to an Agent upgrade.")
 
     if generation is not None or operation == "local-generation":
         raise ValueError("Choose generation settings in Hermes. HCM no longer writes Local overrides.")

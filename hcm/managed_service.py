@@ -139,6 +139,8 @@ def runtime_for(config):
         raise PermissionError("The protected boundary does not match the reviewed Agent config digest or platform manifest. Review protected recovery.")
     if identity is None and "agent" in config:
         raise PermissionError("The protected boundary is missing the Agent identity.")
+    if record is not config and identity != config.get("agent"):
+        raise PermissionError("The protected owner and boundary records disagree. Review interrupted Agent maintenance.")
     return managed_runtime.ManagedDocker(config["owner"], config["installation"], identity=identity)
 
 
@@ -1129,8 +1131,251 @@ UPDATE_OPERATION = "service-update-restore"
 ACTIVATION = "update-activation.json"
 CLEANUP = "update-cleanup.json"
 KEEP = "keep-data-v1"
-CAPABILITIES = ["uninstall-v1", KEEP]
+CAPABILITIES = ["uninstall-v1", KEEP, "agent-switch-v1"]
 UPDATE_CLEANUP_EXIT = 45
+
+AGENT_OPERATIONS = {"agent-upgrade", "agent-rollback"}
+AGENT_PREDECESSOR = "agent-predecessor.json"
+AGENT_RESOURCES = {**{role: policy["name"] for role, policy in managed_runtime.ROLES.items()},
+                   "copier": managed_runtime.COPIER}
+
+
+def agent_predecessor(boundary):
+    """Load only the previous switch for the active installation and image."""
+    try:
+        previous = managed_guard.private_record(STATE / AGENT_PREDECESSOR)
+    except FileNotFoundError:
+        return None
+    if (previous["active"] != [boundary["owner"], boundary["installation"], boundary["image"]]
+            or previous["activeAgent"] != boundary.get("agent")):
+        return None
+    try:
+        snapshot = managed_backup.backup_record(STATE, previous["snapshot"])
+    except FileNotFoundError:
+        return None
+    if snapshot["boundary"] != previous["boundary"]:
+        raise PermissionError("The predecessor snapshot changed. Review protected storage and recovery.")
+    return previous
+
+
+def agent_switch_reference(guard):
+    previous = agent_predecessor(guard.expected)
+    roles = {role: guard.runtime.role(role, guard.expected["image"]) for role in managed_runtime.ROLES}
+    sessions = {role: [item["Id"], *(item["State"].get(key) for key in ("Running", "Paused", "Pid", "StartedAt"))]
+                for role, item in roles.items()}
+    versions = ({guard.runtime.identity["version"]} if guard.runtime.identity is not None else
+                {managed_runtime.installed_agent_version(item) for item in roles.values()})
+    version = next(iter(versions)) if len(versions) == 1 else None
+    reference = managed_guard.reference([guard.expected, guard.worker, sessions, version, previous])
+    return reference, version, previous
+
+
+def agent_switch_container(runtime, role, name, image, identity=None):
+    if role == "copier":
+        resource = runtime.verify_copier(CODE, image, identity, name=name)
+    else:
+        resource = runtime.role(role, image, name=name)
+    state = resource["State"]
+    if (resource["Name"] != "/" + name or identity is not None and resource["Id"] != identity
+            or state.get("Running") is not False or state.get("Paused") or state.get("Restarting")):
+        raise PermissionError("A managed container changed or is still running. Keep both environments stopped and review recovery.")
+    return resource
+
+
+def agent_switch_checkpoint(record, phase):
+    record["phase"] = phase
+    managed_guard.durable_record(STATE / DATA_JOURNAL, record)
+
+
+def agent_switch_pair(owner, boundary, worker):
+    if hashlib.sha256(owner).hexdigest() != boundary["files"][str(CONFIG)]:
+        raise PermissionError("The protected owner and boundary binding differs. Review interrupted Agent maintenance.")
+    replace_private(CONFIG, owner, 0o600)
+    managed_guard.durable_record(STATE / "boundary.json", boundary)
+    managed_guard.durable_record(STATE / "copier.json", {"id": worker})
+
+
+def agent_switch_runtime(record, side):
+    owner = json.loads(base64.b64decode(record[side + "Owner"], validate=True))
+    receipt = agent_release.identity(owner["agent"]) if "agent" in owner else None
+    runtime = managed_runtime.ManagedDocker(owner["owner"], owner["installation"], identity=receipt)
+    if runtime.image() != record[side]["image"]:
+        raise PermissionError("The recorded Agent image changed or disappeared. Review the exact protected runtime before recovering.")
+    return runtime
+
+
+def finish_agent_switch(record):
+    if record["phase"] not in {"stopping", "switching", "committed"}:
+        protected_engine.refuse("recovery-changed")
+    committed = record["phase"] == "committed"
+    prior = agent_switch_runtime(record, "before")
+    current = agent_switch_runtime(record, "after") if committed else prior
+    chosen = record["after"] if committed else record["before"]
+    other = agent_switch_runtime(record, "after") if not committed and record["phase"] == "switching" else None
+    no_volume_writers()
+    if record.get("snapshot"):
+        verify_private_backup({"backup": record["snapshot"], "before": record["before"]})
+    if managed_runtime.verify_daemon(current.owner) != Path(record["root"]) or current.volume_inventory(
+            Path(record["root"])) != record["volumes"]:
+        raise PermissionError("Protected volumes changed during the Agent switch. Preserve both generations and review recovery.")
+    if record.get("snapshot"):
+        saved = managed_backup.backup_record(STATE, record["snapshot"])
+        if any(managed_backup.tree_digest(current.volume(Path(record["root"]), key)) != saved["digests"][key]
+               for key in managed_runtime.VOLUMES):
+            raise PermissionError("Protected data changed during the Agent switch. Keep both environments stopped and review recovery.")
+
+    def containers():
+        return set(managed_runtime.run_engine("container", "ls", "--all", "--format", "{{.Names}}").decode().splitlines())
+
+    for role, name in AGENT_RESOURCES.items():
+        old_id = record["originals"][role]
+        archived = "hcm-agent-" + record["transaction"] + "-" + role
+        present = containers()
+        if committed:
+            if archived in present:
+                old = agent_switch_container(prior, role, archived, record["before"]["image"], old_id)
+                managed_runtime.run_engine("rm", old["Id"])
+            continue
+        if archived not in present:
+            agent_switch_container(prior, role, name, chosen["image"], old_id)
+            continue
+        agent_switch_container(prior, role, archived, chosen["image"], old_id)
+        if name in present:
+            if other is None:
+                raise PermissionError("An unexpected container occupies a protected name. Preserve both states and review recovery.")
+            replacement = agent_switch_container(other, role, name, record["after"]["image"])
+            if (replacement["Config"].get("Labels") or {}).get("io.hermes-config-manager.migration") != record["transaction"]:
+                raise PermissionError("An unreviewed container occupies a protected name. Have your administrator review the conflict.")
+            managed_runtime.run_engine("rm", replacement["Id"])
+        managed_runtime.run_engine("rename", old_id, name)
+    side = "after" if committed else "before"
+    worker = record["newCopier"] if committed else record["originals"]["copier"]
+    agent_switch_pair(base64.b64decode(record[side + "Owner"], validate=True), chosen, worker)
+    guard = managed_guard.Guard(current, STATE, installed_files())
+    guard.inspect(CODE)
+    if committed:
+        managed_guard.durable_record(STATE / AGENT_PREDECESSOR, {
+            "active": [chosen["owner"], chosen["installation"], chosen["image"]],
+            "activeAgent": chosen.get("agent"), "version": record["previousVersion"],
+            "boundary": record["before"], "owner": record["beforeOwner"], "snapshot": record["snapshot"],
+        })
+    (STATE / DATA_JOURNAL).unlink()
+    sync_state()
+
+
+def change_agent(operation, reviewed, deadline, receipt=None):
+    if not sys.stdin.isatty() or time.monotonic() >= deadline:
+        raise PermissionError("Review the current Agent change in the private owner terminal.")
+    with state_lock():
+        config, runtime = owner_runtime()
+        if pending_maintenance() or os.path.lexists(RETAINED) or any(
+                os.path.lexists(STATE / name) for name in (CLEANUP, "pending-folder.json")):
+            raise PermissionError("Finish interrupted maintenance before changing the Agent version.")
+        guard = managed_guard.Guard(runtime, STATE, installed_files())
+        root = guard.inspect(CODE)
+        reference, version, predecessor = agent_switch_reference(guard)
+        if reference != reviewed or version is None or guard.worker is None:
+            raise PermissionError("The protected installation or active sessions changed. Rescan Agents and review again.")
+        old_owner = CONFIG.read_bytes()
+        before = guard.expected
+        if hashlib.sha256(old_owner).hexdigest() != before["files"][str(CONFIG)]:
+            raise PermissionError("The protected owner record changed. Review the installation before continuing.")
+        if operation == "agent-upgrade":
+            receipt = agent_release.review(receipt)
+            if tuple(map(int, receipt["version"].split("."))) <= tuple(map(int, version.split("."))):
+                raise ValueError("Choose a verified newer Agent release in Agents.")
+            target_owner = json.dumps({**config, "agent": receipt}, sort_keys=True).encode()
+            target_version = receipt["version"]
+        elif operation == "agent-rollback" and predecessor:
+            target_owner = base64.b64decode(predecessor["owner"], validate=True)
+            previous_config = json.loads(target_owner)
+            if ({k: v for k, v in previous_config.items() if k != "agent"} !=
+                    {k: v for k, v in config.items() if k != "agent"}):
+                raise PermissionError("The predecessor belongs to a different protected installation. Review recovery.")
+            receipt = agent_release.identity(previous_config["agent"]) if "agent" in previous_config else None
+            target_version = predecessor["version"]
+            verify_private_backup({"backup": predecessor["snapshot"], "before": predecessor["boundary"]})
+        else:
+            raise PermissionError("Review an available Agent upgrade or verified predecessor in Agents.")
+        target = managed_runtime.ManagedDocker(runtime.owner, runtime.installation, identity=receipt)
+        roots = {key: runtime.volume(root, key) for key in managed_runtime.VOLUMES}
+        held = held_controls()
+        sources = [*roots.values(), *([held] if held is not None else [])]
+        def require_recovery_space():
+            needed = sum(managed_backup.tree_bytes(path) for path in sources) + 2 * 1024**2
+            managed_backup.require_space([(STATE, needed)])
+
+        require_recovery_space()
+        print(f"Change Agent {version} to {target_version}. Stop Cloud, Local and Library publication during the switch.", flush=True)
+        print("HCM saves a verified recovery copy. The selected Agent may be unable to read newer work. Restoring data requires a separate review.", flush=True)
+        if not choose_private("Review the Agent version change.", ("Switch the Agent version",)):
+            raise PermissionError("Agent version change cancelled.")
+        if operation == "agent-upgrade":
+            target_image = target.prepare_image(before_pull=lambda: agent_release.review(receipt))["Id"]
+            agent_release.review(receipt)
+        else:
+            target_image = target.image()
+            if target_image != predecessor["boundary"]["image"]:
+                raise PermissionError("The verified predecessor image changed. Keep the current Agent and review recovery.")
+        if time.monotonic() >= deadline or agent_switch_reference(guard)[0] != reviewed:
+            raise PermissionError("The Agent review expired or the installation changed. Rescan and review again.")
+        guard.inspect(CODE)
+        require_recovery_space()
+        after = {**before, "image": target_image,
+                 "files": {**before["files"], str(CONFIG): hashlib.sha256(target_owner).hexdigest()}}
+        if receipt is None:
+            after.pop("agent", None)
+        else:
+            after["agent"] = receipt
+        record = {"operation": operation, "transaction": secrets.token_hex(16), "root": str(root),
+                  "before": before, "after": after, "previousVersion": version,
+                  "volumes": runtime.volume_inventory(root), "originals": {**before["roles"], "copier": guard.worker},
+                  "beforeOwner": base64.b64encode(old_owner).decode(), "afterOwner": base64.b64encode(target_owner).decode()}
+        agent_switch_checkpoint(record, "stopping")
+        quiesce(guard)
+        quiet_volumes(root, managed_runtime.VOLUMES)
+        guard.inspect(CODE)
+        require_recovery_space()
+        record["snapshot"] = snapshot_installation(guard, roots).name
+        agent_switch_checkpoint(record, "switching")
+        for role, name in AGENT_RESOURCES.items():
+            original = record["originals"][role]
+            agent_switch_container(runtime, role, name, before["image"], original)
+            archived = "hcm-agent-" + record["transaction"] + "-" + role
+            managed_runtime.run_engine("rename", original, archived)
+            if role == "copier":
+                record["newCopier"] = target.copier(CODE, start=False, transaction=record["transaction"])
+            else:
+                target.create_role(role, transaction=record["transaction"])
+        after["roles"] = {role: agent_switch_container(target, role, name, target_image)["Id"]
+                          for role, name in AGENT_RESOURCES.items() if role != "copier"}
+        agent_switch_container(target, "copier", managed_runtime.COPIER, target_image, record["newCopier"])
+        agent_switch_checkpoint(record, "switching")
+        agent_switch_pair(target_owner, after, record["newCopier"])
+        managed_guard.Guard(target, STATE, installed_files()).inspect(CODE)
+        agent_switch_checkpoint(record, "committed")
+        finish_agent_switch(record)
+        start_after_review()
+
+
+def recover_agent_switch(reviewed):
+    if not sys.stdin.isatty():
+        raise PermissionError("Review Agent recovery in the private owner terminal.")
+    with state_lock():
+        config = owner_configuration()
+        record = managed_guard.private_record(STATE / DATA_JOURNAL)
+        if (record.get("operation") not in AGENT_OPERATIONS or managed_guard.reference(record) != reviewed
+                or int(os.environ.get("SUDO_UID", "0")) != config["owner"]
+                or config["owner"] != record["before"]["owner"] or config["installation"] != record["before"]["installation"]
+                or os.path.lexists(STATE / "incident.json")):
+            protected_engine.refuse("recovery-changed")
+        if not choose_private("Finish recovery of the reviewed Agent version change.", ("Recover Agent",)):
+            raise PermissionError("Agent recovery cancelled.")
+        subprocess.run([SYSTEMD, "stop", SERVICE], check=True, timeout=190)
+        if not managed_guard.halt([record["originals"]["copier"]]) and record["phase"] == "stopping":
+            raise PermissionError("The previous Library copier could not be verified. Review Agent recovery.")
+        finish_agent_switch(record)
+        start_after_review()
 
 
 def sync_state():
@@ -1939,7 +2184,7 @@ def deletion_plan(runtime, root, scope, selection):
         plan["volumes"][key] = {"identity": retained["stores"][key], "contents": retained_contents(runtime, root, key),
                                 "generations": sorted(os.listdir(directory))}
     held_controls()
-    for path in [STATE / "profile-folders.json", STATE / PORTABLE_AUTH, MODEL_ROUTE, STATE / "retired-model.json", STATE / "boundary.json",
+    for path in [STATE / "profile-folders.json", STATE / PORTABLE_AUTH, MODEL_ROUTE, STATE / "retired-model.json", STATE / "boundary.json", STATE / AGENT_PREDECESSOR,
                  *sorted(STATE.glob("restore-*")),
                  *sorted(p for p in STATE.iterdir() if re.fullmatch("(?:legacy-model|ollama-before)-[0-9a-f]{16}[.]json", p.name))]:
         if os.path.lexists(path):
@@ -2206,7 +2451,33 @@ def inspect_storage():
             actions.append("portable-create")
         return {**usage.result(), "detailState": detail, "privateArchives": private, "actions": actions,
                 "locations": {key: managed_runtime.VOLUMES[key] for key in keys},
-                "backups": items, "backupLocation": str(STATE / "backups"), "online": True}
+                "backups": items, "backupLocation": str(STATE / "backups"), "online": True,
+                "agentImages": agent_storage_images(runtime, boundary, detail)}
+
+
+def agent_storage_images(runtime, boundary, detail):
+    def evidence(candidate, usage):
+        try:
+            image = candidate.verify_runtime_image()
+            size = image.get("Size")
+            return {"use": usage, "status": "verified", "logicalBytes": size if type(size) is int and size >= 0 else None,
+                    "reclaimableBytes": None}
+        except managed_runtime.ImageMissing:
+            return {"use": usage, "status": "missing", "logicalBytes": None, "reclaimableBytes": None}
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            return {"use": usage, "status": "unverified", "logicalBytes": None, "reclaimableBytes": None}
+
+    images = [evidence(runtime, "installed" if detail == "installed" else "retained")]
+    try:
+        previous = agent_predecessor(boundary)
+        if previous:
+            receipt = previous["boundary"].get("agent")
+            identity = agent_release.identity(receipt) if receipt is not None else None
+            candidate = managed_runtime.ManagedDocker(runtime.owner, runtime.installation, identity=identity)
+            images.append({**evidence(candidate, "rollback"), "version": previous["version"]})
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        images.append({"use": "rollback", "status": "unverified", "logicalBytes": None, "reclaimableBytes": None})
+    return images
 
 
 def verify_absence(owner, root, *, inspecting=False):
@@ -2394,6 +2665,19 @@ def inspect_records(target=None):
         except managed_runtime.RuntimeRefused:
             protected_engine.refuse("setup-unavailable")
         return {"state": "absent"}
+    if os.path.lexists(STATE / DATA_JOURNAL):
+        try:
+            pending = managed_guard.private_record(STATE / DATA_JOURNAL)
+        except (OSError, ValueError):
+            pending = {}
+        if pending.get("operation") in AGENT_OPERATIONS:
+            if (int(os.environ.get("SUDO_UID", "0")) != config["owner"]
+                    or config["owner"] != pending["before"]["owner"] or config["installation"] != pending["before"]["installation"]):
+                protected_engine.refuse("setup-owner")
+            if os.path.lexists(STATE / "incident.json"):
+                return {"state": "incident"}
+            return {"state": "maintenance", "resume": "agent-recover",
+                    "phase": pending["phase"], "reference": managed_guard.reference(pending)}
     try:
         config, runtime = owner_runtime()
     except PermissionError:
@@ -7465,6 +7749,23 @@ def serve():
             evidence["modelEnvironment"] = binding["role"]
         evidence["backups"] = restore_choices(guard.expected)
         evidence["capabilities"] = CAPABILITIES
+        try:
+            reference, version, predecessor = agent_switch_reference(guard)
+            previous_version = None
+            if predecessor:
+                old = json.loads(base64.b64decode(predecessor["owner"], validate=True))
+                old_receipt = agent_release.identity(old["agent"]) if "agent" in old else None
+                previous = managed_runtime.ManagedDocker(runtime.owner, runtime.installation, identity=old_receipt)
+                try:
+                    if previous.image() == predecessor["boundary"]["image"]:
+                        previous_version = predecessor["version"]
+                except managed_runtime.RuntimeRefused:
+                    pass
+            if version is not None and guard.worker is not None:
+                evidence["agentSwitch"] = {"reference": reference, "version": version,
+                                           "previousVersion": previous_version}
+        except (OSError, RuntimeError, ValueError, KeyError):
+            pass
         evidence["updateCleanup"] = os.path.lexists(STATE / CLEANUP)
         evidence["updateVerification"] = unverified()
         evidence["uninstall"] = public_removal_review(guard)
@@ -7668,7 +7969,7 @@ def main():
     parser.add_argument("operation", choices=("install", "serve", "backup", "dispatch", "credentials", "remove-profile", "recheck", "update",
                                               "restore", "migrate-storage", "migrate-image", "review-recovery", "recover-transaction", "rollback",
                                               "remove-managed", "resume-removal", "reinstall", "install-after-purge", "repair-service",
-                                              *DELETE_TARGETS, "portable-handoff", "portable-inspect", "portable-restore", "portable-recover",
+                                              *DELETE_TARGETS, *AGENT_OPERATIONS, "agent-recover", "portable-handoff", "portable-inspect", "portable-restore", "portable-recover",
                                               "portable-create", "portable-create-export", "portable-export", "inspect-cloud", "inspect-storage", "inspect-recovery", "recover-update", "uninstall-update",
                                               *CLOUD_WRITES, *CLOUD_SERVERS, "cloud-settings-recover", "assign-servers", "windows-startup", "system-startup", "model-stop", "recover-writer", "cloud-provider", "cloud-provider-online", "helper-pair", "helper-unpair"))
     parser.add_argument("owner_state", nargs="?", type=Path)
@@ -7693,9 +7994,15 @@ def main():
     if os.geteuid() != 0:
         raise SystemExit("The protected service operation requires the system installer. Launch protected setup from Agents as the original owner.")
     try:
-        if args.agent is not None and (args.operation != "install" or args.choice != "fresh" or args.reference):
-            raise ValueError("A reviewed Agent is accepted only for a fresh installation.")
-        if args.operation == "install" and args.owner_state is not None:
+        if args.agent is not None and args.operation != "agent-upgrade" and (
+                args.operation != "install" or args.choice != "fresh" or args.reference):
+            raise ValueError("A reviewed Agent is accepted for fresh setup or an Agent upgrade.")
+        if args.operation in AGENT_OPERATIONS:
+            receipt = agent_release.identity(json.loads(args.agent)) if args.agent is not None else None
+            change_agent(args.operation, args.reference, args.review_until, receipt)
+        elif args.operation == "agent-recover":
+            recover_agent_switch(args.reference)
+        elif args.operation == "install" and args.owner_state is not None:
             if args.reference or args.choice:
                 install(args.owner_state, reviewed=args.reference, choice=args.choice, review_until=args.review_until,
                         agent=agent_release.identity(json.loads(args.agent)) if args.agent is not None else None)

@@ -133,10 +133,16 @@ def linux_desktop_release():
     return linux_desktop_package(arch, fetch(HERMES_ASSETS, feed_path))
 
 
+class DesktopSuperseded(ValueError):
+    """The stable feed has a verified newer Desktop release."""
+
+
 def linux_desktop_repair_release(version):
     """Only the approved official feed can authorize a same-version repair."""
     package = linux_desktop_release()
     if package["version"] != version:
+        if comparison("hermes", version, package["version"]) == "Newer version available":
+            raise DesktopSuperseded("No exact-version official Desktop metadata is available. Review the newer Desktop update separately.")
         raise ValueError("No exact-version official Desktop metadata is available.")
     return package
 

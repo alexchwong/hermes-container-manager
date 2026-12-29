@@ -1,5 +1,6 @@
 """CI tests of the real filesystem exchanges and maintenance review binding."""
 from contextlib import ExitStack, nullcontext
+import base64
 import errno
 import hashlib
 import io
@@ -16,6 +17,104 @@ from unittest.mock import Mock, call, patch
 
 from hcm import managed_backup, managed_guard, managed_runtime, managed_service, protected_engine
 from hcm.privilege import current_plan, managed_plan
+
+
+class AgentSwitchTest(unittest.TestCase):
+    def test_stale_and_non_newer_upgrade_requests_leave_workloads_running(self):
+        from test_guided_setup import agent_candidate
+
+        service = managed_service
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = directory / "owner.json"
+        receipt = agent_candidate()
+        owner = {"owner": 1000, "installation": "a"*32, "key": "fixture", "agent": receipt}
+        config.write_text(json.dumps(owner))
+        observed = {"files": {str(config): hashlib.sha256(config.read_bytes()).hexdigest()}}
+        with (patch.multiple(service, STATE=directory, CONFIG=config, RETAINED=directory / "retained"),
+              patch.object(service.sys.stdin, "isatty", return_value=True),
+              patch.object(service, "owner_runtime", return_value=(owner, Mock())),
+              patch.object(managed_guard, "Guard") as guard,
+              patch.object(service, "agent_switch_reference", return_value=("reviewed", receipt["version"], None)),
+              patch.object(service.agent_release, "review", return_value=receipt) as review,
+              patch.object(service, "quiesce") as stop):
+            guard.return_value.expected = observed
+            deadline = int(time.monotonic()) + 45
+            with self.assertRaisesRegex(PermissionError, "changed"):
+                service.change_agent("agent-upgrade", "stale", deadline, receipt)
+            review.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "verified newer"):
+                service.change_agent("agent-upgrade", "reviewed", deadline, receipt)
+            stop.assert_not_called()
+        self.assertFalse((directory / service.DATA_JOURNAL).exists())
+
+    def test_interrupted_pair_recovery_preserves_exact_owner_bytes(self):
+        service = managed_service
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        owner = directory / "owner.json"
+        pending = directory / service.DATA_JOURNAL
+        self.enterContext(patch.multiple(service, STATE=directory, CONFIG=owner))
+        original_owner = b'{ "owner": 1000, "installation": "original", "key": "fixture" }\n'
+        changed_owner = b'{"owner":1000,"installation":"original","key":"fixture","agent":{}}'
+        old = {"owner": 1000, "installation": "original", "image": "old",
+               "files": {str(owner): hashlib.sha256(original_owner).hexdigest()},
+               "roles": {"cloud": "old-cloud", "local": "old-local"}}
+        after = {**old, "image": "new", "files": {str(owner): hashlib.sha256(changed_owner).hexdigest()}}
+        transaction = "f"*32
+        originals = {**old["roles"], "copier": "old-copier"}
+        archive = "hcm-agent-" + transaction + "-cloud"
+        resources = {service.AGENT_RESOURCES[role]: identity for role, identity in originals.items()}
+        cloud = service.AGENT_RESOURCES["cloud"]
+        resources.update({archive: resources[cloud], cloud: "replacement"})
+        owner.write_bytes(changed_owner)
+        managed_guard.durable_record(directory / "boundary.json", old)
+        pending.write_bytes(b"intent")
+        before_runtime = Mock()
+        before_runtime.volume_inventory.return_value = {}
+        runtime = {"before": before_runtime, "after": Mock()}
+        record = {"phase": "switching", "before": old, "after": after, "originals": originals,
+                  "beforeOwner": base64.b64encode(original_owner).decode(),
+                  "afterOwner": base64.b64encode(changed_owner).decode(),
+                  "root": str(directory), "transaction": transaction, "volumes": {}}
+
+        def engine(kind, *args):
+            if kind == "container":
+                return "\n".join(resources).encode()
+            if kind == "rm":
+                self.assertEqual(args, ("replacement",))
+                del resources[cloud]
+            elif kind == "rename":
+                self.assertEqual(args, ("old-cloud", cloud))
+                resources[cloud] = resources.pop(archive)
+            else:
+                self.fail(f"Unexpected engine action {kind}")
+
+        def container(_, role, name, image, identity=None):
+            observed = resources[name]
+            self.assertEqual(image, "new" if observed == "replacement" else "old")
+            if identity:
+                self.assertEqual(identity, observed)
+            return {"Id": observed, "Config": {"Labels": {"io.hermes-config-manager.migration": transaction}}}
+
+        with (patch.object(service, "agent_switch_runtime", side_effect=lambda _, side: runtime[side]),
+              patch.object(service, "agent_switch_container", side_effect=container),
+              patch.object(service, "no_volume_writers"),
+              patch.object(managed_runtime, "verify_daemon", return_value=directory),
+              patch.object(managed_runtime, "run_engine", side_effect=engine),
+              patch.object(managed_guard, "Guard") as guard):
+            service.finish_agent_switch(record)
+        self.assertEqual(owner.read_bytes(), original_owner)
+        self.assertEqual(managed_guard.private_record(directory / "boundary.json"), old)
+        self.assertEqual(managed_guard.private_record(directory / "copier.json"), {"id": "old-copier"})
+        self.assertEqual(resources[cloud], "old-cloud")
+        self.assertFalse(pending.exists())
+        guard.return_value.inspect.assert_called_once()
+
+    def test_current_portable_source_must_name_an_approved_repository(self):
+        reference = managed_runtime.IMAGE.split("@")[0] + "@sha256:" + "f"*64
+        header = managed_backup.portable_header(reference)
+        self.assertEqual(header, {"kind": "hcm-portable", "format": 3, "layout": 1, "runtime": reference})
+        with self.assertRaises(ValueError):
+            managed_runtime.portable_header({**header, "runtime": "docker.io/other/image@sha256:" + "f"*64})
 
 
 class CombinedBackupTest(unittest.TestCase):

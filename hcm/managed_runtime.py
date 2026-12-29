@@ -146,11 +146,15 @@ def run_engine(*arguments, timeout=30, payload=None, show_pull_output=False):
 def portable_header(header):
     """The two-home format and the portable format have independent version numbers."""
     if (not isinstance(header, dict) or header.get("kind") != "hcm-portable"
-            or type(header.get("format")) is not int or header["format"] not in (1, 2)
-            or type(header.get("layout")) is not int or header["layout"] != 1
-            or header.get("runtime") != IMAGE
-            or IMAGE != "docker.io/nousresearch/hermes-agent@sha256:31757ca295c4f050a47c2712bf9f2dcb5bc5d0ce3478c9709aa730d81388638b"):
+            or type(header.get("format")) is not int or header["format"] not in (1, 2, 3)
+            or type(header.get("layout")) is not int or header["layout"] != 1):
         raise ValueError("This portable format, layout and Hermes version have not been verified together.")
+    runtime = header.get("runtime")
+    if header["format"] == 3:
+        if not isinstance(runtime, str) or not IMAGE_REFERENCE.fullmatch(runtime):
+            raise ValueError("The portable backup names an unsupported source image.")
+    elif runtime != "docker.io/nousresearch/hermes-agent@sha256:31757ca295c4f050a47c2712bf9f2dcb5bc5d0ce3478c9709aa730d81388638b":
+        raise ValueError("This historical portable format requires its original layout marker.")
 
 
 # Runs only inside the fixed image with synthetic roots. No user configuration or code is mounted.
@@ -788,9 +792,9 @@ class ManagedDocker:
             raise ResourceConflict("An independent workload is attached to the Cloud network. Stop Cloud activity and have your administrator restore the approved network without unrelated containers.")
         return network["Id"]
 
-    def role(self, role, image, *, images=None):
+    def role(self, role, image, *, images=None, name=None):
         policy = ROLES[role]
-        container = inspect("container", policy["name"])
+        container = inspect("container", name or policy["name"])
         host = container.get("HostConfig", {})
         config = container.get("Config", {})
         selected = container.get("Image")
@@ -913,7 +917,7 @@ class ManagedDocker:
                 raise RuntimeRefused("Stop the active runtime before applying a new setup.")
         return root
 
-    def copier(self, code, expected_id=None):
+    def copier(self, code, expected_id=None, *, start=True, transaction=None):
         root = verify_daemon(self.owner)
         for store in ("library", "copy"):
             self.volume(root, store)
@@ -922,8 +926,10 @@ class ManagedDocker:
         if COPIER not in containers:
             if expected_id:
                 raise RuntimeRefused("The installed copier is missing. Stop publication and review protected service repair or update in Agents.")
+            labels = ("--label", "io.hermes-config-manager.migration=" + transaction) if transaction else ()
             run_engine(
                 "create", "--name", COPIER, "--pull", "never", "--label", self.label(), "--network", "none",
+                *labels,
                 "--read-only", "--user", f"{AGENT[0]}:{AGENT[1]}", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--ipc", "private", "--restart", "no",
                 "--tmpfs", "/opt/data:rw,noexec,nosuid,nodev", "--entrypoint", COPIER_ENTRY,
@@ -933,12 +939,12 @@ class ManagedDocker:
                 self.image_reference, *COPIER_COMMAND,
             )
         container = self.verify_copier(code, image, expected_id)
-        if not container.get("State", {}).get("Running"):
+        if start and not container.get("State", {}).get("Running"):
             run_engine("start", container["Id"])
         return container["Id"]
 
-    def verify_copier(self, code, image, expected_id):
-        container = inspect("container", COPIER)
+    def verify_copier(self, code, image, expected_id, *, name=COPIER):
+        container = inspect("container", name)
         if expected_id and container["Id"] != expected_id:
             raise RuntimeRefused("The installed copier was replaced. Stop publication and review protected service repair or update in Agents.")
         config, host = container["Config"], container["HostConfig"]

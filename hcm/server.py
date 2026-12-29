@@ -409,8 +409,8 @@ def workflow_plan(server, operation, nonce):
         if setup:
             return pause("Review the service upgrade before continuing setup.")
         steps.append(managed_plan(state, nonce, "update", status["reference"]))
-    if setup and desktop["status"] == "unverified":
-        return pause("Check the Linux Desktop receipt before changing this installation.")
+    if setup and desktop["status"] in {"unverified", "damaged"}:
+        return pause("Check the Linux Desktop release and review the available repair or update.")
     if setup and desktop["status"] == "absent":
         release = versions.linux_desktop_release()
         parts["desktop"].update(eligible=True, available=release["version"])
@@ -878,16 +878,18 @@ class Handler(BaseHTTPRequestHandler):
             verify_on_install = (managed_installation == "Incomplete" and desktop["status"] == "absent"
                                  and not post_purge and purge_install_candidate(evidence))
             desktop_display = display_state(os.environ)
+            from hcm.desktop_client import desktop_cache_status
             self.reply(200, {
                 "platform": self.server.platform,
                 "appVersion": self.server.app_version,
                 "locations": {"hcm": str(Path(__file__).resolve().parent.parent),
                               "service": str(CODE), "backups": str(STATE / "backups")},
                 "hcmRestartRequired": self.server.restart_required,
-                "managedDesktop": bool(desktop_version or self.server.desktop is not None),
+                "managedDesktop": desktop["status"] == "installed" or self.server.desktop is not None,
                 "desktopVersion": desktop_version,
                 "desktopPath": desktop["path"],
                 "desktopPackageStatus": desktop["status"],
+                "desktopCache": desktop_cache_status(state),
                 "desktopMark": installed_mark(state) if desktop_version else None,
                 "clientIsolation": os.access(BWRAP, os.X_OK),
                 "desktopDisplay": desktop_display,
@@ -1109,6 +1111,30 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, windows_helper(start=True))
             elif self.path == "/api/desktop/choose":
                 self.reply(200, {"source": choose_desktop_appimage()})
+            elif self.path in {"/api/desktop/cleanup/plan", "/api/desktop/cleanup/apply"}:
+                from hcm.desktop_client import clean_desktop_cache, review_desktop_cache
+                from hcm.privilege import retained_status
+
+                state = self.server.workspace.state
+                if retained_status(state) == "removing" or inventory.setup_marker(state / "managed-update.json") != "missing":
+                    raise ValueError("Finish the pending maintenance before removing unused Desktop packages.")
+                if self.path.endswith("/plan"):
+                    if request:
+                        raise ValueError("Review the currently unused Desktop packages first.")
+                    review = review_desktop_cache(state)
+                    code = secrets.token_urlsafe(32)
+                    self.server.plans.clear()
+                    self.server.plans["desktop-cleanup"] = (code, review, time.monotonic() + 600)
+                    self.reply(200, {"code": code, "entries": [
+                        {"digest": item["name"].removesuffix(".AppImage"), "bytes": item["size"]}
+                        for item in review["entries"]
+                    ]})
+                else:
+                    approved = self.server.plans.pop("desktop-cleanup", None)
+                    if (not approved or set(request) != {"code"} or request["code"] != approved[0]
+                            or time.monotonic() >= approved[2]):
+                        raise ValueError("The package review expired or changed. Review the unused packages again.")
+                    self.reply(200, clean_desktop_cache(state, approved[1]))
             elif self.path in ("/api/desktop/plan", "/api/desktop/apply"):
                 from hcm.desktop_client import check_install_receipt, install_package, installed_package_evidence
                 state = self.server.workspace.state
@@ -1122,16 +1148,18 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         release = (versions.linux_desktop_repair_release(desktop["version"]) if repair
                                    else versions.linux_desktop_release())
+                    except versions.DesktopSuperseded:
+                        raise ValueError("No exact-version Desktop metadata is available. Check official Linux release and review the newer package separately.") from None
                     except (ValueError, OSError, HTTPException, RecursionError):
                         if repair:
                             raise ValueError("Repair requires a verified installed version and exact-version official metadata. "
-                                             "Check official Linux release; use Upgrade only if a newer package is offered.") from None
+                                             "Check your connection and retry the Linux release check.") from None
                         raise ValueError("The official Linux release metadata could not be verified. Check your connection and retry.") from None
                     comparison = versions.comparison("hermes", desktop["version"], release["version"])
                     operation = ("install" if desktop["status"] == "absent" else
                                  "update" if comparison == "Newer version available" else "repair")
                     if request.get("operation", operation) == "repair" and (
-                            desktop["status"] != "installed" or desktop["version"] != release["version"]):
+                            desktop["status"] not in {"installed", "damaged"} or desktop["version"] != release["version"]):
                         raise ValueError("Repair requires a verified installed version and exact-version official metadata. "
                                          "Check official Linux release; use Upgrade only if a newer package is offered.")
                     if request.get("operation", operation) != operation:
@@ -1204,9 +1232,9 @@ class Handler(BaseHTTPRequestHandler):
                     except (OSError, ValueError, HTTPException):
                         self.reply(200, {"latest": None, "status": "Official Linux release metadata unavailable."})
                     else:
-                        from hcm.desktop_client import installed_version
+                        from hcm.desktop_client import installed_package_evidence
 
-                        current = installed_version(self.server.workspace.state)
+                        current = installed_package_evidence(self.server.workspace.state)["version"]
                         self.reply(200, {"latest": package["version"], "architecture": package["architecture"],
                                          "url": package["url"], "comparison": versions.comparison("hermes", current, package["version"]),
                                          "status": "Official Linux package identified. Verify package bytes before installation."})
@@ -1235,8 +1263,13 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError:
                         candidate = None
                     latest = candidate["version"] if candidate else None
+                    switch = installed.get("agentSwitch") or {}
+                    comparable = versions.comparison("hermes", switch.get("version"), latest)
+                    eligible = ("agent-switch-v1" in installed.get("capabilities", ()) and not installed.get("incident")
+                                and comparable == "Newer version available")
                     self.reply(200, {"installed": installed.get("agentVersion"), "image": installed.get("image"),
                                      "latest": latest, "candidate": candidate,
+                                     **({"upgradeReference": switch["reference"]} if eligible and switch.get("reference") else {}),
                                      "status": versions.comparison("hermes", installed.get("agentVersion"), latest)
                                      if candidate else agent_release.UNAVAILABLE})
                 elif self.path == "/api/versions/check":
@@ -1490,7 +1523,7 @@ class Handler(BaseHTTPRequestHandler):
                                             request.get("profile"), request.get("keys"), request.get("backup"),
                                             model=request.get("model"), generation=request.get("generation"),
                                             model_vendor=vendor, mode=request.get("removalMode"), choice=request.get("choice"),
-                                            assignments=request.get("assignments"))
+                                            assignments=request.get("assignments"), agent=request.get("agent"))
                 elif kind == "wsl":
                     plan = wsl_plan(self.server.workspace.state, nonce)
                 elif kind == "wsl-restore":

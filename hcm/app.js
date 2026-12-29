@@ -849,7 +849,9 @@
     if (state === "cleanup") return heading("Update cleanup remains", "The service and data are verified. Only temporary recovery data is left.") +
       actions(reviewBtn("Retry cleanup", "managed", { operation: "recover-update", reference }, "shield"));
     if (state === "maintenance") return heading("Interrupted maintenance", "Review the recorded change before reopening either environment.") +
-      actions(reviewBtn("Review interrupted maintenance", "managed", { operation: "recover-transaction" }, "shield"));
+      actions(records.resume === "agent-recover" ?
+        reviewBtn("Review Agent recovery", "managed", { operation: "agent-recover", reference }, "shield") :
+        reviewBtn("Review interrupted maintenance", "managed", { operation: "recover-transaction" }, "shield"));
     if (state === "incident") return heading("Protection incident", "Review the incident before any other change.") + actions(btn("View Checks", go(3), "shield"));
     if (state === "legacy-removing") return actions(reviewBtn("Review remaining items", "managed", { operation: "resume-removal" }, "shield"));
     if (state === "legacy-removed") return actions(reviewBtn("Review reinstall", "managed", { operation: "reinstall" }, "shield"));
@@ -1334,8 +1336,8 @@
       section("<h3>" + name + "</h3>" + info(["Installed", esc(installed || "Unknown")], ["Available", latest]) +
         (location ? labelPath(name + " location", location) : desc("Location unavailable")) + source);
     return part("Hermes Agent", evidence.agentVersion,
-      (managedAgentRelease?.latest ? "Latest upstream release · comparison only · " : "") +
-      available(managedAgentRelease), evidence.image, desc("HCM keeps its approved version.")) +
+      (managedAgentRelease?.latest && !managedAgentRelease.upgradeReference ? "Latest upstream release · comparison only · " : "") +
+      available(managedAgentRelease), evidence.image) +
       part("Protected service", ({current: "Matches this HCM", different: "Differs from this HCM",
         incompatible: "Incompatible"})[data.serviceVersion] || "Unverified",
         "Included with HCM " + esc(data.appVersion || "Unknown"), data.locations?.service) +
@@ -1355,8 +1357,19 @@
     render();
   }
   function managedDesktopVersion() {
-    if (data.desktopPackageStatus === "unverified") return "Unverified · Review Desktop repair";
+    if (data.desktopPackageStatus === "unverified") return "Unverified · Check Desktop";
+    if (data.desktopPackageStatus === "damaged") return data.desktopVersion + " · Review repair or update";
     return data.desktopVersion || (data.desktopPackageStatus === "absent" ? "Not installed" : "Unknown");
+  }
+  async function reviewDesktopCleanup() {
+    const plan = await api("desktop/cleanup/plan", {});
+    const files = plan.entries.map(item => item.digest.slice(0, 16) + " · " + megabytes(item.bytes)).join("\n");
+    if (!window.confirm("Remove these unused managed Desktop packages?\n\n" + files)) return;
+    const outcome = await api("desktop/cleanup/apply", { code: plan.code });
+    await scan();
+    result = { status: "verified", message:
+      "Removed " + outcome.removed.length + " package(s). " + outcome.kept.length + " kept. Review again before retrying." };
+    render();
   }
   function managedDesktopLocation() {
     return data.desktopPath ? labelPath("Managed Desktop location", data.desktopPath) : desc("Managed Desktop location is unverified.");
@@ -1367,6 +1380,9 @@
       const verified = observed.reference && !data.managedRetained && !recoveryPending() && !observed.incident;
       const reason = serviceUpdateDecision(observed);
       const records = recoveryPending() || data.managedRetained || data.managedUpdatePending;
+      const change = verified && !records && data.serviceVersion === "current" ? observed.agentSwitch : null;
+      const running = change && observed.environments?.find(row =>
+        row.running && row.gatewayReady && !row.paused && !row.desktopConnected && row.actionReference);
       return heading("Managed Hermes", "One protected installation for Local and Cloud.") +
         managedVersions(observed) +
         (observed.error ? msg("Managed status is unverified. Rescan or check Backup and restore.", "note") : "") +
@@ -1374,6 +1390,12 @@
         (hcmRelease?.status === "No update available" && !data.hcmRestartRequired ? desc("HCM is up to date.") : "") +
         choiceGroup("Actions",
           !reason ? serviceUpdateAction(observed) : "",
+          running ? option("Open Desktop", () => finishSetupLaunch(running.environment, running), "play") : "",
+          change && managedAgentRelease?.upgradeReference === change.reference && managedAgentRelease.candidate ?
+            run("Upgrade Agent to " + managedAgentRelease.latest, "managed",
+              {operation: "agent-upgrade", reference: change.reference, agent: managedAgentRelease.candidate}, "update") : "",
+          change?.previousVersion ? run("Roll back Agent to " + change.previousVersion, "managed",
+            {operation: "agent-rollback", reference: change.reference}, "shield") : "",
           verified ? run("Migrate storage", "managed", {operation: "migrate-storage", reference: observed.reference}, "shield") : "",
           verified && observed.migrationImage ? run("Replace containers, same Agent version", "managed",
             {operation: "migrate-image", reference: observed.reference}, "shield") : "",
@@ -1434,6 +1456,10 @@
           data.desktopPackageStatus === "absent" ? "install" : "repair";
         const label = desktopLabel();
         if (label) menu.push(run(label, "desktop", {operation}, "download"), localAppImageButton());
+        if (data.desktopCache?.unused && !recoveryPending())
+          menu.push(option("Review unused Desktop packages", reviewDesktopCleanup, "remove"));
+        if (data.desktopCache?.count)
+          guides.push(desc("Stored Desktop packages · " + data.desktopCache.count + " · " + megabytes(data.desktopCache.bytes)));
         if (!label && p.officialRelease) guides.push(msg("Same-version repair needs verified metadata for the installed Desktop version.", "note"));
         menu.push(
           ...["Local", "Cloud"].map(role => option("Reset " + role + " Desktop settings",

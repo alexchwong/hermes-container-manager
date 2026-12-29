@@ -219,6 +219,10 @@ Use **Components → Managed Hermes → Uninstall both environments** or **Agent
 
 Uninstall removes the managed Desktop launch entries and retains its downloaded packages. Reinstall reuses a matching package after verifying its checksum. Agent setup reuses a locally verified image when its digest and platform match the reviewed target. Reinstalling under the same protected identity keeps the recorded Agent version. HCM leaves Docker images in Docker storage.
 
+Check the Agent release in System status or Managed Hermes. When both environments and the protected service verify, review an available upgrade or rollback to the verified predecessor. HCM stops both gateways during the switch and saves a private recovery copy. The older Agent may be unable to read newer work. Review any data restore separately. If interrupted, check the recovery records and choose **Review Agent recovery**.
+
+Use the Desktop or storage screen to review unused AppImages. The review lists the eligible packages and confirms removal before changing files. An installed package or a package being prepared is excluded.
+
 | Choice | Result |
 | --- | --- |
 | **Uninstall and back up data** | Saves both homes in a new private ZIP and verifies it before removing anything. If the backup fails, no data is removed and the service stays stopped until you repair it. |

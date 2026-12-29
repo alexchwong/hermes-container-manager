@@ -42,12 +42,16 @@ with TemporaryDirectory() as d, sync_playwright() as pw:
         p.set_default_timeout(7000)
 
         alternate = False
+        agent_controls = False
 
         def intercept(route):
             req = route.request
             path = req.url.split("/api/")[1]
             if path == "versions/check" and req.post_data_json["app"] in ("hcm", "managed-agent"):
                 version_checks.append(req.post_data_json)
+                if agent_controls and req.post_data_json["app"] == "managed-agent":
+                    return route.fulfill(json={"latest": "9.1.0", "status": "Newer version available",
+                                               "upgradeReference": "8" * 64, "candidate": {"version": "9.1.0"}})
                 return route.fulfill(json={"latest": "9.1.0", "status": "Update available"})
             if path == "inventory":
                 response = route.fetch()
@@ -89,7 +93,7 @@ with TemporaryDirectory() as d, sync_playwright() as pw:
                 response = route.fetch()
                 return route.fulfill(json={**response.json(), "managedDesktop": True, "clientIsolation": True,
                                            "desktopDisplay": desktop_display, "managedServiceInstalled": True,
-                                           "serviceVersion": "different", "managedInstallation": "Installed"})
+                                           "serviceVersion": "current" if agent_controls else "different", "managedInstallation": "Installed"})
             if path == "managed/desktop":
                 assert req.post_data_json == {"environment": "local"}
                 actions.append((path, req.post_data_json))
@@ -98,10 +102,13 @@ with TemporaryDirectory() as d, sync_playwright() as pw:
                 return route.fulfill(json={"status": "connected"})
             if path.startswith("files/status?"):
                 return route.fulfill(json={"reference": "c" * 64, "modelReference": "9" * 64, "migrationImage": "synthetic",
+                                           **({"agentSwitch": {"reference": "8" * 64, "version": "9.0.0",
+                                                               "previousVersion": "8.9.0"}} if agent_controls else {}),
                                            "backups": [{"backup": "f" * 32, "reference": "1" * 64, "created": 123456}],
                                            "environments": [
                     {"environment": role, "profiles": ["default", "research"],
                      "assigned": ["default"], "guidance": "installed", "personalHints": ["research"], "dispatch": [], "modelReady": role == "local",
+                     **({"running": True, "gatewayReady": True, "actionReference": "a"*64} if agent_controls and role == "cloud" else {}),
                      "dispatchReference": mark * 64, "removable": [{"name": "research", "reference": "d" * 64}],
                      "credentials": [{"name": "research", "keys": ["TEST_KEY"], "reference": "e" * 64}]}
                     for role, mark in (("cloud", "a"), ("local", "b"))
@@ -781,6 +788,23 @@ with TemporaryDirectory() as d, sync_playwright() as pw:
             panel.get_by_role("button", name="Check again", exact=True).click()
             test("Review Docker installation", "docker")
             assert p.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            agent_controls = True
+            p.unroute_all(behavior="wait")
+            p.route("**/api/**", intercept)
+            p.goto("about:blank")
+            p.goto("http://" + srv.authority + "/#" + srv.token)
+            click("Agents")
+            click("Manage")
+            click("Versions and updates")
+            click("Go to Managed Hermes")
+            p.get_by_role("button", name="Check Agent release").press("Enter")
+            for width in (1340, 420):
+                p.set_viewport_size({"width": width, "height": 760})
+                for label in ("Open Desktop", "Upgrade Agent to 9.1.0", "Roll back Agent to 8.9.0"):
+                    expect(p.get_by_role("button", name=label, exact=True)).to_be_visible()
+            test("Upgrade Agent to 9.1.0", "managed", operation="agent-upgrade", reference="8"*64,
+                 agent={"version": "9.1.0"})
+            test("Roll back Agent to 8.9.0", "managed", operation="agent-rollback", reference="8"*64)
             print("PASS", len(actions), "action mappings")
         except:
             print("Last action", actions[-1] if actions else None, "errors", errors)

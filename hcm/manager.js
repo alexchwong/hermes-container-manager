@@ -320,6 +320,7 @@
         (p.source || null) === (body.source || null)
       );
     if (p.kind !== "managed") return false;
+    if (body.operation === "agent-upgrade" && !same(p.agent, body.agent)) return false;
     if (body.operation === "dispatch" && !same(p.profiles, body.profiles)) return false;
     if (p.operation === "migrate-image" && !p.settings?.includes(boundary?.migrationImage)) return false;
     if (p.approval?.authentication === "disabled") return false;
@@ -667,9 +668,9 @@
     if (op === "install-after-purge") return fields(emptyStores, [], ["Setup stops if protected records do not verify completed deletion."]);
     if (op.startsWith("delete-")) return fields("Check the complete inventory and confirm deletion privately.",
       body.backup ? [body.backup] : [], [deleteWarning]);
-    if (op === "reinstall" && body.choice === "fresh") return image(p.settings?.[0]) && fields(
-      "Reinstall Hermes with two new, empty homes.", [p.settings[0], "Existing Library and Safe stay unchanged. Backups-only setup creates empty stores."],
-      ["Ubuntu contacts the image registry to pull the approved image."]);
+    if (op === "reinstall" && body.choice === "fresh") return fields(
+      "Reinstall Hermes with two new, empty homes.", ["Use the recorded Agent version.", "Existing Library and Safe stay unchanged. Backups-only setup creates empty stores."],
+      ["Ubuntu contacts the approved registry only if the recorded image needs downloading."]);
     if (op === "portable-restore" || op === "portable-inspect") return image(p.settings?.[0]) && fields(
       op === "portable-restore" ? "Inspect a trusted portable ZIP before replacing both homes and stores." :
         "Check the selected portable ZIP without replacing any data.", [p.settings[0], body.backup || "Private terminal"], [zipPlanWarning]);
@@ -1320,12 +1321,13 @@
         actions(
           check(),
           button("Compare Agent", () => discover("managed-agent")),
+          ...agentVersionActions(),
         ) +
         (releases["managed-agent"]
           ? desc(
               "Agent release check · " +
                 (releases["managed-agent"].latest || releases["managed-agent"].status) +
-                " · Installed runtime unchanged.",
+                (releases["managed-agent"].upgradeReference ? " · Upgrade available" : ""),
             )
           : "") +
         (!available() ? actions(button("Activity and diagnostics", openActivity, "clock")) : "") +
@@ -1401,6 +1403,8 @@
       let action = desc("Unrecognised interruption. Do not start new work. " + legacy);
       if (r.resume === "cloud-settings-recover" && valid(r.reference))
         action = managed("Recover Cloud settings", r.resume, { environment: "cloud", reference: r.reference }, inspected(r));
+      else if (r.resume === "agent-recover" && valid(r.reference))
+        action = managed("Review Agent recovery", r.resume, { reference: r.reference }, inspected(r));
       else if (!r.resume && installed() && compatible())
         action = managed("Review transaction recovery", "recover-transaction", {}, inspected(r, () => installed() && compatible()));
       else if (r.resume) action = resumeStorage(r) || action;
@@ -1799,13 +1803,31 @@
     const release = offer();
     return button(label || title, () => {
       if (operation !== "repair" && !official()) return notice("Hermes Desktop release unverified. Use Check again in System status.");
-      if (operation === "repair" && data.desktopPackageStatus !== "installed")
+      if (operation === "repair" && !["installed", "damaged"].includes(data.desktopPackageStatus))
         return notice("The installed Desktop version could not be verified, so same-version repair is unavailable.");
       return request({
         family: "desktop", title, confirm: "Download", body: { operation },
         current: () => available() && (operation === "repair" || same(offer(), release)),
       });
     }, "", "", title, title);
+  }
+  function agentVersionActions() {
+    const reference = boundary?.agentSwitch?.reference;
+    if (!available() || data.serviceVersion !== "current" || !valid(reference)) return [];
+    const current = () => available() && data.serviceVersion === "current" &&
+      boundary?.agentSwitch?.reference === reference;
+    const release = releases["managed-agent"];
+    const predecessor = boundary.agentSwitch.previousVersion;
+    const running = roles.map(role => rowFor(role)).find(row => row?.running && !row.desktopConnected && ready(row));
+    return [
+      running ? button("Open Desktop", () => session(running, "open"), "play") : "",
+      release?.upgradeReference === reference && release.candidate ?
+        managed("Upgrade Agent to " + release.latest, "agent-upgrade", { reference, agent: release.candidate },
+          { current: () => current() && same(releases["managed-agent"]?.candidate, release.candidate) }) : "",
+      predecessor ?
+        managed("Roll back Agent to " + predecessor, "agent-rollback", { reference },
+          { current: () => current() && boundary.agentSwitch.previousVersion === predecessor }) : "",
+    ];
   }
   function advancedMaintenance(uninstall, repair) {
     return `<details id="managed-advanced" class="manager-card" ${view.querySelector("#managed-advanced")?.open ? "open" : ""}><summary>Advanced</summary>` +
@@ -4772,9 +4794,17 @@
           .join("")
       : "";
     const rows = s?.backups?.map(item => backupRow(item, s)) || [];
+    const cache = data.desktopCache;
+    const images = (s?.agentImages || []).map(image => line("Docker image · " + image.use,
+      image.status === "verified" ? bytes(image.logicalBytes) + " logical · reclaimable unknown" : image.status)).join("");
+    const packages = images + (cache ? line("Stored Desktop packages", cache.count == null ? "Unverified" :
+      cache.count + " · " + bytes(cache.bytes)) : "") +
+      (cache?.unused && !data.managedUpdatePending && (!recovery || recovery.state !== "maintenance") ?
+        button("Review unused Desktop packages", reviewDesktopCleanup, "remove") : "");
     return (
       '<h1 class="storage-title">Storage &amp; Backups</h1>' +
       card('<div class="usage"><h2>Storage usage</h2>' + usage + controls + "</div>") +
+      (packages ? card("<h2>Packages and runtime images</h2>" + packages) : "") +
       card(
         "<h2>Backups</h2>" +
           desc(zipWarning) +
@@ -4799,6 +4829,14 @@
         ? `<details id="storage-danger" class="manager-card" ${dangerOpen ? "open" : ""}><summary>Danger zone</summary>${desc(deletionDisclosure)}${bulk}</details>`
         : "")
     );
+  }
+  async function reviewDesktopCleanup() {
+    const plan = await api("desktop/cleanup/plan", {});
+    const files = plan.entries.map(item => item.digest.slice(0, 16) + " · " + bytes(item.bytes)).join("\n");
+    if (!window.confirm("Remove these unused managed Desktop packages?\n\n" + files)) return;
+    const outcome = await api("desktop/cleanup/apply", { code: plan.code });
+    await core();
+    notice("Removed " + outcome.removed.length + " package(s). " + outcome.kept.length + " kept. Review again before retrying.");
   }
   function storageResult(entry, p) {
     const op = entry.body.operation,

@@ -151,6 +151,34 @@ class LocalSessionTest(unittest.TestCase):
                             self.assertEqual(status, 409)
                             self.assertIn("exact-version", reply["error"])
 
+    def test_desktop_cleanup_refuses_replaced_entries_and_consumes_review(self):
+        state = self.server.workspace.state
+        directory = state / "desktop-packages"
+        directory.mkdir(mode=0o700)
+        for body in (b"kept", b"removed"):
+            path = directory / (hashlib.sha512(body).hexdigest() + ".AppImage")
+            path.write_bytes(body)
+            path.chmod(0o500)
+        kept, removed = [directory / (hashlib.sha512(body).hexdigest() + ".AppImage")
+                         for body in (b"kept", b"removed")]
+        untouched = directory / "notes.txt"
+        untouched.write_text("owner file")
+        status, plan = self.request("/api/desktop/cleanup/plan", "POST", {}, **self.auth())
+        self.assertEqual(status, 200)
+        self.assertEqual(len(plan["entries"]), 2)
+        changed = directory / "replacement"
+        changed.write_bytes(b"other")
+        changed.chmod(0o500)
+        changed.replace(kept)
+        plan_code = {"code": plan["code"]}
+        status, result = self.request("/api/desktop/cleanup/apply", "POST", plan_code, **self.auth())
+        self.assertEqual(status, 200)
+        self.assertEqual(result, {"removed": [removed.name], "kept": [kept.name]})
+        self.assertFalse(removed.exists())
+        self.assertEqual(kept.read_bytes(), b"other")
+        self.assertEqual(untouched.read_text(), "owner file")
+        self.assertEqual(self.request("/api/desktop/cleanup/apply", "POST", plan_code, **self.auth())[0], 409)
+
     def test_agent_release_failure_preserves_installed_report(self):
         from contextlib import nullcontext
         import io
@@ -262,7 +290,8 @@ class LocalSessionTest(unittest.TestCase):
         def check(expected):
             code, body = self.request("/api/overview", **self.auth())
             self.assertEqual(code, 200)
-            pair = ("1.9.0", str(package)) if expected == "installed" else (None, None)
+            pair = (("1.9.0", str(package)) if expected == "installed" else
+                    ("1.9.0", None) if expected == "damaged" else (None, None))
             self.assertEqual(
                 (body["desktopPackageStatus"], body["desktopVersion"], body["desktopPath"]), (expected, *pair)
             )
@@ -274,7 +303,7 @@ class LocalSessionTest(unittest.TestCase):
         receipt.chmod(0o600)
         check("unverified")
         priv.write_record(receipt, meta)
-        check("unverified")
+        check("damaged")
         package.write_bytes(b"old")
         check("installed")
         real = Path.lstat
@@ -289,7 +318,7 @@ class LocalSessionTest(unittest.TestCase):
         check("unverified")
         priv.write_record(receipt, meta)
         package.write_bytes(b"size mismatch")
-        check("unverified")
+        check("damaged")
         package.write_bytes(b"old")
         for item in (package, receipt):
             saved = item.rename(item.with_suffix(".saved"))

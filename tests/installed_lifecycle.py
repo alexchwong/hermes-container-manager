@@ -263,6 +263,34 @@ for operation in ("open", "test-local", "restart"):
         assert "service update" in result.get("error", ""), (operation, result)
 """
 
+AGENT_FIXTURE = """
+import json, os, sys
+from pathlib import Path
+mode = sys.argv.pop(1)
+entry = Path(sys.argv.pop(1))
+sys.path.insert(0, str(entry.parent.parent))
+from hcm import agent_release, managed_service
+if mode == "agent-historical":
+    receipt = json.loads(sys.argv[sys.argv.index("--agent") + 1])
+    github = agent_release.github
+    agent_release.github = lambda path: github("/releases/tags/v" + receipt["version"] if path == "/releases/latest" else path)
+else:
+    checkpoint = managed_service.agent_switch_checkpoint
+    def interrupt(record, phase):
+        checkpoint(record, phase)
+        if phase == "committed" and mode == "agent-after":
+            os._exit(73)
+    managed_service.agent_switch_checkpoint = interrupt
+    replace = managed_service.replace_private
+    def interrupt_pair(path, data, permissions, *args):
+        replace(path, data, permissions, *args)
+        if path == managed_service.CONFIG and mode == "agent-between":
+            os._exit(73)
+    managed_service.replace_private = interrupt_pair
+sys.argv[0] = str(entry)
+managed_service.main()
+"""
+
 
 class Lifecycle:
     def __init__(self, owner, package):
@@ -715,7 +743,7 @@ class Lifecycle:
         target = self.backup.reserve_archive(PROTECTED, "uninstall")
         return self.backup.create_archive(PROTECTED, target, roots, {**binding, **changes})
 
-    def approve_private(self, args, answers, source=None, *, cut=False, output=None):
+    def approve_private(self, args, answers, source=None, *, cut=False, output=None, fixture=None):
         """Drive only a disposable synthetic operation. Keep the private disclosure out of logs."""
         import errno
         import pty
@@ -734,7 +762,7 @@ class Lifecycle:
             if cut == "staging":
                 probe = probe.replace("managed_backup.exchange_generation = stop",
                                       "managed_backup.stage_portable = lambda *args: os._exit(73)")
-            prefix = ["-c", probe] if cut else []
+            prefix = ["-c", AGENT_FIXTURE, fixture or cut] if fixture or cut in {"agent-between", "agent-after"} else (["-c", probe] if cut else [])
             os.execve(PYTHON, [PYTHON, "-I", *prefix, str(self.package / "hcm/managed_service.py"), *map(str, args)], self.env)
         buffer = b""
         deadline = time.monotonic() + 1200
@@ -775,6 +803,92 @@ class Lifecycle:
             if pid and not os.waitpid(pid, os.WNOHANG)[0]:
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
+
+    def agent_versions(self):
+        from unittest.mock import patch
+        from hcm import agent_release
+
+        latest = agent_release.discover()
+        driver = self.docker("info", "--format", "{{.Driver}} {{json .DriverStatus}}").strip()
+        store = "containerd" if "io.containerd.snapshotter.v1" in driver else "classic"
+        if os.environ.get("HCM_TEST_IMAGE_STORE"):
+            assert store == os.environ["HCM_TEST_IMAGE_STORE"], (store, driver)
+        print("Agent switch test image store", store, driver, flush=True)
+        releases = json.loads(agent_release.request(agent_release.GITHUB, agent_release.API + "/releases?per_page=100")[0])
+        previous = None
+        for candidate in releases:
+            name = candidate["tag_name"]
+            if (candidate["draft"] or candidate["prerelease"]
+                    or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", name)
+                    or tuple(map(int, name[1:].split("."))) >= tuple(map(int, latest["version"].split(".")))):
+                continue
+            github = agent_release.github
+            with patch.object(agent_release, "github", side_effect=lambda path: github(
+                    "/releases/tags/" + name if path == "/releases/latest" else path)):
+                try:
+                    previous = agent_release.discover()
+                    break
+                except ValueError:
+                    continue
+        assert previous is not None, "A genuine earlier official Agent receipt is required"
+
+        config = PROTECTED / "owner.json"
+        boundary = PROTECTED / "boundary.json"
+
+        def args(operation, target=None):
+            switches = self.status()["agentSwitch"]
+            command = [operation, "--reference", switches["reference"], "--review-until", int(time.monotonic()) + 600]
+            return command + (["--agent", json.dumps(target)] if target else [])
+
+        assert "agent" not in self.guard.private_record(config), "Begin with the verified legacy installation"
+        original_documents = self.documents()
+        for start in (None, previous):
+            if start:
+                self.approve_private(args("agent-upgrade", start), ["SWITCH"], fixture="agent-historical")
+                assert self.guard.private_record(config)["agent"] == start
+            prior_owner = config.read_bytes()
+            prior_boundary = self.guard.private_record(boundary)
+            prior_reference = start["image"] if start else self.runtime.IMAGE
+            prior_image = self.docker("image", "inspect", "--format", "{{.Id}}", prior_reference)
+            for cut in ("agent-between", "agent-after"):
+                self.approve_private(args("agent-upgrade", latest), ["SWITCH"], cut=cut)
+                interrupted = self.records()
+                assert interrupted["resume"] == "agent-recover", interrupted
+                assert not self.active()
+                self.approve_private(["agent-recover", "--reference", interrupted["reference"]], ["RECOVER"])
+                assert self.active()
+                assert all(not row["running"] for row in self.status()["environments"])
+                if cut == "agent-between":
+                    assert config.read_bytes() == prior_owner
+                    assert self.guard.private_record(boundary) == prior_boundary
+            assert self.guard.private_record(config)["agent"] == latest
+            expected_id = latest["image"].split("@", 1)[1] if store == "containerd" else latest["configDigest"]
+            assert self.guard.private_record(boundary)["image"] == expected_id
+            snapshot = self.guard.private_record(PROTECTED / self.service.AGENT_PREDECESSOR)["snapshot"]
+            marker = self.home("local") / "after-agent-upgrade"
+            marker.write_text("synthetic newer work")
+            os.chown(marker, *self.runtime.AGENT)
+            self.approve_private(args("agent-rollback"), ["SWITCH"])
+            status = self.status()
+            assert config.read_bytes() == prior_owner
+            assert marker.read_text() == "synthetic newer work"
+            assert any(item["backup"] == snapshot for item in status["backups"])
+            assert self.documents() == original_documents
+            assert self.docker("image", "inspect", "--format", "{{.Id}}", prior_reference) == prior_image
+            assert self.docker("image", "inspect", "--format", "{{.Id}}", latest["image"]).strip() == expected_id
+            for role, identity in self.guard.private_record(boundary)["roles"].items():
+                installed = json.loads(self.docker("container", "inspect", identity))[0]
+                mounts = installed["Mounts"]
+                assert all(not row["Destination"].endswith("/docker.sock") for row in mounts)
+                assert not installed["HostConfig"]["Privileged"]
+                if role == "cloud":
+                    assert not any(row.get("Name") == self.runtime.VOLUMES["safe"] for row in mounts)
+                else:
+                    assert installed["HostConfig"]["NetworkMode"] == "none"
+                    assert any(row.get("Name") == self.runtime.VOLUMES["copy"] and not row["RW"] for row in mounts)
+            print("PASS Agent switch recovery and rollback", "official" if start else "legacy",
+                  prior_boundary["image"], latest["image"], flush=True)
+            marker.unlink()
 
     def clean_restore(self):
         import tempfile
@@ -1407,6 +1521,7 @@ if __name__ == "__main__":
         timed("Verify uninstall choices and cancellation", lifecycle.interface)
         timed("Verify uninstall refusals", lifecycle.refusals)
         timed("Verify profile preservation", lifecycle.profiles)
+        timed("Verify Agent switching, interruption and rollback", lifecycle.agent_versions)
     elif arguments.restore_reinstall or arguments.failure_recovery:
         timed("Keep, restore portable data and delete the reviewed ZIP", lambda: lifecycle.retained_round_trip(portable=True))
     if arguments.deletion_recovery or arguments.failure_recovery:

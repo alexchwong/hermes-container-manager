@@ -164,7 +164,7 @@ def successor():
     return dict(
         stage="review",
         operation="upgrade",
-        steps=[dict(kind="desktop", effect="Fresh step")],
+        steps=[dict(kind="managed", operation="update", effect="Fresh step")],
         components={},
         code="fresh",
     )
@@ -238,10 +238,36 @@ def A2(t):
     assert not any(p.endswith("/apply") for p, b in t.calls)
 
 
+def agent_version_actions(t):
+    candidate = {"version": "1.3.0"}
+    t.status["agentVersion"] = "1.2.0"
+    t.status["agentSwitch"] = {"reference": REF, "version": "1.2.0", "previousVersion": "1.1.0"}
+    t.status["capabilities"].append("agent-switch-v1")
+    t.rows[0].update(running=True, gatewayReady=True, desktopConnected=False)
+    t.feeds["managed-agent"] = {"installed": "1.2.0", "latest": "1.3.0",
+                               "upgradeReference": REF, "candidate": candidate}
+    t.open()
+    t.button("Compare Agent").press("Enter")
+    for width in (1340, 420):
+        t.page.set_viewport_size({"width": width, "height": 760})
+        for label in ("Open Desktop", "Upgrade Agent to 1.3.0", "Roll back Agent to 1.1.0"):
+            expect(t.button(label)).to_be_visible()
+    t.button("Upgrade Agent to 1.3.0").press("Enter")
+    expect(t.page.get_by_role("dialog")).to_be_visible()
+    planned = [body for path, body in t.calls if path == "managed/plan"]
+    assert planned[-1] == {"operation": "agent-upgrade", "reference": REF, "agent": candidate}, planned
+    t.click("Cancel")
+    assert not any(path == "managed/apply" for path, _ in t.calls)
+    t.overview["serviceVersion"] = "different"
+    t.click("Check again")
+    expect(t.button("Upgrade Agent to 1.3.0")).to_have_count(0)
+    expect(t.button("Roll back Agent to 1.1.0")).to_have_count(0)
+
+
 def main():
     groups = {
         "foundation": ["A1", "A2", "deadlines", "loss", "workflow_refusals"],
-        "managed": ["partial_setup", "installed_failure", "A3", "first_install", "setup_guards", "setup_successor", "A4", "A5", "phase3a", "A6", "offline_recovery", "A7", "permissions", "desktop", "desktop_refresh", "handoff", "private_servers", "offline_withdrawal", "assignment_results", "phase3b", "phase3c", "phase3d", "windows_helper"],
+        "managed": ["partial_setup", "installed_failure", "A3", "first_install", "setup_guards", "setup_successor", "agent_version_actions", "A4", "A5", "phase3a", "A6", "offline_recovery", "A7", "permissions", "desktop", "desktop_refresh", "handoff", "private_servers", "offline_withdrawal", "assignment_results", "phase3b", "phase3c", "phase3d", "windows_helper"],
         "files": ["A8"],
         "storage": ["keep_choices", "A9", "A10", "A11", "backup_actions"],
         "package": ["A12"],
@@ -632,7 +658,8 @@ def setup_successor(t):
     from types import SimpleNamespace
     from unittest.mock import patch
 
-    from hcm import confinement, desktop_client, discovery, inventory
+    from hcm import agent_release, confinement, desktop_client, discovery, inventory
+    from test_guided_setup import agent_candidate
 
     for installation, detail in (
         ("Missing", "absent"),
@@ -641,6 +668,7 @@ def setup_successor(t):
         t.overview.update(managedInstallation=installation, managedServiceInstalled=False, serviceVersion=None)
         terminal = SimpleNamespace(poll=lambda: 0)
         with (
+            patch.object(agent_release, "discover", return_value=agent_candidate()),
             patch.object(managed_service, "STATE", t.app.workspace.state / "missing-service"),
             patch.object(inventory, "managed_installation", return_value=installation),
             patch.object(discovery, "docker_evidence", return_value={"socketState": "valid"}),
@@ -691,7 +719,8 @@ def setup_successor(t):
                                         completed=["managed"], message="Managed Hermes installed. Checking Hermes Desktop…")
     t.open()
     expect(dialog).to_contain_text("Checking Hermes Desktop")
-    t.values["workflow/result"] = dict(status="paused", next=dict(successor(), operation="setup"))
+    t.values["workflow/result"] = dict(status="paused", next=dict(
+        successor(), operation="setup", steps=[dict(kind="desktop", effect="Verify Desktop")]))
     expect(dialog).to_contain_text("Next: Install Hermes Desktop")
     t.values["workflow/result"] = dict(status="pending", current="desktop", message="Downloading Desktop",
                                         bytesDone=524288, bytesTotal=1048576)
@@ -813,15 +842,12 @@ def handoff(t):
             fresh.overview["appVersion"] = "2"
             fresh.values["workflow/result"] = dict(
                 successor(),
-                steps=[
-                    dict(kind="managed", operation="update", effect="Service first"),
-                    dict(kind="desktop", effect="Desktop second"),
-                ],
+                steps=[dict(kind="managed", operation="update", effect="Review the protected service")],
             )
             fresh.open()
             dialog = fresh.page.get_by_role("dialog")
-            expect(dialog).to_contain_text("Service first")
-            assert dialog.inner_text().index("Service first") < dialog.inner_text().index("Desktop second")
+            expect(dialog).to_contain_text("Review the protected service")
+            expect(dialog).not_to_contain_text("Install Hermes Desktop")
             fresh.click("Cancel")
             assert [item for item in t.calls + fresh.calls if item[0].startswith("workflow/")] == [
                 ("workflow/plan", {"operation": "upgrade"}),
@@ -1827,7 +1853,7 @@ def permissions(t):
         t.click("Check again")
         t.click("Update HCM")
         t.see("1. Update HCM")
-        expect(t.page.get_by_role("dialog")).to_contain_text("Pinned version:")
+        expect(t.page.get_by_role("dialog")).to_contain_text("Installed version unverified")
         expect(t.page.get_by_role("dialog")).not_to_contain_text("Unknown · Pinned, unchanged")
         assert len(t.app.plans["workflow"][1]["steps"]) == 1
         t.click("Cancel")
@@ -2313,7 +2339,7 @@ def private_servers(t):
     t.see("did not answer as Ollama or llama.cpp")
     t.see("reserved for a server assigned to Local Hermes")
     expect(t.button("Withdraw private servers")).to_be_hidden()
-    t.page.locator("summary").and_(t.page.get_by_text("Advanced", exact=True)).click()
+    t.page.locator("details").filter(has_text="1 private model server is approved.").locator(":scope > summary").click()
     t.click("Withdraw private servers")
     assert t.calls[-1][1]["operation"] == "cloud-withdraw-servers"
     t.click("Cancel")

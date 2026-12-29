@@ -105,6 +105,23 @@ else
         echo "This test requires a fresh service and a disposable owner." >&2
         exit 2
     fi
+    if [ "$part" = upgrade-maintenance ] && [ -n "${HCM_TEST_IMAGE_STORE:-}" ]; then
+        case "$HCM_TEST_IMAGE_STORE" in
+            classic|containerd) ;;
+            *) echo "Choose classic or containerd for the disposable Docker store." >&2; exit 2 ;;
+        esac
+        python3 - "$HCM_TEST_IMAGE_STORE" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+path = Path("/etc/docker/daemon.json")
+config = json.loads(path.read_text()) if path.exists() else {}
+config.setdefault("features", {})["containerd-snapshotter"] = sys.argv[1] == "containerd"
+path.write_text(json.dumps(config) + "\n")
+PY
+        systemctl restart docker
+    fi
     PYTHONPATH=. python3 tests/image_storage.py
     mkdir -m 0755 "$fixture"
     cat "$boot_id" >"$fixture/boot-id"
