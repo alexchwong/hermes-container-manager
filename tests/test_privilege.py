@@ -157,7 +157,7 @@ class CombinedBackupTest(unittest.TestCase):
                 self.assertEqual((saved["status"], starts), ("failed", 1))
                 self.assertFalse(path.exists())
                 self.assertEqual(self.receipt["name"] in saved["message"], saved_receipt)
-                self.assertIn("Check installation status", saved["message"])
+                self.assertIn("review recovery", saved["message"].lower())
                 self.assertIn("This attempt did not publish a copy", saved["message"])
                 if not saved_receipt:
                     self.assertIn("A protected backup may have been saved", saved["message"])

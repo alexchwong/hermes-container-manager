@@ -1405,9 +1405,8 @@
       const comparison = p.officialRelease?.comparison;
       if (data.desktopPackageStatus === "absent") return "Review Desktop installation";
       if (comparison === "Newer version available") return "Review Desktop update";
-      if (comparison === "Installed version is newer") return "Review Desktop downgrade";
       if (comparison === "Up to date") return "Review same-version Desktop repair";
-      return p.officialRelease ? "Review Desktop repair (version comparison unknown)" : "Review Desktop package";
+      return null;
     };
     if (mode === "remove") return retirement(id);
     if (mode) return guidance(id, mode);
@@ -1433,7 +1432,10 @@
       else {
         const operation = p.officialRelease?.comparison === "Newer version available" ? "update" :
           data.desktopPackageStatus === "absent" ? "install" : "repair";
-        menu.push(run(desktopLabel(), "desktop", {operation}, "download"), localAppImageButton(),
+        const label = desktopLabel();
+        if (label) menu.push(run(label, "desktop", {operation}, "download"), localAppImageButton());
+        if (!label && p.officialRelease) guides.push(msg("Same-version repair needs verified metadata for the installed Desktop version.", "note"));
+        menu.push(
           ...["Local", "Cloud"].map(role => option("Reset " + role + " Desktop settings",
             () => show("reset-" + role.toLowerCase()), "remove", "Clears saved preferences", false, true)));
       }

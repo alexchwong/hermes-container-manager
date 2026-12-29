@@ -128,6 +128,9 @@ class Screen:
         if dialog.get_by_role("button", name=name, exact=True).count():
             dialog.get_by_role("button", name=name, exact=True).first.click()
         else:
+            advanced = self.page.locator("#managed-advanced:not([open])")
+            if advanced.get_by_role("button", name=name, exact=True, include_hidden=True).count():
+                advanced.locator("summary").click()
             self.button(name).first.click()
         self.page.wait_for_timeout(130)
         assert not self.errors, self.errors
@@ -271,7 +274,7 @@ def partial_setup(t):
         expect(t.button("Install Managed Hermes")).to_have_count(0)
         assert not any(path.startswith(("managed/", "workflow/")) for path, _ in t.calls)
         t.page.get_by_text("Recovery options", exact=True).click()
-        t.click("Check installation status")
+        t.click("Review recovery")
         assert t.calls[-2:] == [("managed/plan", {"operation": "inspect-recovery"}),
                                 ("managed/apply", {"code": "synthetic"})]
         expect(t.page.get_by_role("dialog")).to_have_count(0)
@@ -280,7 +283,7 @@ def partial_setup(t):
     t.calls.clear()
     t.values["managed/plan"] = dict(kind="managed", operation="install", code="unexpected")
     t.page.get_by_text("Recovery options", exact=True).click()
-    t.click("Check installation status")
+    t.click("Review recovery")
     assert t.calls == [("managed/plan", {"operation": "inspect-recovery"})]
     t.calls.clear()
     del t.values["managed/plan"]
@@ -302,7 +305,7 @@ def partial_setup(t):
     expect(t.button("Rescan installation")).to_be_visible()
     expect(t.button("Resume installation")).to_have_count(0)
     t.page.get_by_text("Recovery options", exact=True).click()
-    t.click("Check installation status")
+    t.click("Review recovery")
     assert t.calls[-2:] == [("managed/plan", {"operation": "inspect-recovery"}),
                             ("managed/apply", {"code": "synthetic"})]
     t.overview.pop("desktopDisplay")
@@ -539,7 +542,8 @@ def installed_failure(t):
         t.focus()
         expect(t.button("Stop Cloud Hermes")).to_be_enabled()
         expect(t.button("Configure model servers")).to_be_visible()
-        expect(t.button("Uninstall Managed Hermes")).to_be_enabled()
+        expect(t.page.locator("#managed-advanced")).not_to_have_attribute("open", "")
+        expect(t.button("Uninstall Managed Hermes")).not_to_be_visible()
         expect(t.button("Resume installation")).to_have_count(0)
     t.status = {"error": "Service unavailable"}
     for operation, code, cause in (("install", "setup-conflict", "Conflicting Docker resources"),
@@ -947,7 +951,7 @@ def A6(t):
     t.feeds["hcm"] = {"status": "No update available", "latest": "1"}
     t.click("Check again")
     t.values["workflow/plan"] = dict(
-        successor(), steps=[dict(kind="managed", operation="update"), dict(kind="desktop")],
+        successor(), steps=[dict(kind="managed", operation="update")],
         components={"service": {"installed": "different", "available": REF, "eligible": True},
                     "agent": {"installed": "0.15.0", "available": "0.16.0", "eligible": False,
                               "reason": "Pinned runtime is unchanged."}})
@@ -960,8 +964,8 @@ def A6(t):
         ("Official Desktop installed. Open Agents to connect it to a managed gateway.", "Use Managed Hermes"),
         ("Local model access or policy could not be verified. Review source and Checks.", "Use Managed Hermes"),
         ("Another message naming Agents.", "Use Managed Hermes"),
-        ("The protected runtime could not start. Review the environment in Checks.", "Check installation status"),
-        ("The protected gateway failed to start. Review Checks and reopen Desktop.", "Check installation status"),
+        ("The protected runtime could not start. Review the environment in Checks.", "System status"),
+        ("The protected gateway failed to start. Review Checks and reopen Desktop.", "System status"),
         ("Cloud settings changed. Review the provider in Agents.", "Cloud Hermes → Providers"),
         ("The running role changed. Rescan Agents before confirming Stop.", "Check again"),
         ("The protected service and stored data are verified. Launch each gateway from Agents when needed.",
@@ -992,7 +996,8 @@ def inspect(t, state, **extra):
     result = dict(status="verified", detailState=state)
     result["backupSetup" if state == "backups-only" else "recovery"] = dict(state=state, **extra)
     t.values["managed/result"] = result
-    storage_tab = t.page.locator("#retained-heading").count() and not t.page.locator('[data-key="inspect-recovery"]').count()
+    storage_tab = (t.button("Managed Hermes").get_attribute("aria-current") == "page" and
+                   not t.page.locator('[data-key="inspect-recovery"]:visible').count())
     if storage_tab:
         t.click("Storage & Backups")
     t.page.locator('[data-key="inspect-recovery"]').first.click()
@@ -1097,6 +1102,10 @@ def offline_recovery(t):
 
 def A7(t):
     t.open()
+    expect(t.button("Uninstall Managed Hermes")).not_to_be_visible()
+    expect(t.button("Review recovery")).to_have_count(0)
+    t.focus()
+    assert not any(path in ("managed/plan", "managed/apply") for path, _ in t.calls)
     t.click("Uninstall Managed Hermes")
     assert t.calls[-1] == (
         "managed/plan",
@@ -1161,7 +1170,7 @@ def A8(t):
     t.open()
     t.click("File System")
     t.see(message)
-    t.see("Use Managed Hermes → Check installation status, then reopen File System.")
+    t.see("See System status in Managed Hermes, then reopen File System.")
     message = "Refresh the folder and archives before retrying. Check Agents for writer or service recovery."
     t.open()
     t.click("File System")
@@ -1677,7 +1686,7 @@ def A11(t):
     t.values["managed/result"] = dict(status="verified", detailState="backups-only",
                                       backupSetup=dict(state="backups-only", reference=OTHER))
     t.page.get_by_text("Recovery options", exact=True).click()
-    t.click("Check installation status")
+    t.click("Review recovery")
     t.click("Storage & Backups")
     scan(t, dict(inventory("backups-only"), logicalBytes=0, actions=[], backups=[], categories={}))
     t.see("No managed data")
@@ -1822,43 +1831,48 @@ def permissions(t):
 
 
 def desktop(t):
-    t.values["workflow/plan"] = refuse
-    for comparison, label in (
-        (NEW, "Update Hermes Desktop"),
-        ("Up to date", "Same-version repair"),
-        ("Installed version is newer", "Downgrade"),
-        ("Unknown", "Repair · comparison unavailable"),
-    ):
-        t.feeds["desktop-linux"] = dict(
-            latest="2",
-            status="Official Linux package identified. Verify package bytes before installation.",
-            comparison=comparison,
-        )
-        t.values["desktop/plan"] = dict(
-            code="desktop",
-            operation="update" if comparison == NEW else "repair",
-            targetVersion="2",
-            installedVersion="1",
-            installedPackage=dict(status="installed", version="1"),
-            comparison=comparison,
-            release=dict(version="2"),
-        )
-        t.open()
-        if comparison == NEW:
-            t.click("Update Managed Hermes")
-        t.click(label)
-        expect(t.confirmation()).to_be_visible()
-        if comparison == "Up to date":
-            expect(t.page.get_by_role("heading", name="Repair Managed Hermes")).to_have_count(0)
-            t.values["desktop/apply"] = lambda route, body: route.fulfill(status=409, json={
-                "error": "The installed Desktop changed after review. Check its version and review the package again."
-            })
-            t.approve()
-            t.see("Open a fresh review")
-            expect(t.page.get_by_role("dialog")).to_have_count(0)
-        else:
-            t.click("Cancel")
-            assert t.calls[-1][0] == "desktop/plan"
+    t.feeds["desktop-linux"] = dict(latest="2", comparison=NEW,
+        status="Official Linux package identified. Verify package bytes before installation.")
+    def plan(route, body):
+        operation = body["operation"]
+        target = "1" if operation == "repair" else "2"
+        route.fulfill(json=dict(code="local" if body.get("source") else "desktop", operation=operation,
+            targetVersion=target, installedVersion="1", installedPackage=dict(status="installed", version="1"),
+            comparison="Up to date" if operation == "repair" else NEW, release=dict(version=target),
+            source=body.get("source")))
+
+    t.values["desktop/plan"] = plan
+    t.open()
+    expect(t.button("Repair Hermes Desktop")).not_to_be_visible()
+    t.click("Repair Hermes Desktop")
+    expect(t.confirmation()).to_have_text("Download")
+    expect(t.button("Select AppImage")).to_be_visible()
+    t.values["desktop/choose"] = {"source": None}
+    t.click("Select AppImage")
+    expect(t.confirmation()).to_be_enabled()
+    assert not any(path == "desktop/apply" for path, _ in t.calls)
+    t.values["desktop/choose"] = {"source": "/fixture/Hermes.AppImage"}
+    def changed_plan(route, body):
+        route.fulfill(json=dict(code="changed", operation="repair", targetVersion="1", installedVersion="1",
+            installedPackage=dict(status="installed", version="1"), comparison="Up to date", release=dict(version="1"),
+            source=body.get("source"), sha512="changed"))
+
+    t.values["desktop/plan"] = changed_plan
+    t.click("Select AppImage")
+    t.see("The Desktop review changed")
+    assert not any(path == "desktop/apply" for path, _ in t.calls)
+    t.values["desktop/plan"] = plan
+    t.click("Repair Hermes Desktop")
+    t.values["desktop/apply"] = lambda route, body: route.fulfill(status=409, json={
+        "error": "The installed Desktop changed after review. Check its version and review the package again."
+    })
+    t.click("Select AppImage")
+    t.see("Open a fresh review")
+    expect(t.page.get_by_role("dialog")).to_have_count(0)
+    assert ("desktop/apply", {"code": "local"}) in t.calls
+    t.click("Upgrade Hermes Desktop")
+    expect(t.confirmation()).to_have_text("Download")
+    t.click("Cancel")
     t.status["migrationImage"] = "image@sha256:" + REF
     t.rows[0]["launchReason"] = "migration"
     t.focus()
@@ -1889,31 +1903,25 @@ def desktop_refresh(t):
     release = dict(latest="2", status="Official Linux package identified. Verify package bytes before installation.",
                    comparison=NEW)
     step = dict(kind="desktop", release={"version": "2"}, installedVersion="1", targetVersion="2")
-    for family, fail_feed in (("workflow", False), ("desktop", True)):
+    for fail_feed in (False, True):
         t.overview["desktopVersion"] = "1"
         t.feeds["desktop-linux"] = release
-        t.values["workflow/result"] = {"status": "idle"}
-        t.values["workflow/plan"] = (dict(operation="upgrade", stage="review", code="group", steps=[step])
-                                     if family == "workflow" else refuse)
         t.values["desktop/plan"] = dict(step, code="desktop", operation="update", comparison=NEW,
                                        installedPackage=dict(status="installed", version="1"))
         t.open()
-        t.click("Update Managed Hermes")
-        if family == "desktop":
-            t.click("Update Hermes Desktop")
+        t.click("Upgrade Hermes Desktop")
         expect(t.page.get_by_role("dialog")).to_contain_text("Installed Desktop")
         expect(t.page.get_by_role("dialog")).to_contain_text("Will install")
-        t.values[family + "/result"] = {"status": "pending"}
-        t.values[family + "/apply"] = {"status": "pending"}
+        t.values["desktop/result"] = {"status": "pending"}
+        t.values["desktop/apply"] = {"status": "pending"}
         t.approve()
         t.click("Storage & Backups")
         before = len(t.calls)
         t.overview["desktopVersion"] = "2"
         t.feeds["desktop-linux"] = refuse if fail_feed else dict(release, comparison="Up to date")
-        t.values[family + "/result"] = (dict(status="verified", next=dict(stage="complete", operation="upgrade"))
-                                         if family == "workflow" else {"status": "verified", "message": "Desktop updated."})
+        t.values["desktop/result"] = {"status": "verified", "message": "Desktop updated."}
         expect(t.button("Managed Hermes")).to_have_attribute("aria-current", "page")
-        expect(t.button("Update Hermes Desktop")).to_have_count(0)
+        expect(t.button("Upgrade Hermes Desktop")).to_have_count(0)
         assert t.calls[before:] == [("versions/check", {"app": "desktop-linux"})]
         if fail_feed:
             t.see("Unconfirmed")
@@ -1926,7 +1934,7 @@ def phase3d(t):
     t.open()
     for width, role, name in [(420, "Cloud", "writer"), (1340, "Local", "reviewer")]:
         t.page.set_viewport_size({"width": width, "height": 760})
-        t.button("Kanban dispatch").press("Enter")
+        t.click("Kanban dispatch")
         t.click(role)
         t.page.get_by_label(name, exact=True).uncheck()
         t.click("Review " + role + " dispatch")
@@ -1940,9 +1948,14 @@ def phase3d(t):
             expect(t.confirmation()).to_be_disabled()
             t.click("Cancel")
         else:
+            def apply_dispatch(route, body):
+                t.rows[1].update(dispatch=[], dispatchReference=OTHER)
+                route.fulfill(json={"status": "pending"})
+
+            t.values["managed/apply"] = apply_dispatch
             t.approve()
             assert ("managed/apply", {"code": "synthetic"}) in t.calls
-            t.see("Check installation status")
+            expect(t.button("Review recovery")).to_have_count(0)
     assert sum(path == "managed/apply" for path, _ in t.calls) == 1
     t.open()
     t.click("Uninstall Managed Hermes")
@@ -2388,6 +2401,7 @@ def loss(t):
     t.see("Shared results")
     t.values["managed/apply"] = {"status": "pending"}
     inspect(t, "installed")
+    t.page.locator("#managed-advanced summary").click()
     expect(t.button("Uninstall Managed Hermes")).to_be_visible()
 
 

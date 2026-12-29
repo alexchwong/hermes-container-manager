@@ -409,10 +409,10 @@ def check_decisions():
                 directory = state / "desktop-packages"
                 directory.mkdir(mode=0o700, exist_ok=True)
                 for v, label, effect in [
-                    ("1.11.0", "Review Desktop downgrade", "Downgrade Desktop from 1.11.0 to 1.10.0"),
+                    ("1.11.0", None, None),
                     ("1.10.0", "Review same-version Desktop repair", "same Desktop version"),
                     ("1.9.0", "Review Desktop update", "1.10.0"),
-                    (None, "Review Desktop repair (version comparison unknown)", "comparison unknown"),
+                    (None, None, None),
                 ]:
                     meta = release(v or "1.9.0")
                     (directory / desktop_client.package_name(meta)).write_bytes(b"fake package")
@@ -424,6 +424,9 @@ def check_decisions():
                     select("Managed Hermes")
                     click("Linux Desktop")
                     click("Check official Linux release")
+                    if label is None:
+                        expect(p.get_by_text("Same-version repair needs verified metadata", exact=False)).to_be_visible()
+                        continue
                     click(label)
                     assert effect in review()[0]
                     click("Cancel")

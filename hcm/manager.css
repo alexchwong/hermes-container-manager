@@ -134,6 +134,28 @@
   color: var(--danger);
   font-weight: bold;
 }
+#hcm-studio #managed-advanced summary {
+  color: inherit;
+}
+#hcm-studio .maintenance-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(3, minmax(0, 7rem));
+  gap: 8px;
+  align-items: center;
+  margin-block: 12px;
+}
+#hcm-studio .maintenance-grid button {
+  width: 100%;
+  justify-content: center;
+}
+@media (max-width: 480px) {
+  #hcm-studio .maintenance-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  #hcm-studio .maintenance-grid > strong {
+    grid-column: 1 / -1;
+  }
+}
 @media (max-width: 780px) {
   #hcm-studio #work,
   #hcm-studio #work:has(.usage) {

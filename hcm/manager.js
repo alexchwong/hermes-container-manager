@@ -299,7 +299,7 @@
       if (p.operation === "upgrade")
         return p.components?.hcm?.eligible
           ? same(steps, ["hcm"])
-          : [["update"], ["desktop"], ["update", "desktop"]].some((list) => same(list, steps));
+          : same(steps, ["update"]);
       return (
         p.operation === "setup" &&
         steps.every((s) =>
@@ -314,8 +314,8 @@
         p.installedVersion === data.desktopVersion &&
         p.installedPackage.version === data.desktopVersion &&
         p.installedPackage.path === data.desktopPath &&
-        p.comparison === offer()?.comparison &&
-        p.targetVersion === releases["desktop-linux"]?.latest &&
+        p.comparison === (body.operation === "repair" ? "Up to date" : offer()?.comparison) &&
+        p.targetVersion === (body.operation === "repair" ? data.desktopVersion : releases["desktop-linux"]?.latest) &&
         p.release?.version === p.targetVersion &&
         (p.source || null) === (body.source || null)
       );
@@ -354,7 +354,8 @@
     const { dialog, deadline, current } = review;
     const unavailable = !review.hasFreshEvidence();
     if ((deadline !== null && Date.now() >= deadline) || (!unavailable && !current())) review.stale = true;
-    dialog.querySelector("[data-confirm]").disabled = !!review.checking || review.stale || unavailable;
+    for (const control of dialog.querySelectorAll("[data-confirm], [data-appimage]"))
+      control.disabled = !!review.checking || review.stale || unavailable;
     if (review.stale || unavailable || review.waitingForStatus)
       dialog.querySelector("[role=alert]").textContent = review.stale ? changed : unavailable ? staleMessage : "";
     review.waitingForStatus = unavailable;
@@ -424,7 +425,8 @@
       ${phrase ? `<label>Type ${phrase} to confirm <input autocomplete="off"></label>` : ""}
       ${consent ? `<label><input type="checkbox"> Allow Cloud network access during setup</label>` : ""}
       <p role="alert"></p><div class="hc-actions"><button class="hc-btn" autofocus>Cancel</button>
-      <button class="hc-btn ${spec.destructive ? "hc-danger" : "hc-primary"}" data-confirm>${esc(spec.confirm || (hcmStep ? "Update HCM" : verbs[body?.operation] || title))}</button></div>`;
+      <button class="hc-btn ${spec.destructive ? "hc-danger" : "hc-primary"}" data-confirm>${esc(spec.confirm || (hcmStep ? "Update HCM" : verbs[body?.operation] || title))}</button>
+      ${family === "desktop" ? '<button class="hc-btn" data-appimage>Select AppImage</button>' : ""}</div>`;
     const entry = (review = {
       ...spec,
       plan,
@@ -486,16 +488,16 @@
       };
       dialog.append(link);
     }
-    dialog.querySelector("[data-confirm]").onclick = () =>
+    const apply = (selectAppImage = false) =>
       foreground(async () => {
         const input = dialog.querySelector("input");
         if ((phrase && input.value !== phrase) || (consent && !input.checked)) {
           dialog.querySelector("[role=alert]").textContent = "Complete this review before continuing.";
           return;
         }
-        if ((family === "workflow" && body.operation === "setup") || guidedAction(entry)) {
+        if (family === "desktop" || (family === "workflow" && body.operation === "setup") || guidedAction(entry)) {
           entry.checking = true;
-          dialog.querySelector("[data-confirm]").disabled = true;
+          checkReview();
           dialog.querySelector("button").disabled = true;
           const status = document.createElement("p");
           status.setAttribute("role", "status");
@@ -505,6 +507,30 @@
         await core();
         checkReview();
         if (entry.stale || entry.waitingForStatus) return;
+        let approved = plan;
+        if (selectAppImage) {
+          let source;
+          choosingDesktopFile = true;
+          try {
+            ({ source } = await api("desktop/choose", {}));
+          } finally {
+            choosingDesktopFile = false;
+          }
+          if (!source) return;
+          try {
+            approved = await api("desktop/plan", { ...body, source });
+          } catch (error) {
+            closeReview();
+            throw error;
+          }
+          await core();
+          checkReview();
+          if (entry.stale || entry.waitingForStatus || !matches(family, { ...body, source }, approved) ||
+              !same({ ...approved, code: null, source: null }, { ...plan, code: null, source: null })) {
+            closeReview();
+            return notice("The Desktop review changed. Open a fresh review to continue.");
+          }
+        }
         try {
           await spec.guard?.();
         } catch {
@@ -519,7 +545,7 @@
         entry.submitting = true;
         assignments.applied(plan);
         try {
-          const payload = { code: plan.code };
+          const payload = { code: approved.code };
           if (phrase || consent) payload.confirmation = phrase || consent;
           const result = await api(family + "/apply", payload);
           requireMatch(result.status === "pending");
@@ -540,6 +566,8 @@
           lost(entry);
         }
       });
+    dialog.querySelector("[data-confirm]").onclick = () => apply();
+    if (family === "desktop") dialog.querySelector("[data-appimage]").onclick = () => apply(true);
   }
   let setupDialog;
   function showSetup(message, p = {}) {
@@ -616,7 +644,7 @@
       "inspect-storage", "portable-create", combinedBackup, "delete-retained", "install-after-purge"].includes(body.operation);
   }
   const combinedBackup = "portable-create-export";
-  const inspectStatus = "Check installation status";
+  const inspectStatus = "Review recovery";
   const combinedLabel = "Create and export backup";
   const combinedCopy = "A full unencrypted copy goes to a new owner file selected privately in the terminal.";
   const protectedOriginal = "Back up both homes, Library and Safe. The protected backup stays.";
@@ -721,7 +749,7 @@
       });
       if (!steps.length || !listed || !matches("workflow", body, plan) ||
           (desktop && last !== "install")) {
-        return notice("Setup stopped. Unexpected or repeated steps: " + names.join(", ") + ". Check installation status.");
+        return notice("Setup stopped. Unexpected or repeated steps: " + names.join(", ") + ". See System status and Recovery options.");
       }
       if (next === "install") {
         // Automatic continuation is limited to verified absence.
@@ -755,13 +783,16 @@
         if (e.beforeLaunch) return notice(e.message + " Review setup again before retrying.");
         return lost(entry);
       }
-      if (["failed", "interrupted", "cancelled"].includes(result.status))
+      if (["failed", "interrupted", "cancelled"].includes(result.status)) {
+        await refresh();
         return setupStopped(result, desktop);
+      }
       const completed = steps.map((step) => step.operation || step.kind);
       if (!same(result.completed, completed) || result.next?.operation !== "setup") return lost(entry);
       plan = result.next;
       last = names.at(-1);
-      if (last === "install" || plan.stage !== "review") await core();
+      if (plan.stage === "complete") await refresh();
+      else if (last === "install" || plan.stage !== "review") await core();
       if (result.status === "verified" && plan.stage === "complete" && ["install", "desktop"].includes(last)) {
         if (last === "desktop") await refreshDesktop(steps[0]);
         returnTo(0);
@@ -787,8 +818,9 @@
   }
   function lost(entry) {
     uncertain = entry.family;
+    void refresh();
     if (entry.body.operation === combinedBackup)
-      return notice("The backup or export may have finished. Check installation status and storage, and inspect the selected destination privately before exporting again.");
+      return notice("The backup or export may have finished. Review recovery and check storage, and inspect the selected destination privately before exporting again.");
     notice(
       "Unconfirmed result. Check the terminal, current status and recovery records before retrying. " +
         (entry.plan?.steps?.some((s) => s.kind === "hcm") ? restart : ""),
@@ -820,7 +852,7 @@
         p.reason ||
           (p.stage === "complete"
             ? operation === "setup" ? "Setup complete. Check System status." : "No further steps reported. Check current versions."
-            : "Check installation status before continuing."),
+            : "See System status and any recovery options before continuing."),
       );
   }
   async function monitor(entry) {
@@ -833,6 +865,7 @@
         if (setup && p.next) showSetup(p.next.stage === "complete" ? "Finalising installation…" : "Checking the next installation step…", p);
         if (entry.firstInstall) return p;
         if (setup && p.status === "interrupted") {
+          await refresh();
           if (entry.plan?.steps?.some(s => s.kind === "desktop") || desktopSetupStopped(p))
             return setupStopped(p, true);
           uncertain = entry.family;
@@ -871,7 +904,7 @@
           notice(
             (p.failure ? "Backup rejected or changed. " : "") +
               (p.message || p.status) +
-              (entry.body.operation === "install-after-purge" ? " Check installation status before retrying setup." :
+              (entry.body.operation === "install-after-purge" ? " See System status and any recovery options before retrying setup." :
                 " Check both gateways and recovery before retrying."),
           );
           if (
@@ -942,7 +975,7 @@
       row && /^[a-f0-9]{12}$/.test(row.id) && Number.isFinite(Date.parse(row.updatedAt)) &&
       Object.hasOwn(categories, row.category)).sort((a,b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)) : [];
     let html = desc("Review current conditions separately from completed operations. A model change alone needs no reconnect. After provider loss, check access before a manual relaunch. An isolation incident requires recovery first.");
-    if (uncertain) html += msg("Result unknown. Check installation status before retrying.", "note") + link("recovery");
+    if (uncertain) html += msg("Result unknown. Review recovery before retrying.", "note") + link("recovery");
     if (!report) html += desc("Activity unavailable. Check the connection before retrying.") + link("recovery");
     for (const item of report?.findings || []) {
       if (Object.hasOwn(targets, item?.target))
@@ -1022,13 +1055,13 @@
       [/provider in Agents|Cloud provider configuration in Agents/i, "Use Managed Hermes → Cloud Hermes → Providers."],
       [/(?:security|protection) incident in Agents/i, "Use Managed Hermes → Review incident."],
       [/(?:recovery records|service recovery|pending recovery|interrupted (?:change|folder maintenance)|paused writer recovery) in (?:Agents|Checks)/i,
-        "Use Managed Hermes → Check installation status."],
-      [/pre-change backup in Agents/i, "Use Managed Hermes → Check installation status and keep the verified backup."],
-      [/Review Checks and reopen Desktop/i, "Use Managed Hermes → Check installation status, then reopen Desktop once ready."],
-      [/(?:service setup|review its status) in Agents/i, "Use Managed Hermes → Check installation status, then reopen File System."],
+        "See System status in Managed Hermes."],
+      [/pre-change backup in Agents/i, "Review any recovery options in Managed Hermes and keep the verified backup."],
+      [/Review Checks and reopen Desktop/i, "See System status in Managed Hermes, then reopen Desktop once ready."],
+      [/(?:service setup|review its status) in Agents/i, "See System status in Managed Hermes, then reopen File System."],
       [/Launch each gateway from Agents/i, "Use the gateway launch controls in Managed Hermes."],
       [/Review the environment in Checks|Check the protected environment in Agents|Review the affected writer in Agents/i,
-        "Use Managed Hermes → Check installation status. For detailed Checks or Agents controls, use the preserved interface. " + preserved],
+        "See System status in Managed Hermes. For detailed Checks or Agents controls, use the preserved interface. " + preserved],
       [
         /X11|Xephyr/i,
         "Managed Hermes → Repair prerequisites for display prerequisites. Check your graphical session.",
@@ -1056,14 +1089,14 @@
       result.append(" ", link);
     }
   }
-  const button = (label, fn, image = "", style = "", key = label) =>
-    `<button type="button" class="hc-btn ${style}" data-action="${bindings.push(fn) - 1}" data-key="${esc(key)}">${icon(image)}${esc(label)}</button>`;
+  const button = (label, fn, image = "", style = "", key = label, accessible = null) =>
+    `<button type="button" class="hc-btn ${style}" data-action="${bindings.push(fn) - 1}" data-key="${esc(key)}"${accessible ? ` aria-label="${esc(accessible)}"` : ""}>${icon(image)}${esc(label)}</button>`;
   const card = (html) => `<section class="manager-card">${html}</section>`;
   const line = (label, value, image = "") =>
     `<div class="manager-line">${icon(image)}<strong>${esc(label)}</strong><span>${esc(value ?? "Unknown")}</span></div>`;
   const managed = (title, operation, fields = {}, options = {}, style = "") =>
     button(
-      title,
+      options.label || title,
       () =>
         request({
           title,
@@ -1075,6 +1108,7 @@
       "",
       style,
       operation === "inspect-recovery" ? operation : title + (fields.backup || fields.environment || ""),
+      options.label ? title : null,
     );
   const inspect = () => desc(inspectEffects["inspect-recovery"]) + managed(inspectStatus, "inspect-recovery", {}, {direct: true});
   const roles = ["cloud", "local"];
@@ -1112,7 +1146,7 @@
               uncertain +
               " job: " +
               (result.status || result.stage || "unknown") +
-              ". Shared results cannot confirm your change. Finish private work and check installation status.",
+              ". Shared results cannot confirm your change. Finish private work and review recovery.",
           );
         } else {
           failedGroup = null;
@@ -1170,7 +1204,7 @@
       work
         .querySelectorAll("[data-bytes]")
         .forEach((segment) => (segment.style.flexGrow = Number(segment.dataset.bytes)));
-      const danger = work.querySelector("details:not(#setup-recovery)");
+      const danger = work.querySelector("#storage-danger");
       if (danger) danger.ontoggle = () => (dangerOpen = danger.open);
     }
     work.querySelectorAll("[data-action]").forEach((el) => {
@@ -1186,7 +1220,7 @@
         )
           return notice("Return to File System to finish transfers first. You can still stop a running gateway.");
         if (uncertain && !["local providers", "exit-editor", "refresh-status", "rescan-setup", "inspect-recovery", "Activity and diagnostics"].includes(el.dataset.key))
-          return notice("Check installation status before starting another operation.");
+          return notice("Review recovery before starting another operation.");
         foreground(() => action(el));
       };
     });
@@ -1289,12 +1323,12 @@
         ) +
         (releases["managed-agent"]
           ? desc(
-              "Upstream only · " +
+              "Agent release check · " +
                 (releases["managed-agent"].latest || releases["managed-agent"].status) +
-                ". The pin stays unchanged.",
+                " · Installed runtime unchanged.",
             )
           : "") +
-        "<h3>Advanced</h3>" + actions(dispatchButton(), button("Activity and diagnostics", openActivity, "clock")) +
+        (!available() ? actions(button("Activity and diagnostics", openActivity, "clock")) : "") +
         "<h3>Local inference</h3>" +
         (engines?.engines
           ?.map((e) =>
@@ -1611,9 +1645,9 @@
         (rolesVisible && (!recovery || recovery.state === "installed")
           ? roleCard("cloud") + roleCard("local") + maintenance()
           : setup());
-    const cleanSetup = !blocked && !data.managedRetained && data.managedInstallation === "Missing" &&
-      (!recovery || recovery.state === "absent") && data.setupMode !== "check";
-    return body + (cleanSetup || (!blocked && (canVerifyPurgeOnInstall() || valid(data.postPurgeReference) && !recovery && !uncertain)) || body.includes('id="retained-heading"') || body.includes('data-key="inspect-recovery"') ? "" : actions(inspect()));
+    const needsRecovery = !blocked && rolesVisible && (!recovery || recovery.state === "installed") &&
+      boundaryStale && !overviewStale;
+    return body + (needsRecovery ? actions(inspect()) : "");
   }
   async function verified(entry, p, savedInventory) {
     const op = entry.body.operation;
@@ -1718,7 +1752,6 @@
       (missing || (h?.latest && h.status === "No update available" && noDesktop))
     )
       return "service";
-    if (missing && data.serviceVersion === "current" && desktopUpdate()) return "Desktop";
   }
   function upgradeFailed(error) {
     failedGroup =
@@ -1735,7 +1768,6 @@
   async function directGuard(kind) {
     requireMatch(fallback() === kind);
     await discover("hcm");
-    if (kind === "Desktop" || releases.hcm?.latest) await discover("desktop-linux");
     await core();
     requireMatch(fallback() === kind);
     const safe = await api(root("safe"));
@@ -1762,64 +1794,33 @@
       )
     );
   }
-  function desktopRepair() {
-    const receipt = data.desktopPackageStatus,
-      d = offer();
-    if (!official()) return desc("Hermes Desktop release unverified. Use Check again in System status.");
-    const operation = receipt === "absent" ? "install" : d.comparison === newer ? "update" : "repair";
-    const title =
-      operation === "install"
-        ? "Install Hermes Desktop"
-        : operation === "update"
-          ? "Update Hermes Desktop"
-          : d.comparison === "Installed version is newer"
-            ? "Downgrade"
-            : d.comparison === "Up to date"
-              ? "Same-version repair"
-              : "Repair · comparison unavailable";
-    const note = operation === "install" ?
-      desc("Hermes Desktop is not installed. Install official Linux Desktop " + d.latest + " after verifying the download.") : desc(
-      title +
-        " · " +
-        (data.desktopVersion || "Unknown") +
-        " → " +
-        d.latest +
-        ". Replace Desktop after byte verification and keep the previous package. A receipt alone cannot verify file contents.",
-    );
-    const choose = async (local) => {
-      let source;
-      if (local) {
-        choosingDesktopFile = true;
-        try {
-          source = (await api("desktop/choose", {})).source;
-        } finally {
-          choosingDesktopFile = false;
-        }
-      }
-      if (local && !source) return notice("Selection cancelled.");
-      await request({
-        family: "desktop",
-        title,
-        note,
-        body: { operation, ...(source ? { source } : {}) },
-        current: () => available() && same(offer(), d),
-        guard: operation === "update" ? () => directGuard("Desktop") : null,
+  function desktopAction(operation, label) {
+    const title = {install: "Install", repair: "Repair", update: "Upgrade"}[operation] + " Hermes Desktop";
+    const release = offer();
+    return button(label || title, () => {
+      if (operation !== "repair" && !official()) return notice("Hermes Desktop release unverified. Use Check again in System status.");
+      if (operation === "repair" && data.desktopPackageStatus !== "installed")
+        return notice("The installed Desktop version could not be verified, so same-version repair is unavailable.");
+      return request({
+        family: "desktop", title, confirm: "Download", body: { operation },
+        current: () => available() && (operation === "repair" || same(offer(), release)),
       });
-    };
-    if (operation === "update" && fallback() !== "Desktop") return "";
-    return (
-      note +
-      actions(
-        operation !== "update" ? button(title, () => choose(false)) : "",
-        button("Choose official AppImage", () => choose(true)),
-      )
-    );
+    }, "", "", title, title);
+  }
+  function advancedMaintenance(uninstall, repair) {
+    return `<details id="managed-advanced" class="manager-card" ${view.querySelector("#managed-advanced")?.open ? "open" : ""}><summary>Advanced</summary>` +
+      '<div class="maintenance-grid">' +
+      '<strong>Managed Hermes</strong><div>' + uninstall + '</div><div>' + repair + '</div><div></div>' +
+      '<strong>Hermes Desktop</strong><div></div><div>' +
+      (data.desktopPackageStatus === "absent" ? "" : desktopAction("repair", "Repair")) + '</div><div>' +
+      (desktopUpdate() ? desktopAction("update", "Upgrade") : "") + '</div></div>' +
+      actions(dispatchButton(), button("Activity and diagnostics", openActivity, "clock")) + '</details>';
   }
   function maintenance() {
     if (!compatible()) return msg("Check System status. Obtain a matching HCM package before proceeding.", "note");
     if (!available())
       return (
-        desc("Status unavailable. Check installation status and verify the installation before repair.") +
+        desc("Status unavailable. Use Check again in System status before repair.") +
         (installed() && !overviewStale && boundaryStale && recovery?.state === "installed"
           ? managed(
               "Repair Managed Hermes",
@@ -1850,7 +1851,7 @@
         "Stop managed work and remove both runtimes, service and Desktop. HCM and independent software stay. Keep both homes including Imports, Library, Safe, assignments, private archives and backups. No new permanent ZIP. Local approval resets.",
       ) +
       desc(dispatch);
-    const upgrade = hcmUpdate() || desktopUpdate() || data.serviceVersion === "different";
+    const upgrade = hcmUpdate() || data.serviceVersion === "different";
     return (
       (upgrade || replacement()
         ? card(
@@ -1872,11 +1873,11 @@
                     )
                   : "",
                 direct
-                  ? button(direct === "Desktop" ? "Update Hermes Desktop" : "Update managed service", () =>
+                  ? button("Update managed service", () =>
                       request({
-                        family: direct === "Desktop" ? "desktop" : "managed",
-                        body: { operation: "update", ...(direct === "service" ? { reference: ref } : {}) },
-                        title: direct === "Desktop" ? "Update Hermes Desktop" : "Update managed service",
+                        family: "managed",
+                        body: { operation: "update", reference: ref },
+                        title: "Update managed service",
                         current: () => fallback() === direct,
                         guard: () => directGuard(direct),
                       }),
@@ -1896,25 +1897,13 @@
                 grouped("Repair prerequisites", "setup"),
             )
           : "") +
-      (desktopUpdate() && direct !== "Desktop" ? "" :
-        data.desktopPackageStatus !== "installed" ||
-        (official() && offer().comparison !== "Up to date")
-          ? card((data.desktopPackageStatus === "absent"
-              ? "<h2>Finish Managed Hermes setup</h2>" + desc("Cloud and Local are installed. Both need Hermes Desktop to launch from HCM.")
-              : "<h2>Repair Managed Hermes</h2>") + desktopRepair())
-          : official() ? actions(desktopRepair()) : "") +
-      (keep()
-        ? `<div class="manager-line">${small("Your data stays.")}${managed(
-            "Uninstall Managed Hermes",
-            "remove-managed",
-            { reference: removal, removalMode: "keep" },
-            { note: removeNote, current: keep },
-            "hc-danger",
-          )}</div>` +
-          small(
-            dispatch,
-          )
-        : desc("Keep-data removal unavailable. Check the protected service and upgrade to a compatible version."))
+      (data.desktopPackageStatus === "absent"
+        ? card("<h2>Finish Managed Hermes setup</h2>" + desktopAction("install")) : "") +
+      advancedMaintenance(
+        keep() ? managed("Uninstall Managed Hermes", "remove-managed", { reference: removal, removalMode: "keep" },
+          { label: "Uninstall", note: removeNote, current: keep }, "hc-danger") : "",
+        managed("Repair Managed Hermes", "repair-service", {}, {label: "Repair", current: () => available()}),
+      )
     );
   }
 
@@ -2075,7 +2064,7 @@
           : "Local Safe · Read-only Library copy · Local inference",
       );
     if (!cloud && panel === role) return card(html + providerPanel(r || {environment: role}));
-    if (!r && cloud) return card(html + desc("Check installation status to verify access."));
+    if (!r && cloud) return card(html + desc("Use Check again in System status to verify access."));
     if (panel === role)
       return card(
         html +
@@ -2102,7 +2091,7 @@
         role + " providers",
       )}</div>`;
     if (cloud && r.providerState === "absent") html += desc("You can open Desktop now. Chat needs a provider.");
-    if (!r) return card(html + desc("Check installation status to verify access."));
+    if (!r) return card(html + desc("Use Check again in System status to verify access."));
     if (r.launchFailure) html += desc(guide(r.launchFailure)) + button("Read log", openActivity, "clock", "", role + " activity");
     if (cloud && r.exposureNotice)
       html += desc(r.exposureNotice) + (boundary.windowsHelper?.needed ? helperControls() : "");
@@ -4599,7 +4588,7 @@
     const evidence = local ? backupEvidence() : null;
     const completeImpact = evidence?.impact.every(row => !row.running || row.workers !== null);
     if (local && !evidence) return desc(
-      "Running state could not be verified. Check installation status before backing up.");
+      "Running state could not be verified. Use Check again in System status before backing up.");
     const impact = evidence?.impact || [];
     const context = () => local ? same(evidence, backupEvidence()) : removed();
     const disclose = impact.map(row => line(row.role === "cloud" ? "Cloud Hermes" : "Local Hermes",
@@ -4800,14 +4789,14 @@
               actions(copyAction("portable-inspect"), copyAction("portable-restore"))
             : desc(
                 boundary?.incident ? "Use Managed Hermes → Review incident before backing up." :
-                  "Check installation status and finish cleanup or review service compatibility under Managed Hermes.",
+                  "Finish cleanup or review service compatibility under Managed Hermes.",
               )) +
           (rows.some(row => row.deletable) ? desc(deletionDisclosure) : "") +
           (rows.map(row => row.html).join("") ||
             desc(allowed ? "No saved copies found." : "Inventory unverified.")),
       ) +
       (bulk
-        ? `<details class="manager-card" ${dangerOpen ? "open" : ""}><summary>Danger zone</summary>${desc(deletionDisclosure)}${bulk}</details>`
+        ? `<details id="storage-danger" class="manager-card" ${dangerOpen ? "open" : ""}><summary>Danger zone</summary>${desc(deletionDisclosure)}${bulk}</details>`
         : "")
     );
   }
@@ -4838,7 +4827,7 @@
           ? "Restore returned. "
           : "Recovery returned. Cancellation or pending activation cannot be inferred. ") +
           (stopped ? "Both gateways stopped." : "Both stopped not confirmed. Check the gateways.") +
-          " Check installation status. Under Managed Hermes verify isolation, Desktop, Cloud Providers and Local approval. " +
+          " Under Managed Hermes verify isolation, Desktop, Cloud Providers and Local approval. " +
           publication(boundary?.publication) +
           " After restore, skills and helpers return. Review paused schedules in Desktop. To retrieve inactive hooks and plugins, choose Export a copy on a backup. " +
           dispatch,
@@ -4847,7 +4836,7 @@
     if (["delete-retained", "delete-all"].includes(op)) returnTo(0);
     else if (["delete-backup", "delete-backups", "portable-inspect"].includes(op)) returnTo(2);
     notice((p.message || "Operation verified.") + (valid(data.postPurgeReference) &&
-      ["delete-retained", "delete-all"].includes(op) ? "" : " Check installation status and storage again to verify survivors."));
+      ["delete-retained", "delete-all"].includes(op) ? "" : " Check storage again to verify what remains."));
   }
   start();
 })();

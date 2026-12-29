@@ -833,6 +833,7 @@ class Lifecycle:
                 # Keep release traffic outside this installed cancellation test.
                 page.route("**/versions/check", lambda route: route.abort())
                 page.goto(address)
+                page.locator("#managed-advanced summary").click()
                 page.get_by_role("button", name="Uninstall Managed Hermes", exact=True).click()
                 dialog = page.get_by_role("dialog")
                 dialog.get_by_role("button", name="Cancel", exact=True).click()

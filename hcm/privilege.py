@@ -512,10 +512,10 @@ def combined_backup_plan(state, nonce, reference, deadline):
     if reference is None:
         if (retained_status(state) != "retained" or os.path.lexists(UNIT_PATH)
                 or managed_installation() not in {"Missing", "Incomplete"}):
-            raise ValueError("Check installation status, then review the backup for the current installation.")
+            raise ValueError("Review recovery, then review the backup for the current installation.")
         effect = "Verify the retained data before creating a backup."
     else:
-        refusal = "Check installation status and review current Cloud and Local sessions before backing up."
+        refusal = "Use Check again in System status and review current Cloud and Local sessions before backing up."
         if (not isinstance(reference, str) or not re.fullmatch(r"[a-f0-9]{64}", reference)
                 or managed_installation() != "Installed" or service_version() != "current"):
             raise ValueError(refusal)
@@ -1234,7 +1234,7 @@ def combined_backup_failure(outcome):
     receipt = outcome.get("receipt")
     if not receipt:
         return ("This attempt did not publish a copy. A protected backup may have been saved. "
-                "Check installation status and Check storage, then use Export a copy from the protected backup if needed.")
+                "Review recovery and use Check storage, then use Export a copy from the protected backup if needed.")
     message = "Protected backup " + receipt["name"] + " was saved. "
     if outcome.get("synced"):
         message += "The unencrypted copy was verified at the selected destination. "
@@ -1242,7 +1242,7 @@ def combined_backup_failure(outcome):
         message += "A complete unencrypted copy may be at the selected destination. Its persistence is unverified. "
     else:
         message += "This attempt did not publish a copy. "
-    return (message + "Check the destination privately, then Check installation status and Check storage. "
+    return (message + "Check the destination privately, then review recovery and use Check storage. "
             "If a copy is still needed, use Export a copy with a usable destination. Reuse the existing backup.")
 
 

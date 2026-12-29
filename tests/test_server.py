@@ -101,17 +101,17 @@ class LocalSessionTest(unittest.TestCase):
         version = self.enterContext(patch("hcm.managed_service.service_version", return_value="different"))
         desktop = self.enterContext(patch.object(desk, "installed_package_evidence",
                                    return_value={"version": "1.0.0", "status": "installed"}))
-        self.enterContext(patch.object(server, "workflow_status", return_value={"reference": "a"*64}))
+        installed = self.enterContext(patch.object(server, "workflow_status", return_value={"reference": "a"*64}))
         self.enterContext(patch("hcm.versions.official_hermes_release", return_value=({}, "1.2.3")))
-        release = self.enterContext(patch("hcm.versions.linux_desktop_release", return_value=self.release("1.1.0", b"x")))
+        release = self.enterContext(patch("hcm.versions.linux_desktop_release", side_effect=AssertionError("Desktop is separate")))
         status, plan = request("plan", {"operation": "upgrade"})
         self.assertEqual(status, 200, plan)
-        self.assertEqual([step["kind"] for step in plan["steps"]], ["managed", "desktop"])
+        self.assertEqual([step["kind"] for step in plan["steps"]], ["managed"])
         code = {"code": plan["code"]}
         self.assertEqual(request("cancel", code)[0], 200)
         self.assertEqual(request("apply", code)[0], 409)
         _, plan = request("plan", {"operation": "upgrade"})
-        release.return_value = self.release("1.1.0", b"changed")
+        installed.return_value = {"reference": "b"*64}
         with patch.object(server.subprocess, "Popen") as process:
             self.assertEqual(request("apply", {"code": plan["code"]})[0], 202)
             self.server.vendor_job[0].join(5)
@@ -123,6 +123,39 @@ class LocalSessionTest(unittest.TestCase):
         self.assertEqual(done["stage"], "complete")
         self.assertNotIn("code", done)
         self.assertFalse(self.server.plans)
+        release.assert_not_called()
+
+    def test_desktop_repair_requires_exact_metadata_for_either_source(self):
+        installed = dict(status="installed", version="1.9.0", path="/fixture/old.AppImage")
+        with (patch.object(desk, "installed_package_evidence", return_value=installed),
+              patch("hcm.versions.linux_desktop_release") as release):
+            for source in ({}, {"source": "/fixture/repair.AppImage"}):
+                for version in ("1.8.0", "1.9.0", "1.10.0"):
+                    with self.subTest(source=source, version=version):
+                        release.return_value = self.release(version, b"test")
+                        status, reply = self.request("/api/desktop/plan", "POST", dict(operation="repair", **source), **self.auth())
+                        if version == installed["version"]:
+                            self.assertEqual(status, 200)
+                            self.assertEqual(reply["targetVersion"], installed["version"])
+                            self.assertEqual(reply["source"], source.get("source"))
+                        else:
+                            self.assertEqual(status, 409)
+                            self.assertIn("exact-version", reply["error"])
+
+    def test_agent_release_failure_preserves_installed_report(self):
+        from contextlib import nullcontext
+        import io
+        from hcm import agent_release
+
+        image = "fixture@sha256:" + "a" * 64
+        reply = io.StringIO(json.dumps({"agentVersion": "1.0.0", "image": image}))
+        reply.status = 200
+        with (patch.object(self.server.file_client, "request", return_value=nullcontext(reply)),
+              patch.object(agent_release, "discover", side_effect=ValueError(agent_release.UNAVAILABLE))):
+            status, data = self.request("/api/versions/check", "POST", {"app": "managed-agent"}, **self.auth())
+        self.assertEqual(status, 200)
+        self.assertEqual(data, dict(installed="1.0.0", image=image, latest=None, candidate=None,
+                                    status=agent_release.UNAVAILABLE))
 
     def test_release_check_keeps_plan_and_matches_update(self):
         from hcm import application_update, managed_service

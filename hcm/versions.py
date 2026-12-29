@@ -133,6 +133,14 @@ def linux_desktop_release():
     return linux_desktop_package(arch, fetch(HERMES_ASSETS, feed_path))
 
 
+def linux_desktop_repair_release(version):
+    """Only the approved official feed can authorize a same-version repair."""
+    package = linux_desktop_release()
+    if package["version"] != version:
+        raise ValueError("No exact-version official Desktop metadata is available.")
+    return package
+
+
 def latest(app):
     if app == "studio":
         return studio_release()[0]

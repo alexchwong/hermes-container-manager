@@ -159,7 +159,7 @@ def choose_desktop_appimage():
             "--file-filter=AppImages | *.AppImage *.appimage", "--file-filter=All files | *",
         ], capture_output=True, timeout=300)
     except FileNotFoundError:
-        raise ValueError("Install the file chooser with sudo apt install zenity, or use Review download.") from None
+        raise ValueError("Install the file chooser with sudo apt install zenity, or choose Download.") from None
     except subprocess.TimeoutExpired:
         raise ValueError("The file chooser timed out. Select a local AppImage again.") from None
     if result.returncode == 1:
@@ -395,16 +395,13 @@ def workflow_plan(server, operation, nonce):
         if setup:
             return pause("Review the service upgrade before continuing setup.")
         steps.append(managed_plan(state, nonce, "update", status["reference"]))
-    if desktop["status"] == "unverified":
+    if setup and desktop["status"] == "unverified":
         return pause("Check the Linux Desktop receipt before changing this installation.")
-    if not setup or desktop["status"] == "absent":
+    if setup and desktop["status"] == "absent":
         release = versions.linux_desktop_release()
-        eligible = (desktop["status"] == "absent" if setup else desktop["status"] == "installed" and
-                    versions.comparison("hermes", desktop["version"], release["version"]) == "Newer version available")
-        parts["desktop"].update(eligible=eligible, available=release["version"])
-        if eligible:
-            steps.append({"kind": "desktop", "installedPackage": desktop, "release": release,
-                          "effect": "Verify the official Linux Desktop and keep the previous package."})
+        parts["desktop"].update(eligible=True, available=release["version"])
+        steps.append({"kind": "desktop", "installedPackage": desktop, "release": release,
+                      "effect": "Verify the official Linux Desktop and keep the previous package."})
     if not steps:
         result["stage"] = "complete"
     return result
@@ -642,7 +639,7 @@ class Handler(BaseHTTPRequestHandler):
             if closed and result["status"] == "pending":
                 result.update(status="interrupted", message="Terminal closed before the result was verified. Some steps may have finished. Rescan and check Activity before retrying.")
                 if result.get("plan", {}).get("operation") == COMBINED_BACKUP:
-                    result["message"] = ("The backup or export may have finished. Check installation status and storage, "
+                    result["message"] = ("The backup or export may have finished. Review recovery and check storage, "
                                          "and inspect the selected destination privately before exporting again.")
             initial_steps = result.get("plan", {}).get("actions", [])
             self.reply(200, {"status": result["status"], "message": result.get("message", "Terminal is running."),
@@ -1107,24 +1104,28 @@ class Handler(BaseHTTPRequestHandler):
                     if request.keys() - {"source", "operation"} or (source and (not isinstance(source, str) or
                             len(source) > 4096 or not Path(source).is_absolute())):
                         raise ValueError("Supply an absolute path to a matching official AppImage, or leave it empty to download.")
-                    try:
-                        release = versions.linux_desktop_release()
-                    except (ValueError, OSError, HTTPException):
-                        raise ValueError("The official Linux release metadata could not be verified. Check your connection and retry.") from None
                     desktop = installed_package_evidence(state)
+                    repair = request.get("operation") == "repair"
+                    try:
+                        release = (versions.linux_desktop_repair_release(desktop["version"]) if repair
+                                   else versions.linux_desktop_release())
+                    except (ValueError, OSError, HTTPException, RecursionError):
+                        if repair:
+                            raise ValueError("Repair requires a verified installed version and exact-version official metadata. "
+                                             "Check official Linux release; use Upgrade only if a newer package is offered.") from None
+                        raise ValueError("The official Linux release metadata could not be verified. Check your connection and retry.") from None
                     comparison = versions.comparison("hermes", desktop["version"], release["version"])
                     operation = ("install" if desktop["status"] == "absent" else
                                  "update" if comparison == "Newer version available" else "repair")
+                    if request.get("operation", operation) == "repair" and (
+                            desktop["status"] != "installed" or desktop["version"] != release["version"]):
+                        raise ValueError("Repair requires a verified installed version and exact-version official metadata. "
+                                         "Check official Linux release; use Upgrade only if a newer package is offered.")
                     if request.get("operation", operation) != operation:
                         raise ValueError("This operation does not match the current versions. Select Check official Linux release and review again.")
                     effect = "Verify and install the packaged Desktop."
                     if operation == "repair":
-                        if comparison == "Installed version is newer":
-                            effect = f"Downgrade Desktop from {desktop['version']} to {release['version']}."
-                        elif comparison == "Up to date":
-                            effect = f"Repair the same Desktop version ({release['version']})."
-                        else:
-                            effect = "Version comparison unknown. Check the installed version before replacing Desktop."
+                        effect = f"Repair the same Desktop version ({release['version']})."
                     plan = {"release": release, "source": source or None, "targetVersion": release["version"],
                             "operation": operation, "comparison": comparison, "installedPackage": desktop,
                             "installedVersion": desktop["version"], "sha512": release["sha512"],
@@ -1210,12 +1211,21 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(200, {"latest": package["version"] if package else None, "architecture": arch,
                                      "status": "Official Windows package identified." if package else "Official Windows release metadata unavailable."})
                 elif app == "managed-agent":
+                    from hcm import agent_release
+
                     if set(request) != {"app"}:
                         raise ValueError("Review the current managed runtime before checking available releases.")
                     with self.server.file_client.request("GET", "/status?store=library&path=", self.server.token) as response:
                         installed = json.load(response) if response.status == 200 else {}
+                    try:
+                        candidate = agent_release.discover()
+                    except ValueError:
+                        candidate = None
+                    latest = candidate["version"] if candidate else None
                     self.reply(200, {"installed": installed.get("agentVersion"), "image": installed.get("image"),
-                                     **versions.check("hermes", installed.get("agentVersion"))})
+                                     "latest": latest, "candidate": candidate,
+                                     "status": versions.comparison("hermes", installed.get("agentVersion"), latest)
+                                     if candidate else agent_release.UNAVAILABLE})
                 elif self.path == "/api/versions/check":
                     app = request.get("app")
                     release = versions.check(app, request.get("installed"))

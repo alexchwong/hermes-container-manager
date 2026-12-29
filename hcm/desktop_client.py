@@ -26,7 +26,7 @@ from hcm.managed_desktop import LOCAL_OPERATIONS, LOCAL_PROTOCOL, LOCAL_TEST_FAI
 from hcm.managed_files import owner_token, peer
 from hcm.privilege import progress, transfer_progress, write_record
 from hcm.services import managed_desktop_environment
-from hcm.versions import HERMES_ASSETS, RELEASE, linux_desktop_release
+from hcm.versions import HERMES_ASSETS, RELEASE, linux_desktop_release, linux_desktop_repair_release
 from hcm.workspace import private_directory
 
 PORT = 19119
@@ -193,7 +193,9 @@ def verify_package_bytes(source, destination, release, record=None, message='Cop
 def install_package(state, plan, record):
     release = plan["release"]
     try:
-        if linux_desktop_release() != release:
+        verified = (linux_desktop_repair_release(plan["installedVersion"]) if plan.get("operation") == "repair"
+                    else linux_desktop_release())
+        if verified != release:
             raise ValueError("The official release changed after review. Check versions and review the new package.")
         directory = state / "desktop-packages"
         private_directory(directory)

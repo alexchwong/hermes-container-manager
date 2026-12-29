@@ -355,7 +355,7 @@ if __name__ == "__main__":
                     page.route("**/api/managed/apply", lambda route: route.abort())
                     with page.expect_request("**/api/managed/apply") as apply:
                         with page.expect_response("**/api/managed/plan") as response:
-                            page.get_by_role("button", name="Check installation status", exact=True).first.click()
+                            page.get_by_role("button", name="Review recovery", exact=True).first.click()
                         plan = response.value.json()
                         assert response.value.ok, (response.value.status, plan.get("error"))
                         assert plan["operation"] == "inspect-recovery"

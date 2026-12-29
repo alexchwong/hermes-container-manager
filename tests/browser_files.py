@@ -410,7 +410,7 @@ def stale_upload(browser, fixture, width):
     page.locator('input[name="hcmFile"]').set_input_files(
         {"name": "refused.txt", "mimeType": "text/plain", "buffer": b"new"})
     button("Confirm upload").click()
-    expect(page.locator(".hc-file-operation")).to_contain_text("Use Managed Hermes → Check installation status")
+    expect(page.locator(".hc-file-operation")).to_contain_text("See System status in Managed Hermes")
     button("Close").click()
     page.locator('input[name="hcmFile"]').set_input_files(
         {"name": "duplicate.txt", "mimeType": "text/plain", "buffer": b"new"})
