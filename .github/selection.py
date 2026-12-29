@@ -8,7 +8,7 @@ import sys
 
 REPOSITORY = "alexchwong/hermes-container-manager"
 BRANCH = "refs/heads/devel"
-PARTS = ("files", "upgrade-maintenance", "restore-reinstall", "deletion-recovery", "desktop", "recovery")
+PARTS = ("files", "lifecycle-fresh", "lifecycle-switch", "upgrade-maintenance", "restore-reinstall", "deletion-recovery", "desktop", "recovery")
 RECOVERY = ("writer-recovery", "cloud-recovery", "model-routing", "server-moves", "cloud-routing", "assignment-recovery")
 RECOVERY_PARTS = {"installed-ubuntu": RECOVERY, "installed-wsl": RECOVERY + ("windows-relay", "windows-servers")}
 MATRICES = {job: PARTS + parts for job, parts in RECOVERY_PARTS.items()}

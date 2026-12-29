@@ -270,7 +270,9 @@ mode = sys.argv.pop(1)
 entry = Path(sys.argv.pop(1))
 sys.path.insert(0, str(entry.parent.parent))
 from hcm import agent_release, managed_guard, managed_service
-if mode == "agent-historical":
+if mode == "agent-offline":
+    os.unshare(os.CLONE_NEWNET)
+elif mode == "agent-historical":
     receipt = json.loads(sys.argv[sys.argv.index("--agent") + 1])
     github = agent_release.github
     agent_release.github = lambda path: github("/releases/tags/v" + receipt["version"] if path == "/releases/latest" else path)
@@ -315,9 +317,13 @@ class Lifecycle:
     def docker(self, *args):
         return subprocess.run(["docker", *args], check=True, text=True, capture_output=True).stdout
 
+    # Additional observation for the separate disposable isolation exercise.
+    trace = ""
+
     def call(self, *args, package=None, failure=None):
         entry = (package or self.package) / "hcm/managed_service.py"
-        result = subprocess.run([PYTHON, "-I", str(entry), *map(str, args)], env=self.env, text=True,
+        prefix = ["-c", self.trace] if self.trace else []
+        result = subprocess.run([PYTHON, "-I", *prefix, str(entry), *map(str, args)], env=self.env, text=True,
                                 capture_output=True, timeout=1200)
         if failure:
             assert result.returncode and f"HCM-FAILURE:{failure}\n" in result.stderr, (args[0], failure, result.returncode, result.stderr)
@@ -765,7 +771,7 @@ class Lifecycle:
         target = self.backup.reserve_archive(PROTECTED, "uninstall")
         return self.backup.create_archive(PROTECTED, target, roots, {**binding, **changes})
 
-    def approve_private(self, args, answers, source=None, *, cut=False, output=None, fixture=None):
+    def approve_private(self, args, answers, source=None, *, cut=False, output=None, fixture=None, failure=None):
         """Drive only a disposable synthetic operation. Keep the private disclosure out of logs."""
         import errno
         import pty
@@ -789,6 +795,8 @@ class Lifecycle:
                 prefix = ["-c", AGENT_FIXTURE, fixture or cut]
             elif cut:
                 prefix = ["-c", probe]
+            if self.trace:
+                prefix = ["-c", self.trace, *prefix]
             os.execve(PYTHON, [PYTHON, "-I", *prefix, str(self.package / "hcm/managed_service.py"), *map(str, args)], self.env)
         buffer = b""
         deadline = time.monotonic() + 1200
@@ -819,7 +827,9 @@ class Lifecycle:
             pid = None
             # Emit only the public failure code, never the terminal or private review.
             result = os.waitstatus_to_exitcode(code)
-            if result != (73 if cut else 0) or answers:
+            if failure:
+                assert result == 1 and not answers and b"HCM-FAILURE:" + failure.encode() + b"\r\n" in buffer, (args[0], failure, result)
+            elif result != (73 if cut else 0) or answers:
                 failures = re.findall(rb"(?m)^HCM-FAILURE:([a-z-]{1,48})\r?$", buffer)
                 journal = PROTECTED / self.service.DATA_JOURNAL
                 phase = self.guard.private_record(journal).get("phase") if journal.exists() else None
@@ -830,7 +840,7 @@ class Lifecycle:
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
 
-    def agent_versions(self):
+    def agent_versions(self, exercise=None):
         from datetime import datetime, timezone
         from unittest.mock import patch
         from hcm import agent_release
@@ -866,6 +876,10 @@ class Lifecycle:
                 except ValueError:
                     continue
         assert previous is not None, "A genuine earlier official Agent receipt is required"
+        if exercise:
+            for receipt in (previous, latest):
+                print("Verified Agent", receipt["version"], receipt["commit"], receipt["indexDigest"],
+                      receipt["image"], receipt["configDigest"], flush=True)
 
         config = PROTECTED / "owner.json"
         boundary = PROTECTED / "boundary.json"
@@ -882,6 +896,11 @@ class Lifecycle:
             for cut in (*before_commit, "agent-after"):
                 since = datetime.now(timezone.utc).isoformat()
                 self.approve_private(args(operation, target), ["SWITCH"], cut=cut)
+                if exercise:
+                    cold = bool(target and target["image"] not in exercise.refs)
+                    if target:
+                        exercise.remember(target["image"])
+                    exercise.boundary(operation + " " + cut, interrupted=True, pulls=int(cold))
                 interrupted = self.records()
                 assert interrupted["resume"] == "agent-recover", interrupted
                 assert interrupted["phase"] == ("committed" if cut == "agent-after" else "switching")
@@ -890,6 +909,8 @@ class Lifecycle:
                 if cut == "agent-between":
                     self.approve_private(recovery, ["RECOVER"], cut="agent-between")
                     assert self.records() == interrupted and not self.active()
+                    if exercise:
+                        exercise.boundary("interrupted recovery", interrupted=True)
                 self.approve_private(recovery, ["RECOVER"])
                 assert self.active() and self.records()["state"] == "installed"
                 assert all(not row["running"] for row in self.status()["environments"])
@@ -900,15 +921,24 @@ class Lifecycle:
                                      "--filter", "type=image", "--format", "{{.Action}}").splitlines()
                 assert not {"delete", "untag"}.intersection(events), events
                 pulls.append(events.count("pull"))
+                if exercise:
+                    exercise.boundary(operation + " recovered " + cut)
             assert sum(pulls if target is None else pulls[1:]) == 0, (operation, pulls)
             return sum(pulls)
 
         assert "agent" not in self.guard.private_record(config), "Begin with the verified legacy installation"
+        if exercise:
+            stale = args("agent-upgrade", latest)
+            exercise.refusals(stale)
         original_documents = self.documents()
         for start in (None, previous):
             if start:
                 self.approve_private(args("agent-upgrade", start), ["SWITCH"], fixture="agent-historical")
                 assert self.guard.private_record(config)["agent"] == start
+                if exercise:
+                    exercise.remember(start["image"])
+                    exercise.boundary("earlier official start", pulls=1)
+                    exercise.refuse(stale, "protected-service")
             prior_owner = config.read_bytes()
             prior_boundary = self.guard.private_record(boundary)
             prior_reference = start["image"] if start else self.runtime.IMAGE
@@ -946,7 +976,10 @@ class Lifecycle:
             print("PASS Agent switch recovery and rollback", "official" if start else "legacy",
                   latest["platform"], prior_reference, prior_boundary["image"], latest["image"], expected_id,
                   "upgrade pulls", upgrade_pulls, "rollback pulls", rollback_pulls, flush=True)
-            marker.unlink()
+            if exercise:
+                exercise.newer_work(marker, snapshot, restore=bool(start))
+            else:
+                marker.unlink()
 
         # Return to the same verified newer Agent saved by the completed upgrade.
         # The installed target and reuse are observable without another vendor lookup.
@@ -954,12 +987,21 @@ class Lifecycle:
         assert switch["previousVersion"] == latest["version"] and switch["previousRelation"] == "newer"
         self.approve_private(args("agent-rollback"), ["SWITCH"])
         assert self.guard.private_record(config)["agent"] == latest
+        if exercise:
+            exercise.boundary("return to newer Agent")
         before_purge = config.read_bytes()
         since = datetime.now(timezone.utc).isoformat()
         self.call("remove-managed", self.status()["uninstall"]["reference"], "--mode", "keep", package=CODE)
+        if exercise:
+            exercise.absent("uninstall before purge")
         self.approve_private(["delete-retained"], ["DELETE"])
         assert self.records()["detailState"] == "backups-only"
+        if exercise:
+            exercise.absent("purge")
         self.reinstall("fresh")
+        if exercise:
+            exercise.seed_safe()
+            exercise.boundary("reinstall after purge")
         assert config.read_bytes() == before_purge
         assert self.guard.private_record(boundary)["image"] == expected_id
         self.check_image_transfers(since, "purge and fresh reinstall retained the upgraded Agent")

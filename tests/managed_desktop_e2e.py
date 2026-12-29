@@ -1,5 +1,6 @@
 """Launch a disposable native client through the actual managed Desktop edge."""
 import base64
+import json
 import os
 from pathlib import Path
 import shutil
@@ -25,6 +26,11 @@ import socket
 from urllib.parse import urlencode, urlsplit
 
 assert pwd.getpwuid(os.getuid()).pw_name == "hermes-client"
+data = Path(os.environ["HERMES_DESKTOP_USER_DATA_DIR"])
+assert data.name == TEST_ROLE and not (data.parent / OTHER_ROLE).exists()
+assert not Path(OTHER_STATE).exists()
+(data / "zoom-state.json").write_text(json.dumps({"zoomLevel": TEST_ZOOM}))
+(data / "zoom-state.json").chmod(0o600)
 assert [row.split(":")[0].strip() for row in Path("/proc/net/dev").read_text().splitlines()[2:]] == ["lo"]
 for sentinel in (Path(HOST_MARKER), Path(TMP_MARKER)):
     assert not sentinel.exists()
@@ -160,7 +166,14 @@ def exercise(owner, state, role="local", *, received=None):
             os.chown(path, owner.pw_uid, owner.pw_gid)
             path.chmod(0o700)
         fixture = bundle / "AppRun"
-        script = CLIENT + (PROVIDERS if role == "cloud" else "")
+        other = "cloud" if role == "local" else "local"
+        preferences = state / "desktop-data"
+        other_state = preferences / other / "preferences.json"
+        prior = other_state.read_bytes() if other_state.exists() else None
+        zoom = 0.1 if role == "local" else -0.1
+        script = (CLIENT.replace("TEST_ROLE", repr(role)).replace("OTHER_ROLE", repr(other))
+                  .replace("TEST_ZOOM", repr(zoom)).replace("OTHER_STATE", repr(str(other_state))))
+        script += PROVIDERS if role == "cloud" else ""
         fixture.write_text(script.replace("HOST_MARKER", repr(str(marker))).replace("TMP_MARKER", repr(outside.name)).replace("USE_WSLG", repr(wslg)))
         fixture.chmod(0o755)
         launcher = Path(os.environ.get("HCM_TEST_DESKTOP_LAUNCHER", str(ROOT / "hermes-config-manager")))
@@ -170,6 +183,10 @@ def exercise(owner, state, role="local", *, received=None):
                 "raise SystemExit(launch_confined(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])))",
                 str(state), role, str(bundle), str(root)]
         subprocess.run(args, check=True, timeout=130, cwd=launcher.parent)
+        saved = preferences / role / "preferences.json"
+        assert json.loads(saved.read_text())["zoom-state.json"]["zoomLevel"] == zoom
+        assert (other_state.read_bytes() if other_state.exists() else None) == prior
+        print("PASS confined", role, "client saved only its own writable preferences", flush=True)
         assert marker.read_text() == "Outside the Desktop session."
         assert Path(outside.name).read_bytes() == b"host temp sentinel"
         if role != "cloud" and os.environ.get("HCM_TEST_OFFICIAL_DESKTOP"):
@@ -191,7 +208,8 @@ def exercise_official(owner, state, root, launcher, role, received):
     install = '''
 import http.client, json, sys
 from pathlib import Path
-from hcm.desktop_client import install_package
+from hcm import desktop_client as desktop
+downloads = []
 
 # Observe the installer's own live checks in this disposable subprocess.
 # Never print the URL, request headers, response body or arbitrary server text.
@@ -206,6 +224,8 @@ class MetadataResponse(http.client.HTTPResponse):
         return data
 
 def metadata_host(event, args):
+    if event == "http.client.send" and b".AppImage HTTP/" in args[1]:
+        downloads.append(1)
     if event == "http.client.connect":
         print("Desktop metadata host", args[1], flush=True)
 
@@ -213,12 +233,30 @@ sys.addaudithook(metadata_host)
 http.client.HTTPSConnection.response_class = MetadataResponse
 state, package, release = map(Path, sys.argv[1:])
 record = release.with_name('installation-result.json')
-install_package(state, {'source': str(package), 'release': json.loads(release.read_text())}, record)
-outcome = json.loads(record.read_text())
-assert outcome['status'] == 'verified', outcome.get('message')
+target = json.loads(release.read_text())
+def install(**options):
+    desktop.install_package(state, dict(release=target, **options), record)
+    outcome = json.loads(record.read_text())
+    assert outcome['status'] == 'verified', outcome.get('message')
+    assert desktop.installed_package(state)[1] == target and not downloads
+install(source=str(package))
+install(operation='repair', installedVersion=target['version'], installedPackage=desktop.installed_package_evidence(state))
+desktop.retire_desktop(state, desktop.desktop_removal_target(state))
+assert desktop.installed_version(state) is None
+stale = desktop.review_desktop_cache(state)
+install()
+try:
+    desktop.clean_desktop_cache(state, stale)
+except ValueError:
+    pass
+else:
+    raise AssertionError('Removed a reactivated Desktop package')
+assert desktop.installed_package(state)[0].is_file()
+print('PASS Desktop', target['version'], target['architecture'], desktop.package_name(target),
+      'one staged AppImage, repair and warm reinstall downloads', len(downloads), 'stale cleanup refused', flush=True)
 '''
     subprocess.run(["runuser", "-u", owner.pw_name, "--", "/usr/bin/python3", "-c", install,
-                    str(state), str(local_copy), str(release)], cwd=launcher.parent, check=True, timeout=160)
+                    str(state), str(local_copy), str(release)], cwd=launcher.parent, check=True, timeout=360)
     print("PASS ordinary owner installed the matching official package through the production installer", flush=True)
     launch_official(owner, state, root, launcher, role, received=received)
 

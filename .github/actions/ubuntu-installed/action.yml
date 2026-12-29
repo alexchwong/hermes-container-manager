@@ -40,7 +40,7 @@ runs:
         echo "HCM_TEST_COMPAT_SOURCE=$RUNNER_TEMP/hcm-baseline" >> "$GITHUB_ENV"
     - name: Fetch the pinned image before timing provider checks
       id: image
-      if: inputs.part != 'files' && inputs.part != 'restore-reinstall' # Exercise both cold paths without preloading the pin.
+      if: inputs.part != 'files' && inputs.part != 'restore-reinstall' && !startsWith(inputs.part, 'lifecycle-') # Keep cold paths cold.
       shell: bash -e {0}
       run: |
         PYTHONPATH=. python3 tests/image_storage.py
