@@ -259,7 +259,17 @@ def agent_version_actions(t):
     t.click("Cancel")
     assert not any(path == "managed/apply" for path, _ in t.calls)
     t.status["agentSwitch"] = {"reference": REF, "version": "1.2.0", "previousVersion": "1.3.0", "previousRelation": "newer"}
+    # Wait for each fresh response. Old Upgrade and Return buttons can remain visible mid-check.
+    t.feeds["desktop-linux"] = {"status": "Desktop check complete"}
     t.click("Check again")
+    t.see("Desktop check complete")
+    release = t.feeds["managed-agent"]
+    t.feeds["managed-agent"] = {"status": "Agent discovery unavailable"}
+    t.button("Compare Agent").press("Enter")
+    t.see("Agent discovery unavailable")
+    expect(t.button("Return to saved Agent 1.3.0")).to_be_visible()
+    expect(t.button("Upgrade Agent to 1.3.0")).to_have_count(0)
+    t.feeds["managed-agent"] = release
     t.button("Compare Agent").press("Enter")
     expect(t.button("Return to saved Agent 1.3.0")).to_be_visible()
     expect(t.button("Upgrade Agent to 1.3.0")).to_be_visible()
