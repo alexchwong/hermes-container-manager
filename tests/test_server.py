@@ -794,6 +794,57 @@ class LocalSessionTest(unittest.TestCase):
             self.assertEqual(post("apply", {"code": latest["code"]})[0], 409)
             terminal.assert_called_once()
 
+    def test_combined_backup_shapes_and_single_use(self):
+        import io
+        from contextlib import nullcontext
+
+        reference = "a" * 64
+        roles = [{"role": role, "running": False, "paused": False} for role in ("cloud", "local")]
+        evidence = {"uninstall": {"reference": reference}, "backupStop": {"binding": "b" * 64, "roles": roles}}
+        operation = {"operation": "portable-create-export"}
+
+        def status(*args):
+            reply = io.StringIO(json.dumps(evidence))
+            reply.status = 200
+            return nullcontext(reply)
+
+        def post(route, request):
+            return self.request("/api/managed/" + route, "POST", request, **self.auth())
+
+        with (patch("hcm.managed_files.FileClient.request", side_effect=status),
+              patch("hcm.managed_service.service_version", return_value="current"),
+              patch("hcm.inventory.managed_installation", return_value="Installed") as install,
+              patch("hcm.privilege.retained_status", return_value=None) as retained,
+              patch("hcm.server.launcher_terminal", return_value=True), patch("hcm.server.subprocess.Popen") as start):
+            for body in (operation, dict(operation, reference=None), dict(operation, reference="c" * 64),
+                         dict(operation, reference=reference, backup="a" * 32),
+                         dict(operation, reference=reference, destination="/private.zip")):
+                self.assertEqual(post("plan", body)[0], 409)
+            code, plan = post("plan", dict(operation, reference=reference))
+            self.assertEqual(code, 200, plan)
+            self.assertEqual(plan["stopImpact"], roles)
+            evidence["backupStop"]["binding"] = "d" * 64
+            self.assertEqual(post("apply", {"code": plan["code"]})[0], 409)
+            start.assert_not_called()
+            install.return_value = "Missing"
+            retained.return_value = "retained"
+            with patch("hcm.managed_service.UNIT_PATH", self.server.workspace.state / "missing.service"):
+                code, plan = post("plan", operation)
+                self.assertEqual(code, 200, plan)
+                self.assertEqual(plan["stopImpact"], [])
+                self.assertEqual(post("apply", {"code": plan["code"]})[0], 202)
+                self.assertEqual(post("apply", {"code": plan["code"]})[0], 409)
+            start.assert_called_once()
+            from hcm.privilege import write_record
+            process, path = self.server.popup
+            process.poll.return_value = 1
+            message = "Protected backup portable-20261229T120000Z.zip was saved. Check installation status and Check storage."
+            write_record(path, {"status": "failed", "message": message, "portable": {"private": "/private.zip"}})
+            code, public = self.request("/api/managed/result", **self.auth())
+            self.assertEqual(code, 200)
+            self.assertEqual(public["message"], message)
+            self.assertNotIn("portable", public)
+
     def test_storage_never_uses_xterm(self):
         with (patch("hcm.server.sudo_terminal") as xterm,
               patch("hcm.server.subprocess.Popen") as process,

@@ -1,11 +1,13 @@
 """Closed privileged action list and terminal-only execution."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import pwd
 import re
+import select
 import signal
 import shutil
 import stat
@@ -26,6 +28,7 @@ UNINSTALL_OPERATIONS = {"remove-managed", "resume-removal", "uninstall-update"}
 UNCHANGED_REMOVALS = {"removal-unstarted", "removal-changed", "removal-blocked", "removal-holder", "storage-full", "setup-busy"}
 PROVIDER_OPERATIONS = {"cloud-provider", "cloud-provider-online", "cloud-add-openrouter",
                        "cloud-select-default", "cloud-settings-recover", "cloud-approve-servers", "cloud-withdraw-servers"}
+COMBINED_BACKUP = "portable-create-export"
 APT = "/usr/bin/apt-get"
 DPKG = "/usr/bin/dpkg-query"
 DPKG_REMOVE = ["/usr/bin/dpkg", "--remove", "--refuse-depends,depends-version,hold,remove-essential,remove-protected,remove-reinstreq"]
@@ -493,6 +496,45 @@ def server_assignment_plan(state, nonce, reference, changes, deadline):
                          "Approval covers all eligible models, including later additions. Enter credentials only in the terminal."]}
 
 
+def combined_backup_plan(state, nonce, reference, deadline):
+    import secrets
+    from hcm.inventory import managed_installation
+    from hcm.managed_files import FileClient
+    from hcm.managed_service import UNIT_PATH, service_version
+
+    if deadline is None:
+        deadline = int(time.monotonic()) + 600
+    if type(deadline) is not int or not time.monotonic() < deadline <= time.monotonic() + 600:
+        raise ValueError("The backup review expired. Check the current installation and start again.")
+    entry = Path(__file__).resolve().with_name("managed_service.py")
+    action = ["/usr/bin/python3", "-I", str(entry), COMBINED_BACKUP, "--review-until", str(deadline)]
+    roles = []
+    if reference is None:
+        if (retained_status(state) != "retained" or os.path.lexists(UNIT_PATH)
+                or managed_installation() not in {"Missing", "Incomplete"}):
+            raise ValueError("Check installation status, then review the backup for the current installation.")
+        effect = "Verify the retained data before creating a backup."
+    else:
+        refusal = "Check installation status and review current Cloud and Local sessions before backing up."
+        if (not isinstance(reference, str) or not re.fullmatch(r"[a-f0-9]{64}", reference)
+                or managed_installation() != "Installed" or service_version() != "current"):
+            raise ValueError(refusal)
+        with FileClient(state).request("GET", "/status?store=safe&path=", secrets.token_urlsafe(32)) as response:
+            status = json.load(response) if response.status == 200 else {}
+        impact = status.get("backupStop") or {}
+        binding = impact.get("binding")
+        if (status.get("incident") or reference != (status.get("uninstall") or {}).get("reference")
+                or not isinstance(binding, str) or not re.fullmatch(r"[a-f0-9]{64}", binding)):
+            raise ValueError(refusal)
+        roles = impact["roles"]
+        action += ["--reference", reference, "--stop-binding", binding]
+        effect = "Stop managed sessions and the Library copier. Both gateways stay stopped."
+    return {**with_sudo([action], effect), "kind": "managed", "operation": COMBINED_BACKUP, "nonce": nonce,
+            "reference": reference, "reviewUntil": deadline, "target": "Portable backup", "stopImpact": roles,
+            "settings": ["Back up both homes, Library and Safe. The protected backup stays."],
+            "warnings": ["A full unencrypted copy goes to a new owner file selected privately in the terminal."]}
+
+
 def managed_plan(state, nonce, operation="install", reference=None, environment=None, profiles=None,
                  profile=None, keys=None, backup=None, *, model=None, generation=None, model_vendor=None, mode=None, choice=None,
                  assignments=None, review_until=None, setup=None):
@@ -501,6 +543,12 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
 
     if generation is not None or operation == "local-generation":
         raise ValueError("Choose generation settings in Hermes. HCM no longer writes Local overrides.")
+
+    if operation == COMBINED_BACKUP:
+        if any(x is not None for x in (environment, profiles, profile, keys, backup, model, model_vendor, mode, choice,
+                                       assignments, setup)):
+            raise ValueError("Review the current installation. Choose the destination privately in the terminal.")
+        return combined_backup_plan(state, nonce, reference, review_until)
 
     if operation in {"assign-servers", "windows-startup", "system-startup"}:
         if any(x is not None for x in (environment, profiles, profile, keys, backup, model, generation, model_vendor, mode, choice)):
@@ -1045,6 +1093,149 @@ def export_portable(command, destination):
                 pass
 
 
+def publish_owner_zip(fd, name, directory):
+    # The owner may link an O_TMPFILE through procfs without CAP_DAC_READ_SEARCH.
+    os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=directory, follow_symlinks=True)
+
+
+@contextmanager
+def owner_zip_stage(directory):
+    fd = os.open(".", os.O_TMPFILE | os.O_RDWR | os.O_CLOEXEC, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "w+b") as output:
+        os.fchmod(fd, 0o600)
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+            raise OSError("The destination did not preserve private file permissions.")
+        yield output
+
+
+def check_zip_destination(directory, name):
+    import secrets
+
+    if len(os.fsencode(name)) > os.fpathconf(directory, "PC_NAME_MAX"):
+        raise ValueError("The ZIP name is too long. Choose a shorter new ZIP name.")
+    try:
+        os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError("Choose a new ZIP name. Existing files are preserved.")
+    probe = ".hcm-" + secrets.token_hex(16)
+    with owner_zip_stage(directory) as output:
+        fd = output.fileno()
+        publish_owner_zip(fd, probe, directory)
+        if not os.path.samestat(os.fstat(fd), os.stat(probe, dir_fd=directory, follow_symlinks=False)):
+            raise OSError("The probe entry changed during publication.")
+        os.unlink(probe, dir_fd=directory)
+
+
+def backup_receipt(line):
+    from hcm.managed_backup import ARCHIVE_NAME
+
+    if not line.endswith(b"\n"):
+        raise ValueError("The protected backup receipt was incomplete.")
+    receipt = json.loads(line)
+    if not isinstance(receipt, dict) or set(receipt) != {"id", "name", "size", "digest"}:
+        raise ValueError("The protected backup receipt was not recognised.")
+    name = ARCHIVE_NAME.fullmatch(receipt["name"]) if isinstance(receipt["name"], str) else None
+    if (not name or name.groups() != ("portable", receipt["id"])
+            or type(receipt["size"]) is not int or not 0 < receipt["size"] < 2**63
+            or not isinstance(receipt["digest"], str) or not re.fullmatch(r"[a-f0-9]{64}", receipt["digest"])):
+        raise ValueError("The protected backup receipt was not recognised.")
+    return receipt
+
+
+def receive_combined_backup(command, output, outcome):
+    # The child writes two bounded headers followed by exactly the approved bytes.
+    with subprocess.Popen(command, env=ENV, stdout=subprocess.PIPE, bufsize=0) as child:
+        deadline = time.monotonic() + 7200
+
+        def read(size):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([child.stdout], [], [], remaining)[0]:
+                raise subprocess.TimeoutExpired(command, 7200)
+            return child.stdout.read(size)
+
+        def header(limit):
+            line = bytearray()
+            while len(line) < limit:
+                value = read(1)
+                line.extend(value)
+                if value in (b"", b"\n"):
+                    break
+            return bytes(line)
+
+        try:
+            receipt = backup_receipt(header(1024))
+            outcome["receipt"] = receipt
+            if header(65) != (receipt["digest"] + "\n").encode():
+                raise ValueError("The backup digest did not match the protected receipt.")
+            remaining = receipt["size"]
+            deadline = time.monotonic() + 7200
+            while remaining:
+                data = read(min(remaining, 1024 * 1024))
+                if not data:
+                    raise ValueError("The private ZIP transfer ended before all bytes arrived.")
+                output.write(data)
+                remaining -= len(data)
+            if read(1) or child.wait(timeout=60):
+                raise ValueError("The private ZIP transfer did not finish cleanly.")
+            output.flush()
+            output.seek(0)
+            if hashlib.file_digest(output, "sha256").hexdigest() != receipt["digest"]:
+                raise ValueError("The private ZIP bytes did not match the protected receipt.")
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def create_export_portable(command, destination, outcome):
+    from hcm.publication import descriptor
+    from hcm.store_files import DIRECTORY
+
+    try:
+        if (not destination.is_absolute() or destination.suffix.lower() != ".zip"
+                or destination.parent.resolve(strict=True) != destination.parent):
+            raise ValueError("Choose a new absolute ZIP path in an existing folder without links. Keep the unencrypted ZIP private.")
+        with descriptor(destination.parent, DIRECTORY) as directory:
+            check_zip_destination(directory, destination.name)
+            with owner_zip_stage(directory) as output:
+                outcome["started"] = True
+                receive_combined_backup(command, output, outcome)
+                fd = output.fileno()
+                os.fsync(fd)
+                if (destination.parent.resolve(strict=True) != destination.parent
+                        or not os.path.samestat(os.fstat(directory), destination.parent.lstat())):
+                    raise ValueError("The selected folder changed during the backup.")
+                publish_owner_zip(fd, destination.name, directory)
+                outcome["published"] = True
+                os.fsync(directory)
+                outcome["synced"] = True
+    except (OSError, RuntimeError) as error:
+        if outcome.get("started"):
+            raise
+        raise ValueError("The selected folder could not create and exclusively publish a private file. "
+                         "Choose a new ZIP path in a folder on a Linux filesystem that passes this check. "
+                         "If needed, copy the completed unencrypted ZIP afterward to a location you can keep private.") from error
+    print("Saved private unencrypted ZIP: " + ascii(str(destination)), flush=True)
+    return subprocess.CompletedProcess(command, 0)
+
+
+def combined_backup_failure(outcome):
+    receipt = outcome.get("receipt")
+    if not receipt:
+        return ("The backup or export may have finished. Check installation status and storage, and inspect "
+                "the selected destination privately before exporting again.")
+    message = "Protected backup " + receipt["name"] + " was saved. "
+    if outcome.get("synced"):
+        message += "The unencrypted copy was verified at the selected destination. "
+    elif outcome.get("published"):
+        message += "A complete unencrypted copy may be at the selected destination. Its persistence is unverified. "
+    else:
+        message += "This attempt did not publish a copy. "
+    return (message + "Check the destination privately, then Check installation status and Check storage. "
+            "If a copy is still needed, use Export a copy with a usable destination. Reuse the existing backup.")
+
+
 def invoke(args, capture=False, timeout=15, *, stream_stdout=False):
     return subprocess.run(args, env=ENV, text=True, timeout=timeout,
                           stdout=subprocess.PIPE if capture and not stream_stdout else None,
@@ -1162,6 +1353,7 @@ def run(state, code):
         return 1
     os.close(descriptor)
     payload = None
+    combined_outcome = {}
     started = False
     migration_started = False
     try:
@@ -1174,7 +1366,7 @@ def run(state, code):
         if current != plan:
             raise ValueError(plan_change(plan, current))
         operation = plan.get("operation")
-        if plan["kind"] == "managed" and operation not in {"inspect-recovery", "inspect-storage", "inspect-cloud", "portable-inspect", "portable-export"}:
+        if plan["kind"] == "managed" and operation not in {"inspect-recovery", "inspect-storage", "inspect-cloud", "portable-inspect", "portable-export", COMBINED_BACKUP}:
             (state / "managed-post-purge.json").unlink(missing_ok=True)
         if plan["kind"] == "managed" and operation in UNINSTALL_OPERATIONS:
             (state / "managed-reuse.json").unlink(missing_ok=True)
@@ -1231,6 +1423,11 @@ def run(state, code):
             elif operation == "portable-export":
                 path = Path(input("New private ZIP destination (absolute path): "))
                 process = export_portable([SUDO, "-n", "--", *action], path)
+            elif operation == COMBINED_BACKUP:
+                selected = input("New private ZIP destination (absolute path, Enter cancels): ")
+                if not selected:
+                    raise ValueError("Backup destination selection cancelled before any work stopped.")
+                process = create_export_portable([SUDO, "-n", "--", *action], Path(selected), combined_outcome)
             else:
                 process = invoke([SUDO, "-n", "--", *action],
                                  capture=not stream_install and not interactive and operation != "portable-recover",
@@ -1322,6 +1519,9 @@ def run(state, code):
                 result["portable"] = {key: receipt[key] for key in ("id", "name", "size", "digest")}
             if operation == "portable-export":
                 result["portable"] = {"id": plan["backup"], "exported": True, **json.loads(process.stdout)}
+            if operation == COMBINED_BACKUP:
+                result["portable"] = {**combined_outcome["receipt"], "exported": True}
+                message = "Protected backup saved and the private ZIP copy verified."
             if operation in {"portable-create", "portable-export"}:
                 message = ("Portable ZIP verified. Inspect storage to review it." if operation == "portable-create"
                            else "The private ZIP copy was verified. The managed original remains available.")
@@ -1484,7 +1684,7 @@ def run(state, code):
         result["message"] = "Administrator operation interrupted. Rescan before retrying and keep the terminal open until completion."
     except subprocess.TimeoutExpired:
         result["message"] = "Administrator operation timed out. Check Activity and rescan before repeating any steps."
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, EOFError):
         pass
     finally:
         if migration_started and result["status"] != "verified":
@@ -1511,6 +1711,8 @@ def run(state, code):
             cleared = invoke([SUDO, "-k"], capture=True).returncode == 0
         except (OSError, subprocess.SubprocessError):
             cleared = False
+        if combined_outcome.get("started") and (result["status"] != "verified" or not cleared):
+            result["message"] = combined_backup_failure(combined_outcome)
         if not cleared:
             result["status"] = "failed"
             result["message"] += " Could not invalidate the sudo ticket. Run sudo -k in Ubuntu before retrying."

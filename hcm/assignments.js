@@ -162,8 +162,8 @@ function createAssignmentEditor() {
     const options = { current, note: desc("The service pauses. Both gateways will be stopped. Enter any token only in the private terminal.") };
     if (ui.exit) {
       const apply = current() && Object.keys(draftRoles).length
-        ? managed("Apply", "assign-servers", { reference: ref, assignments: { ...draftRoles } }, options, "hc-primary")
-        : '<button class="hc-btn hc-primary" disabled>Apply</button>';
+        ? managed("Review assignments", "assign-servers", { reference: ref, assignments: { ...draftRoles } }, options, "hc-primary")
+        : '<button class="hc-btn hc-primary" disabled>Review assignments</button>';
       return html + button("Rescan servers", () => { snapshot = undefined; sequence++; return refresh(); }, "scan") +
         startup(ui) + (advice ? desc(advice) : "") + ui.footer(apply);
     }
@@ -181,5 +181,6 @@ function createAssignmentEditor() {
       snapshot = undefined;
     }
   }
-  return { render, applied, reset() { previous = []; advice = ""; draftRoles = {}; snapshot = undefined; sequence++; } };
+  return { render, applied, hasDraft: () => Object.keys(draftRoles).length > 0,
+    reset() { previous = []; advice = ""; draftRoles = {}; snapshot = undefined; sequence++; } };
 }

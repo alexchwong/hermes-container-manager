@@ -1,4 +1,5 @@
 """CI tests of the real filesystem exchanges and maintenance review binding."""
+from contextlib import ExitStack, nullcontext
 import errno
 import hashlib
 import io
@@ -8,12 +9,138 @@ from pathlib import Path
 import secrets
 import shutil
 import tempfile
+import time
 import unittest
 import zipfile
 from unittest.mock import Mock, call, patch
 
 from hcm import managed_backup, managed_guard, managed_runtime, managed_service, protected_engine
 from hcm.privilege import current_plan, managed_plan
+
+
+class CombinedBackupTest(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(directory)
+        self.marker = self.root / "retained.json"
+        self.unit = self.root / "managed.service"
+        self.output = io.TextIOWrapper(io.BytesIO())
+        self.addCleanup(self.output.close)
+        self.events = []
+        self.record = {"id": "a" * 32, "name": "portable.zip", "size": 3, "digest": "b" * 64}
+        self.review = {"reference": "c" * 64, "running": ["cloud"]}
+        self.observed = {role: {"State": {"Running": role == "cloud", "Paused": False}}
+                         for role in managed_runtime.ROLES}
+        self.active = {"role": "cloud", "workers": 0, "approval": ("cloud", 10, "now"), "digest": "d" * 64}
+        self.binding = managed_service.backup_stop_impact(self.review, self.observed, self.active)["binding"]
+        runtime = Mock()
+        runtime.role.side_effect = lambda role, image: self.observed[role]
+        runtime.volume.return_value = self.root
+        runtime.stores.return_value = nullcontext({})
+        guard = Mock(blocked=False, expected={"files": {}, "image": "image"}, files=[])
+        stack = self.enterContext(ExitStack())
+        for name, replacement in dict(STATE=self.root, RETAINED=self.marker, UNIT_PATH=self.unit).items():
+            stack.enter_context(patch.object(managed_service, name, replacement))
+        self.review_private = stack.enter_context(patch.object(managed_service, "review_portable", return_value=True))
+        self.verify_kept = stack.enter_context(patch.object(managed_service, "verify_kept"))
+        self.session = stack.enter_context(patch.object(managed_service, "assignment_session", side_effect=lambda *_: self.active))
+        self.start = stack.enter_context(patch.object(managed_service, "start_after_review", side_effect=lambda: self.events.append("start")))
+        self.quiesce = stack.enter_context(patch.object(managed_service, "quiesce", side_effect=lambda _: self.events.append("stop")))
+        self.create = stack.enter_context(patch.object(managed_backup, "create_portable", side_effect=self.create_backup))
+        self.checked = stack.enter_context(patch.object(managed_backup, "checked_portable", side_effect=self.checked_archive))
+        stack.enter_context(patch("sys.stdout", self.output))
+        stack.enter_context(patch.object(managed_runtime, "verify_daemon", return_value=self.root))
+        stack.enter_context(patch.object(managed_guard, "Guard", return_value=guard))
+        stack.enter_context(patch.object(managed_guard, "inventory", return_value=guard.expected))
+        for name, options in dict(
+                state_lock=dict(side_effect=nullcontext), owner_runtime=dict(return_value=({"owner": 1000}, runtime)),
+                pending_maintenance=dict(return_value=False), archive_binding=dict(return_value={"binding": "install"}),
+                installed_payload_matches=dict(return_value=True), removal_review=dict(side_effect=lambda _: (self.review, {})),
+                retention_record=dict(return_value={"mode": "keep", "phase": "kept"}), no_volume_writers={},
+                quiet_volumes={}, home_roots=dict(return_value={}), discard_sockets={}, held_controls=dict(return_value=None),
+        ).items():
+            stack.enter_context(patch.object(managed_service, name, **options))
+
+    def create_backup(self, state, binding, roots, profiles, stores, records, approve, held):
+        if not approve(self.record, {}):
+            raise managed_backup.rejected("cancelled or changed")
+        self.events.append("saved")
+        return dict(self.record)
+
+    def checked_archive(self, state, identifier, binding):
+        self.assertEqual(identifier, self.record["id"])
+        self.assertEqual(binding, {"binding": "install"})
+        self.events.append("verified")
+        return nullcontext((io.BytesIO(b"ZIP"), self.record, {}, {}))
+
+    def run_backup(self, retained=False):
+        return managed_service.portable_backup(combined=True, stop_reviewed=True,
+                                               reference=None if retained else "c" * 64,
+                                               stop_binding=None if retained else self.binding,
+                                               review_until=int(time.monotonic()) + 600)
+
+    def test_stop_evidence_is_revalidated_before_any_effect(self):
+        for change in ("reference", "paused", "running", "session", "workers", "lost-zero"):
+            with self.subTest(change=change):
+                with patch.dict(self.review), patch.dict(self.active), patch.dict(self.observed["cloud"]["State"]):
+                    if change == "reference":
+                        self.review["reference"] = "e" * 64
+                    elif change == "paused":
+                        self.observed["cloud"]["State"]["Paused"] = True
+                    elif change == "running":
+                        self.observed["cloud"]["State"]["Running"] = False
+                    elif change == "session":
+                        self.active["approval"] = ("cloud", 99, "later")
+                    elif change == "workers":
+                        self.active["workers"] = 1
+                    else:
+                        self.session.side_effect = PermissionError("count unavailable")
+                    with self.assertRaises((PermissionError, protected_engine.EngineRefused)):
+                        self.run_backup()
+                self.quiesce.assert_not_called()
+                self.create.assert_not_called()
+                self.start.assert_not_called()
+
+    def test_installed_send_starts_after_service_restart(self):
+        self.run_backup()
+        self.assertEqual(self.events, ["stop", "saved", "start", "verified"])
+        self.output.flush()
+        receipt, digest, data = self.output.buffer.getvalue().split(b"\n", 2)
+        self.assertEqual((json.loads(receipt), digest.decode(), data), (self.record, self.record["digest"], b"ZIP"))
+        self.assertEqual(self.review_private.call_args.args[2], "Save backup and export full copy")
+
+    def test_restart_failure_sends_receipt_only(self):
+        self.start.side_effect = OSError("service start failed")
+        with self.assertRaises(OSError):
+            self.run_backup()
+        self.checked.assert_not_called()
+        self.assertEqual(json.loads(self.output.buffer.getvalue()), self.record)
+
+    def test_retained_success_and_cancellation_start_no_service(self):
+        self.marker.touch()
+        self.review_private.return_value = False
+        with self.assertRaises(managed_backup.BackupRejected):
+            self.run_backup(retained=True)
+        self.assertFalse(self.output.buffer.getvalue())
+        self.review_private.return_value = True
+        self.run_backup(retained=True)
+        self.assertEqual(self.events, ["saved", "verified"])
+        self.assertEqual(self.verify_kept.call_count, 2)
+        self.quiesce.assert_not_called()
+        self.start.assert_not_called()
+
+    def test_unverified_retained_state_and_installed_drift_refuse(self):
+        self.marker.touch()
+        self.verify_kept.side_effect = PermissionError("retained evidence changed")
+        with self.assertRaises(PermissionError):
+            self.run_backup(retained=True)
+        self.unit.touch()
+        with self.assertRaises(protected_engine.EngineRefused):
+            self.run_backup(retained=True)
+        self.verify_kept.assert_called_once()
+        self.create.assert_not_called()
+        self.quiesce.assert_not_called()
+        self.start.assert_not_called()
 
 
 class PrivateConfirmationTest(unittest.TestCase):

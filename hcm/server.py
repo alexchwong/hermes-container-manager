@@ -24,12 +24,12 @@ from hcm import managed_files
 from hcm import maintenance, models, profile_management, services, ssh_setup, vendor
 from hcm.cloud_boundary import NFT
 from hcm.discovery import asset, diagnostic_report, discover, pending_operations, windows_status, wsl_hardening
-from hcm.privilege import DOCKER_REMOVAL_RETIRED, agent_sandbox_plan, code_for, current_plan, docker_plan, legacy_gateway_plan, managed_plan, plan_change, prerequisite_plan, ssh_plan, ssh_remove_plan, write_record, wsl_plan, wsl_restore_plan
+from hcm.privilege import COMBINED_BACKUP, DOCKER_REMOVAL_RETIRED, agent_sandbox_plan, code_for, current_plan, docker_plan, legacy_gateway_plan, managed_plan, plan_change, prerequisite_plan, ssh_plan, ssh_remove_plan, write_record, wsl_plan, wsl_restore_plan
 from hcm.workspace import Workspace, private_directory
 
 
 LIFECYCLE = {"install", "remove-managed", "resume-removal", "reinstall", "inspect-recovery", "install-after-purge"}
-STORAGE_TERMINAL = {"inspect-storage", "portable-create", "portable-export", "delete-retained", "delete-all",
+STORAGE_TERMINAL = {"inspect-storage", "portable-create", COMBINED_BACKUP, "portable-export", "delete-retained", "delete-all",
                     "delete-backup", "delete-backups"}
 DELETE_CONFIRMATION_SECONDS = 120
 
@@ -618,6 +618,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if closed and result["status"] == "pending":
                 result.update(status="interrupted", message="Terminal closed before the result was verified. Some steps may have finished. Rescan and check Activity before retrying.")
+                if result.get("plan", {}).get("operation") == COMBINED_BACKUP:
+                    result["message"] = ("The backup or export may have finished. Check installation status and storage, "
+                                         "and inspect the selected destination privately before exporting again.")
             initial_steps = result.get("plan", {}).get("actions", [])
             self.reply(200, {"status": result["status"], "message": result.get("message", "Terminal is running."),
                              "completedCount": len(result.get("completed", [])),
@@ -1428,6 +1431,10 @@ class Handler(BaseHTTPRequestHandler):
                 if kind == "managed":
                     if request.get("operation") in {"inspect-storage", "inspect-cloud"} and set(request) != {"operation"}:
                         raise ValueError("Inspect without selecting a change.")
+                    if request.get("operation") == COMBINED_BACKUP and (
+                            set(request) not in ({"operation"}, {"operation", "reference"})
+                            or "reference" in request and not isinstance(request["reference"], str)):
+                        raise ValueError("Review the displayed installation. Choose a new ZIP path privately in the terminal.")
                     request = retention_request(request, self.server.popup)
                     if request.get("operation") in ("assign-servers", "windows-startup", "system-startup") and set(request) != {"operation", "reference", "assignments"}:
                         raise ValueError("Review only changed server assignments.")

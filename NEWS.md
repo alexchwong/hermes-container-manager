@@ -1,5 +1,9 @@
 # Development
 
+- Create and export a portable backup in one action, including from the retained-data screen.
+- Read-only checks, fresh setup, deletion and new restores start from their action buttons with private safeguards preserved.
+- Successful changes return to the affected screen. Desktop updates refresh the release offer.
+
 - Setup directs you to administrator review when state files remain without an owner record.
 - Reinstall Hermes stays selected when you return during the recovery check.
 

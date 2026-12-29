@@ -1695,7 +1695,28 @@ def held_controls():
     return held
 
 
-def portable_backup(identifier=None, *, stop_reviewed=False):
+def send_portable(source, digest):
+    sys.stdout.buffer.write((digest + "\n").encode())
+    shutil.copyfileobj(source, sys.stdout.buffer, 1024 * 1024)
+
+
+def backup_stop_impact(review, observed, active):
+    roles = []
+    for role in managed_runtime.ROLES:
+        state = observed[role]["State"]
+        row = dict(role=role, running=state["Running"], paused=state["Paused"])
+        if active and active["role"] == role:
+            row["workers"] = active["workers"]
+        roles.append(row)
+    running = [row["role"] for row in roles if row["running"]]
+    if (not review.get("reference") or set(running) != set(review["running"])
+            or running != ([active["role"]] if active else [])):
+        protected_engine.refuse("recovery-changed")
+    return {"roles": roles, "binding": managed_guard.reference([review["reference"], roles, active])}
+
+
+def portable_backup(identifier=None, *, stop_reviewed=False, combined=False, reference=None,
+                    stop_binding=None, review_until=0):
     with state_lock():
         config, runtime = owner_runtime()
         if pending_maintenance() or any(os.path.lexists(STATE / name) for name in ("incident.json", "pending-folder.json")):
@@ -1717,15 +1738,18 @@ def portable_backup(identifier=None, *, stop_reviewed=False):
                         digest = managed_backup.export_controls(source, manifest, private)
                         if managed_backup.file_digest(source.fileno()) != record["digest"]:
                             protected_engine.refuse("recovery-changed")
-                        sys.stdout.buffer.write((digest + "\n").encode())
-                        shutil.copyfileobj(private, sys.stdout.buffer, 1024 * 1024)
+                        send_portable(private, digest)
                     return
-                sys.stdout.buffer.write((record["digest"] + "\n").encode())
-                shutil.copyfileobj(source, sys.stdout.buffer, 1024 * 1024)
+                send_portable(source, record["digest"])
             return
+        retained_path = os.path.lexists(RETAINED)
+        if combined and (sys.stdout.isatty() or time.monotonic() >= review_until
+                         or retained_path != (reference is None)
+                         or retained_path and os.path.lexists(UNIT_PATH)):
+            protected_engine.refuse("recovery-changed")
         root = managed_runtime.verify_daemon(runtime.owner)
         guard = None
-        if os.path.lexists(RETAINED):
+        if retained_path:
             retained = retention_record()
             if retained.get("mode") == "keep" and retained["phase"] == "kept":
                 verify_kept(runtime, retained, root)
@@ -1739,13 +1763,22 @@ def portable_backup(identifier=None, *, stop_reviewed=False):
                 protected_engine.refuse("recovery-changed")
             if managed_guard.inventory(runtime, guard.files) != guard.expected:
                 protected_engine.refuse("recovery-changed")
-            review, _ = removal_review(guard)
-            if not stop_reviewed and not choose_private(
-                    "Managed sessions and the Library copier will stop. Gateways stay stopped.",
-                    ("Stop sessions and back up data",)):
-                raise PermissionError("Backup cancelled.")
-            if removal_review(guard)[0] != review:
-                protected_engine.refuse("recovery-changed")
+            if combined:
+                observed = {role: runtime.role(role, guard.expected["image"]) for role in managed_runtime.ROLES}
+                active = assignment_session(guard, observed)
+                current = removal_review(guard)[0]
+                impact = backup_stop_impact(current, observed, active)
+                if (reference != current["reference"] or stop_binding != impact["binding"]
+                        or time.monotonic() >= review_until):
+                    protected_engine.refuse("recovery-changed")
+            else:
+                review, _ = removal_review(guard)
+                if not stop_reviewed and not choose_private(
+                        "Managed sessions and the Library copier will stop. Gateways stay stopped.",
+                        ("Stop sessions and back up data",)):
+                    raise PermissionError("Backup cancelled.")
+                if removal_review(guard)[0] != review:
+                    protected_engine.refuse("recovery-changed")
             quiesce(guard)
         try:
             no_volume_writers()
@@ -1762,7 +1795,14 @@ def portable_backup(identifier=None, *, stop_reviewed=False):
             before = (runtime.volume_inventory(root), assignment_fingerprint())
 
             def approve(record, disclosure):
-                if not review_portable(record, disclosure, "Save portable backup"):
+                if combined:
+                    approved = review_portable(
+                        record, disclosure, "Save backup and export full copy",
+                        heading="Write a full unencrypted copy to the chosen owner file. The protected original stays. "
+                                "Keep inactive hooks and plugins outside Hermes.")
+                else:
+                    approved = review_portable(record, disclosure, "Save portable backup")
+                if not approved:
                     return False
                 no_volume_writers()
                 quiet_volumes(root, managed_runtime.VOLUMES)
@@ -1776,6 +1816,11 @@ def portable_backup(identifier=None, *, stop_reviewed=False):
             if guard:
                 guard.check()
                 start_after_review()
+        if combined:
+            with managed_backup.checked_portable(STATE, record["id"], binding) as (source, saved, _, __):
+                if (saved["digest"], saved["size"]) != (record["digest"], record["size"]):
+                    protected_engine.refuse("recovery-changed")
+                send_portable(source, saved["digest"])
 
 
 DELETE_TARGETS = {"delete-backup": "Selected backup", "delete-backups": "All protected backups",
@@ -7348,16 +7393,21 @@ def serve():
             evidence["folderRecovery"] = folder_issue
         binding = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None
         evidence["modelReference"] = model_reference(guard.expected, binding)
+        active = None
+        try:
+            active = assignment_session(guard, observed)
+            session_verified = True
+        except (OSError, RuntimeError, ValueError, KeyError):
+            session_verified = False
         if not binding or not binding.get("enabled") or binding.get("version") == 2:
             evidence["serverMode"] = server_mode(binding, runtime.owner)
             if binding != prior or model.helper.code is not pairing:
                 raise PermissionError("Server assignments or pairing changed. Refresh Agents.")
-            try:
-                active = assignment_session(guard, observed)
+            if session_verified:
                 evidence["serverReview"] = assignment_reference(guard.expected, binding, runtime.owner, candidates, active)
                 if active:
                     evidence["serverStop"] = {"role": active["role"], "workers": active["workers"]}
-            except (OSError, RuntimeError, ValueError, KeyError):
+            else:
                 evidence["serverReview"] = None
             evidence.update(model.assignment_status(rows, binding or {}))
         if binding and binding["enabled"]:
@@ -7367,6 +7417,11 @@ def serve():
         evidence["updateCleanup"] = os.path.lexists(STATE / CLEANUP)
         evidence["updateVerification"] = unverified()
         evidence["uninstall"] = public_removal_review(guard)
+        if session_verified:
+            try:
+                evidence["backupStop"] = backup_stop_impact(evidence["uninstall"], observed, active)
+            except protected_engine.EngineRefused:
+                pass
         try:
             evidence["migrationImage"] = managed_runtime.platform_image()
         except managed_runtime.RuntimeRefused:
@@ -7563,7 +7618,7 @@ def main():
                                               "restore", "migrate-storage", "migrate-image", "review-recovery", "recover-transaction", "rollback",
                                               "remove-managed", "resume-removal", "reinstall", "install-after-purge", "repair-service",
                                               *DELETE_TARGETS, "portable-handoff", "portable-inspect", "portable-restore", "portable-recover",
-                                              "portable-create", "portable-export", "inspect-cloud", "inspect-storage", "inspect-recovery", "recover-update", "uninstall-update",
+                                              "portable-create", "portable-create-export", "portable-export", "inspect-cloud", "inspect-storage", "inspect-recovery", "recover-update", "uninstall-update",
                                               *CLOUD_WRITES, *CLOUD_SERVERS, "cloud-settings-recover", "assign-servers", "windows-startup", "system-startup", "model-stop", "recover-writer", "cloud-provider", "cloud-provider-online", "helper-pair", "helper-unpair"))
     parser.add_argument("owner_state", nargs="?", type=Path)
     parser.add_argument("--state-fd", type=int)
@@ -7578,6 +7633,7 @@ def main():
     parser.add_argument("--digest")
     parser.add_argument("--backup")
     parser.add_argument("--stop-reviewed", action="store_true")
+    parser.add_argument("--stop-binding")
     parser.add_argument("--image")
     parser.add_argument("--assignments")
     parser.add_argument("--review-until", type=int, default=0)
@@ -7616,6 +7672,12 @@ def main():
             restore_input(args.owner_state, sys.stdin.buffer, info.st_size, inspect_only=args.operation == "portable-inspect")
         elif args.operation == "portable-create" and args.owner_state is None and args.backup is None:
             portable_backup(stop_reviewed=args.stop_reviewed)
+        elif (args.operation == "portable-create-export" and args.owner_state is None and args.backup is None
+              and (args.reference is None and args.stop_binding is None
+                   or all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                          for value in (args.reference, args.stop_binding)))):
+            portable_backup(stop_reviewed=True, combined=True, reference=args.reference,
+                            stop_binding=args.stop_binding, review_until=args.review_until)
         elif args.operation == "portable-export" and args.owner_state is None and args.backup:
             portable_backup(args.backup)
         elif args.operation == "inspect-cloud" and args.owner_state is None:

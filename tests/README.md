@@ -208,6 +208,7 @@ key, terminal response, server file path or login material in scripts, arguments
 | `inspect-recovery`, `inspect-storage` | Compare protected state, locations and totals. Unknown or incomplete items require inspection. |
 | `remove-managed`, `reinstall` | Supply the current reference and explicit `removalMode="keep"` or `choice="reuse"`. For backups-only use fresh or a verified legacy ZIP ID. |
 | `portable-create`, `portable-export` | For creation, choose every path or the grouped summary in the private terminal, then select **Save portable backup**. For export choose the full ZIP or inactive hooks and plugins only. Export by backup ID to a new owner file. Compare the digest and size. |
+| `portable-create-export` | Review the roles and worker count before starting. Use `uninstall.reference` for installed data and supply only the operation for retained data. Enter the password once, choose a new owner ZIP path and approve **Save backup and export full copy**. Compare the exported bytes and the protected ZIP. A folder that fails preflight leaves work running. |
 | `portable-inspect`, `portable-restore`, `portable-recover` | Choose a managed backup ID or select the external file in the private terminal. Verify both roles stay stopped, schedules are paused, hooks and plugins stay inactive, skills and scripts are restored and old sign-in fails. |
 | `delete-backup`, `delete-backups`, `delete-retained`, `delete-all` | Supply a backup ID only for one item. Inspect the entire list in the terminal. Cancel first. Compare all survivors after approval. |
 | `cloud-add-openrouter`, `cloud-select-default` | Use the Cloud provider reference and exact profile. Only the first operation contacts OpenRouter for key verification. Use an authorised disposable key outside CI. Check the staged switch only between registered custom choices. Use Hermes Desktop to add providers B and C, select each and return to A. |
@@ -215,7 +216,7 @@ key, terminal response, server file path or login material in scripts, arguments
 
 The long installed files, restore-reinstall and deletion-recovery jobs exercise keep and reuse, portable restore,
 legacy survivor recovery and deletion with disposable data. Restore-reinstall checks the private
-controls export, grouped exclusions, interruption before and after staging, the first approved
+controls export, grouped exclusions, combined backup and restore, interruption before and after staging, the first approved
 launch of each gateway and the scheduler's positive control. Recovery holds an authenticated
 download open during Stop and probes unverified loopback claims from another account. Desktop
 uses the official app and a confined client for authenticated provider requests. The provider

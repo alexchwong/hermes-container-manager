@@ -107,6 +107,7 @@ MANAGED_OPERATION_LABEL = {
     "windows-startup": "Windows sign-in", "system-startup": "System startup",
     "cloud-approve-servers": "Approve private servers", "cloud-withdraw-servers": "Withdraw private servers",
     "portable-restore": "Restore portable backup", "portable-create": "Create portable backup",
+    "portable-create-export": "Create and export backup",
     "inspect-storage": "Check storage", "inspect-cloud": "Check Cloud providers",
     "inspect-recovery": "Check recovery records", "recover-update": "Restore previous service version",
     "uninstall-update": "Uninstall after a cancelled update",

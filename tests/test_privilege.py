@@ -1,8 +1,18 @@
+from contextlib import ExitStack
+import hashlib
+import json
 import os
+from pathlib import Path
+import stat
+import select
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import mock_open, patch
 from subprocess import CompletedProcess
 
+from hcm import privilege
 from hcm.privilege import DEFAULTS, SUDO, supported_listing, verify_policy
 
 
@@ -15,6 +25,187 @@ def listing(owner="operator"):
 
 def result(status=0, stdout="", stderr=""):
     return CompletedProcess([], status, stdout, stderr)
+
+
+@unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
+class CombinedBackupTest(unittest.TestCase):
+    data = b"approved backup bytes"
+    identifier = "a" * 32
+    receipt = {"id": identifier, "name": f"portable-20261229T120000Z-{identifier}.zip",
+               "size": len(data), "digest": hashlib.sha256(data).hexdigest()}
+    stream = json.dumps(receipt).encode() + b"\n" + receipt["digest"].encode() + b"\n"
+
+    def launch(self, root, destination, stream, *, child_setup="", ticket=0, injections=()):
+        plan = {**privilege.with_sudo([[sys.executable, "-c", "pass"]], "Test"),
+                "kind": "managed", "operation": privilege.COMBINED_BACKUP}
+        code = privilege.code_for(plan)
+        record = root / f"privilege-{code}.json"
+        privilege.write_record(record, {"status": "pending", "plan": plan})
+        popen = subprocess.Popen
+
+        def start(command, **kwargs):
+            self.assertEqual(command[:3], [SUDO, "-n", "--"])
+            self.assertNotIn(str(destination), command)
+            return popen([sys.executable, "-c", f"import os\n{child_setup}\nos.write(1, {stream!r})"], **kwargs)
+
+        with ExitStack() as stack:
+            for boundary in (patch.object(privilege, "open", mock_open(), create=True), patch("sys.stdin.isatty", return_value=True),
+                             patch("sys.stdout.isatty", return_value=True), patch("signal.signal"), patch("builtins.print"),
+                             patch.object(privilege, "current_plan", return_value=plan),
+                             patch.object(privilege, "invoke", return_value=result(ticket)),
+                             patch("builtins.input", side_effect=[str(destination), ""]), *injections):
+                stack.enter_context(boundary)
+            auth = stack.enter_context(patch.object(privilege, "verify_policy"))
+            child = stack.enter_context(patch.object(privilege.subprocess, "Popen", side_effect=start))
+            privilege.run(root, code)
+            self.assertEqual(privilege.run(root, code), 1)
+            auth.assert_called_once_with(plan)
+        saved = json.loads(record.read_text())
+        self.assertNotIn(str(destination), record.read_text())
+        self.assertFalse(any(path.name.startswith((".hcm-", ".partial-")) for path in root.iterdir()))
+        return saved, child.call_count
+
+    def test_combined_owner_publication_and_no_overwrite(self):
+        for competing in (False, True):
+            with self.subTest(competing=competing), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / "private.zip"
+                setup = f"open({str(path)!r}, 'wb').write(b'competing')" if competing else ""
+                saved, starts = self.launch(root, path, self.stream + self.data, child_setup=setup)
+                self.assertEqual(starts, 1)
+                self.assertEqual(saved["status"], "failed" if competing else "verified")
+                self.assertEqual(path.read_bytes(), b"competing" if competing else self.data)
+                if competing:
+                    self.assertIn("did not publish a copy", saved["message"])
+                else:
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                    self.assertEqual(saved["portable"], {**self.receipt, "exported": True})
+
+    def test_rejected_destination_starts_no_child(self):
+        for scenario in ("relative", "suffix", "link", "existing", "length", "lookup", "no-publication"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / "private.zip"
+                injections = ()
+                if scenario == "relative":
+                    path = Path("relative.zip")
+                elif scenario == "suffix":
+                    path = path.with_suffix(".tar")
+                elif scenario == "link":
+                    (root / "link").symlink_to(root, target_is_directory=True)
+                    path = root / "link" / path.name
+                elif scenario == "existing":
+                    path.write_bytes(b"existing")
+                elif scenario == "length":
+                    path = root / ("é" * 128 + ".zip")
+                elif scenario == "lookup":
+                    original = os.stat
+
+                    def unavailable(name, *args, **kwargs):
+                        if name == path.name and kwargs.get("dir_fd") is not None:
+                            raise PermissionError("synthetic lookup refusal")
+                        return original(name, *args, **kwargs)
+
+                    injections = (patch.object(privilege.os, "stat", side_effect=unavailable),)
+                elif scenario == "no-publication":
+                    injections = (patch.object(privilege, "publish_owner_zip", side_effect=OSError),)
+                saved, starts = self.launch(root, path, self.stream + self.data, injections=injections)
+                self.assertEqual((saved["status"], starts), ("failed", 0))
+                if scenario in ("no-publication", "lookup"):
+                    self.assertIn("Linux filesystem", saved["message"])
+                    self.assertIn("unencrypted", saved["message"])
+                if scenario == "existing":
+                    self.assertEqual(path.read_bytes(), b"existing")
+                elif scenario != "length":
+                    self.assertFalse(path.exists())
+
+    def test_stream_failures_leave_no_copy(self):
+        for stream, saved_receipt in ((b"", False), (b"instrumentation\n" + self.stream, False),
+                                      (self.stream + self.data[:-1], True), (self.stream + self.data + b"?", True),
+                                      (self.stream[:-65] + b"f" * 64 + b"\n" + self.data, True),
+                                      (self.stream + b"?" + self.data[1:], True)):
+            with self.subTest(stream=stream), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / "private.zip"
+                saved, starts = self.launch(root, path, stream)
+                self.assertEqual((saved["status"], starts), ("failed", 1))
+                self.assertFalse(path.exists())
+                self.assertEqual(self.receipt["name"] in saved["message"], saved_receipt)
+                self.assertIn("Check installation status", saved["message"])
+
+    def test_late_failure_preserves_published_copy(self):
+        for directory_sync in (False, True):
+            with self.subTest(directory_sync=directory_sync), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / "private.zip"
+                original = os.fsync
+
+                def sync(fd):
+                    if directory_sync and stat.S_ISDIR(os.fstat(fd).st_mode):
+                        raise OSError("synthetic failure")
+                    original(fd)
+
+                saved, starts = self.launch(root, path, self.stream + self.data, ticket=int(not directory_sync),
+                                            injections=(patch.object(privilege.os, "fsync", side_effect=sync),))
+                self.assertEqual((saved["status"], starts), ("failed", 1))
+                self.assertEqual(path.read_bytes(), self.data)
+                self.assertIn("persistence is unverified" if directory_sync else "sudo -k", saved["message"])
+                self.assertIn(self.receipt["name"], saved["message"])
+
+    def test_force_killing_launcher_leaves_no_named_partial(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "private.zip"
+            script = """import sys
+from pathlib import Path
+from hcm.privilege import create_export_portable
+create_export_portable([sys.executable, '-c', sys.argv[2]], Path(sys.argv[1]), {})
+"""
+            child = (f"import os, time\nos.write(1, {(self.stream + self.data[:1])!r})\n"
+                     "print('Transfer started', file=__import__('sys').stderr, flush=True)\n"
+                     "time.sleep(1)\nos.write(1, b'next')")
+            with subprocess.Popen([sys.executable, "-c", script, str(path), child], stderr=subprocess.PIPE) as launcher:
+                try:
+                    self.assertTrue(select.select([launcher.stderr], [], [], 10)[0])
+                    self.assertEqual(launcher.stderr.readline(), b"Transfer started\n")
+                finally:
+                    launcher.kill()
+                    launcher.communicate(timeout=10)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_capacity_and_timeout_after_receipt_leave_no_copy(self):
+        import errno
+
+        for scenario in ("capacity", "timeout"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                fsync = os.fsync
+                parse_receipt = privilege.backup_receipt
+                wait = select.select
+                received = False
+
+                def receipt(line):
+                    nonlocal received
+                    response = parse_receipt(line)
+                    received = True
+                    return response
+
+                def fail_sync(fd):
+                    if scenario == "capacity" and os.fstat(fd).st_nlink == 0:
+                        raise OSError(errno.ENOSPC, "fixture full")
+                    fsync(fd)
+
+                def wait_for_output(*args):
+                    return ([], [], []) if received and scenario == "timeout" else wait(*args)
+
+                root = Path(directory)
+                path = root / "private.zip"
+                saved, starts = self.launch(root, path, self.stream + self.data, injections=(
+                    patch.object(privilege, "backup_receipt", side_effect=receipt),
+                    patch.object(privilege.os, "fsync", side_effect=fail_sync),
+                    patch.object(privilege.select, "select", side_effect=wait_for_output),
+                ))
+                self.assertEqual((saved["status"], starts), ("failed", 1))
+                self.assertIn(self.receipt["name"], saved["message"])
+                self.assertFalse(path.exists())
 
 
 class PrivilegeTest(unittest.TestCase):

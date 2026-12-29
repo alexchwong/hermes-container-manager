@@ -988,9 +988,26 @@ class Lifecycle:
             for role in ("cloud", "local"):
                 assert not (self.home(role) / "ran-imported").exists()
             self.approve_private(["delete-backup", "--backup", item["id"]], ["DELETE"])
-            self.approve_private(["portable-create"], ["STOP", "CREATE"])
+            review = self.status()
+            with tempfile.TemporaryFile() as transfer:
+                self.approve_private(["portable-create-export", "--reference", review["uninstall"]["reference"],
+                                      "--stop-binding", review["backupStop"]["binding"],
+                                      "--review-until", int(time.monotonic()) + 600], ["CREATE"], output=transfer)
+                transfer.seek(0)
+                exported = json.loads(transfer.readline())
+                digest = transfer.readline().strip().decode()
+                assert digest == exported["digest"]
+                position = transfer.tell()
+                assert transfer.seek(0, 2) - position == exported["size"]
+                transfer.seek(position)
+                assert hashlib.file_digest(transfer, "sha256").hexdigest() == digest
+            assert self.active() and not any(row["running"] for row in self.status()["environments"])
             repeated, = self.records()["portable"]
-            second, _ = self.backup.portable_record(PROTECTED, repeated["id"])
+            assert repeated["id"] == exported["id"]
+            second, receipt = self.backup.portable_record(PROTECTED, repeated["id"])
+            assert all(receipt[key] == exported[key] for key in ("id", "name", "size", "digest"))
+            with second.open("rb") as saved:
+                assert hashlib.file_digest(saved, "sha256").hexdigest() == digest
             self.approve_private(["portable-restore", self.state], ["RESTORE"], second)
             for role in ("cloud", "local"):
                 assert not (self.home(role) / "ran-imported").exists()

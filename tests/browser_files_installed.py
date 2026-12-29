@@ -351,7 +351,7 @@ if __name__ == "__main__":
                     page.get_by_text("Recovery options", exact=True).click()
                     page.route("**/api/managed/apply", lambda route: route.abort())
                     with page.expect_request("**/api/managed/apply") as apply, page.expect_response("**/api/managed/plan") as response:
-                        page.get_by_role("button", name="Check recovery as administrator", exact=True).first.click()
+                        page.get_by_role("button", name="Check installation status", exact=True).first.click()
                     assert response.value.ok and response.value.json()["operation"] == "inspect-recovery"
                     assert apply.value.post_data_json == {"code": response.value.json()["code"]}
                     print("PASS interrupted setup requested protected inspection; execution intercepted")
