@@ -23,6 +23,8 @@ class Selection(unittest.TestCase):
                 result = json.loads(ci.output(ids))
                 group, _, part = job.partition(":")
                 expected = ["writer-recovery", "cloud-recovery", "model-routing", "server-moves", "cloud-routing", "assignment-recovery"] if part == "recovery" else [part or job]
+                if part == "upgrade-maintenance":
+                    expected = ["service-maintenance", "lifecycle-switch"]
                 if job == "installed-wsl:recovery":
                     expected.extend(["windows-relay", "windows-servers"])
                 if job == "installed-wsl:files":
@@ -41,6 +43,15 @@ class Selection(unittest.TestCase):
             for part in ("writer-recovery", "cloud-recovery", "model-routing", "server-moves", "cloud-routing", "assignment-recovery"):
                 with self.assertRaises(ValueError):
                     ci.parse(f"Title\n\nHCM-Long: {host}:{part},{host}:recovery\n".encode())
+
+    def test_combined_qualification_runs_the_two_upgrade_starts_once_per_host(self):
+        for host in ("installed-wsl", "installed-ubuntu"):
+            for parts in (("upgrade-maintenance", "lifecycle-switch"),
+                          ("lifecycle-switch", "upgrade-maintenance", "service-maintenance")):
+                selected = ",".join(host + ":" + part for part in (*parts, "desktop"))
+                ids = ci.parse(f"Title\n\nHCM-Long: {selected}\n".encode())
+                self.assertCountEqual(json.loads(ci.output(ids))[host],
+                                      ["service-maintenance", "lifecycle-switch", "desktop"])
 
     def test_reserved(self):
         for invalid in ("HCM-Long: installed-ubuntu:windows-startup",
@@ -175,10 +186,12 @@ class Selection(unittest.TestCase):
         self.assertTrue(app["supersede"]["concurrency"]["cancel-in-progress"])
         self.assertFalse(selected["concurrency"]["cancel-in-progress"])
         for job in ("installed-ubuntu", "installed-wsl"):
-            step, = [step for step in graph[job]["steps"] if "part" in step.get("with", {})]
-            self.assertEqual(step["with"]["part"], "${{ matrix.part }}")
+            steps = {step.get("id"): step for step in graph[job]["steps"]}
+            action = "wsl-installed" if job == "installed-wsl" else "ubuntu-installed"
+            self.assertEqual(steps[action]["with"]["part"], "${{ matrix.part }}")
             self.assertFalse(graph[job]["strategy"]["fail-fast"])
         wsl = {step.get("id"): step for step in graph["installed-wsl"]["steps"]}
+        self.assertEqual(wsl["wsl-browser-setup"]["with"]["part"], "${{ matrix.part }}")
         for step in ("wsl-foundation", "wsl-relay"):
             self.assertEqual(wsl[step]["if"], "matrix.part == 'windows-relay'")
         for job in ci.PROVIDERS:

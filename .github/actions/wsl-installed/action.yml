@@ -20,7 +20,7 @@ runs:
         wsl.exe --distribution Ubuntu-24.04 --user root --cd /var/tmp/hcm-browser-source --exec env PYTHONPATH=. python3 tests/official_desktop_inputs.py --verify-linux /var/tmp/official.AppImage --metadata /var/tmp/official-desktop.json
     - name: Stage the approved compatibility baseline
       id: baseline
-      if: inputs.part == 'upgrade-maintenance'
+      if: inputs.part == 'service-maintenance'
       shell: pwsh
       run: |
         $PSNativeCommandUseErrorActionPreference = $true
@@ -36,7 +36,7 @@ runs:
       run: |
         $PSNativeCommandUseErrorActionPreference = $true
         $settings = @('HCM_TEST_DESKTOP_WSLG=1', 'HCM_BROWSER_PYTHON=/var/tmp/hcm-browser/bin/python')
-        if ('${{ inputs.part }}' -eq 'upgrade-maintenance') { $settings += @('HCM_TEST_COMPAT_SOURCE=/var/tmp/hcm-baseline', 'HCM_TEST_IMAGE_STORE=containerd') }
+        if ('${{ inputs.part }}' -eq 'service-maintenance') { $settings += @('HCM_TEST_COMPAT_SOURCE=/var/tmp/hcm-baseline', 'HCM_TEST_IMAGE_STORE=containerd') }
         if ('${{ inputs.part }}' -like 'lifecycle-*') { $settings += 'HCM_TEST_IMAGE_STORE=containerd' }
         if ('${{ inputs.part }}' -eq 'desktop') {
           $settings += @('HCM_TEST_OFFICIAL_DESKTOP=/var/tmp/official.AppImage', 'HCM_TEST_OFFICIAL_METADATA=/var/tmp/official-desktop.json')

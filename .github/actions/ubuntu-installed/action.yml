@@ -7,12 +7,14 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Install Chromium test dependencies
+    - name: Install system and selected browser dependencies
       id: dependencies
       shell: bash -e {0}
       run: |
         sudo apt-get update -qq
-        sudo apt-get install -y -qq apparmor nftables dbus-user-session bubblewrap xterm libatomic1 curl xvfb xauth xserver-xephyr xdotool imagemagick tesseract-ocr
+        sudo apt-get install -y -qq apparmor nftables dbus-user-session bubblewrap curl
+        if [[ '${{ inputs.part }}' == lifecycle-* ]]; then exit 0; fi
+        sudo apt-get install -y -qq xterm libatomic1 xvfb xauth xserver-xephyr xdotool imagemagick tesseract-ocr
         python3 -m venv "$RUNNER_TEMP/hcm-browser"
         "$RUNNER_TEMP/hcm-browser/bin/pip" install 'playwright==1.57.0'
         sudo "$RUNNER_TEMP/hcm-browser/bin/python" -m playwright install --with-deps chromium
@@ -30,7 +32,7 @@ runs:
         echo "HCM_TEST_OFFICIAL_METADATA=$RUNNER_TEMP/official-desktop.json" >> "$GITHUB_ENV"
     - name: Stage the approved compatibility baseline
       id: baseline
-      if: inputs.part == 'upgrade-maintenance'
+      if: inputs.part == 'service-maintenance'
       shell: bash -e {0}
       run: |
         baseline=a149b653ca734f23740b86af090bfa6c9d1b3308

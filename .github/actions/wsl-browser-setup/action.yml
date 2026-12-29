@@ -1,5 +1,9 @@
 name: WSL2 browser setup
 description: Run WSL2 browser setup checks on the disposable runner
+inputs:
+  part:
+    description: Selected installed part, if any
+    default: browser
 runs:
   using: composite
   steps:
@@ -15,13 +19,16 @@ runs:
           test "$(ps -p 1 -o comm=)" = systemd
           apt-get update
           systemctl mask ssh.service ssh.socket
-          apt-get install -y docker.io nftables dbus-user-session python3-venv bubblewrap xterm libatomic1 curl xvfb xauth libwayland-client0 openssh-server
+          apt-get install -y docker.io nftables dbus-user-session bubblewrap curl openssh-server
           systemctl start docker
-          python3 -m venv /var/tmp/hcm-browser
-          /var/tmp/hcm-browser/bin/pip install playwright==1.57.0
-          /var/tmp/hcm-browser/bin/python -m playwright install --with-deps chromium
+          if [[ "$2" != lifecycle-* ]]; then
+            apt-get install -y python3-venv xterm libatomic1 xvfb xauth libwayland-client0
+            python3 -m venv /var/tmp/hcm-browser
+            /var/tmp/hcm-browser/bin/pip install playwright==1.57.0
+            /var/tmp/hcm-browser/bin/python -m playwright install --with-deps chromium
+          fi
           src=/var/tmp/hcm-browser-source
           mkdir "$src"
           tar -xf "$1" -C "$src"
         '@
-        wsl.exe --distribution Ubuntu-24.04 --user root --exec bash -ec ($bootstrap.Replace("`r", "")) bash "$archive"
+        wsl.exe --distribution Ubuntu-24.04 --user root --exec bash -ec ($bootstrap.Replace("`r", "")) bash "$archive" '${{ inputs.part }}'

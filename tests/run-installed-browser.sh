@@ -21,10 +21,10 @@ after_reboot=false
 baseline_source=
 case $part in
     files|lifecycle-fresh|lifecycle-switch|recovery|writer-recovery|cloud-recovery|model-routing|server-moves|cloud-routing|assignment-recovery|windows-relay|restore-reinstall|deletion-recovery|failure-recovery|--install-only) ;;
-    upgrade-maintenance) baseline_source=${HCM_TEST_COMPAT_SOURCE:?Upgrade testing needs the older source} ;;
+    service-maintenance|upgrade-maintenance) baseline_source=${HCM_TEST_COMPAT_SOURCE:?Upgrade testing needs the older source} ;;
     desktop) : "${HCM_TEST_OFFICIAL_DESKTOP:?The desktop part needs the official package}" ;;
     --after-reboot) after_reboot=true ;;
-    *) echo "Choose files, lifecycle-fresh, lifecycle-switch, upgrade-maintenance, restore-reinstall, deletion-recovery, failure-recovery, desktop, recovery, writer-recovery, cloud-recovery, model-routing, server-moves, cloud-routing, assignment-recovery, windows-relay, --install-only or --after-reboot." >&2; exit 2 ;;
+    *) echo "Choose files, lifecycle-fresh, lifecycle-switch, upgrade-maintenance, service-maintenance, restore-reinstall, deletion-recovery, failure-recovery, desktop, recovery, writer-recovery, cloud-recovery, model-routing, server-moves, cloud-routing, assignment-recovery, windows-relay, --install-only or --after-reboot." >&2; exit 2 ;;
 esac
 owner=hcm-browser-owner
 unit=hermes-config-manager.service
@@ -106,7 +106,7 @@ else
         echo "This test requires a fresh service and a disposable owner." >&2
         exit 2
     fi
-    if { [ "$part" = upgrade-maintenance ] || [ "${part#lifecycle-}" != "$part" ]; } && [ -n "${HCM_TEST_IMAGE_STORE:-}" ]; then
+    if { [ -n "$baseline_source" ] || [ "${part#lifecycle-}" != "$part" ]; } && [ -n "${HCM_TEST_IMAGE_STORE:-}" ]; then
         case "$HCM_TEST_IMAGE_STORE" in
             classic|containerd) ;;
             *) echo "Choose classic or containerd for the disposable Docker store." >&2; exit 2 ;;
@@ -169,10 +169,10 @@ PY
     case $part in
         lifecycle-fresh|lifecycle-switch)
             begin_group "Observe installed $part"
-            "$browser_python" tests/installed_isolation.py --disposable "$owner" "$fixture/candidate" "$part"
+            python3 tests/installed_isolation.py --disposable "$owner" "$fixture/candidate" "$part"
             exit 0
             ;;
-        upgrade-maintenance) begin_group 'Install pinned older service' ;;
+        service-maintenance|upgrade-maintenance) begin_group 'Install pinned older service' ;;
         restore-reinstall|failure-recovery)
             begin_group 'Restore on a clean host and verify installation'
             "$browser_python" tests/installed_lifecycle.py --disposable "$owner" "$fixture/candidate" --clean
@@ -233,7 +233,7 @@ case $part in
         exit 0
         ;;
 esac
-if [ "$part" = upgrade-maintenance ]; then
+if [ -n "$baseline_source" ]; then
     begin_group 'Replace HCM and cancel the fresh service review'
     cp tests/installed_self_update.py tests/workflow_client.py "$fixture/"
     chmod 0644 "$fixture/installed_self_update.py" "$fixture/workflow_client.py" "$fixture/candidate.zip"
@@ -268,7 +268,7 @@ if [ "$part" = upgrade-maintenance ]; then
     begin_group 'Verify model connectivity after migration'
     model_route --check
     end_group
-    run_lifecycle --upgrade-maintenance
+    run_lifecycle "--$part"
     exit 0
 fi
 

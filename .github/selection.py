@@ -8,7 +8,9 @@ import sys
 
 REPOSITORY = "alexchwong/hermes-container-manager"
 BRANCH = "refs/heads/devel"
-PARTS = ("files", "lifecycle-fresh", "lifecycle-switch", "upgrade-maintenance", "restore-reinstall", "deletion-recovery", "desktop", "recovery")
+UPGRADE = ("service-maintenance", "lifecycle-switch")
+PARTS = ("files", "lifecycle-fresh", "upgrade-maintenance", *UPGRADE,
+         "restore-reinstall", "deletion-recovery", "desktop", "recovery")
 RECOVERY = ("writer-recovery", "cloud-recovery", "model-routing", "server-moves", "cloud-routing", "assignment-recovery")
 RECOVERY_PARTS = {"installed-ubuntu": RECOVERY, "installed-wsl": RECOVERY + ("windows-relay", "windows-servers")}
 MATRICES = {job: PARTS + parts for job, parts in RECOVERY_PARTS.items()}
@@ -70,11 +72,16 @@ def output(ids):
             group, _, part = name.partition(":")
             if group == job:
                 if part == "recovery":
-                    result[job].extend(RECOVERY_PARTS[job])
+                    parts = RECOVERY_PARTS[job]
+                elif part == "upgrade-maintenance":
+                    parts = UPGRADE
+                elif name == "installed-wsl:files":
+                    parts = (part, "windows-startup")
                 else:
-                    result[job].append(part)
-                    if name == "installed-wsl:files":
-                        result[job].append("windows-startup")
+                    parts = (part,)
+                for item in parts:
+                    if item not in result[job]:
+                        result[job].append(item)
     return json.dumps(result, separators=(",", ":"))
 
 

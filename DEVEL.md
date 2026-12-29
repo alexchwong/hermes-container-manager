@@ -8,6 +8,8 @@ Every user-facing error must either provide an actionable resolution, direct the
 
 Use Python 3.12 or later on supported Ubuntu. See the [test guide](tests/README.md) for automatic CI, manual diagnostics and local checks.
 
+Every test that fails because a timeout expired must log the timeout on failure. Identify the operation that timed out, the configured limit and the elapsed time. Keep the log free of credentials, private data and raw command output.
+
 Build a local candidate with `python3 tools/build-zip.py /tmp/hermes-config-manager.zip`. The archive uses an explicit file list and excludes private inputs.
 
 ## Candidate and release

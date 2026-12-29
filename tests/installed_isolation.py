@@ -1,5 +1,6 @@
 """Observe the extracted installation independently on a fresh, disposable systemd host."""
 import argparse
+import http.client
 import io
 import json
 import os
@@ -168,6 +169,24 @@ def start_peer():
     configure("route", "add", PUBLIC + "/32", "via", PRIVATE)
     return subprocess.Popen(["ip", "netns", "exec", "qualification", PYTHON, "-I", "-c", PEER],
                             text=True, stdout=subprocess.PIPE)
+
+
+class ReleaseResponse(http.client.HTTPResponse):
+    """Distinguish HTTP refusals from oversized release data without recording bodies."""
+
+    def begin(self):
+        super().begin()
+        if self.status != 200:
+            remaining = self.getheader("X-RateLimit-Remaining", "")
+            print("Release HTTP", self.status, "quota remaining",
+                  remaining if remaining.isdecimal() else "unknown", flush=True)
+
+    def read(self, amt=None):
+        from hcm import agent_release
+        data = super().read(amt)
+        if len(data) > agent_release.LIMIT:
+            print("Release response exceeded", agent_release.LIMIT, "bytes", flush=True)
+        return data
 
 
 class Exercise(Lifecycle):
@@ -395,6 +414,8 @@ class Exercise(Lifecycle):
     def run(self, part):
         from hcm import agent_release
 
+        # Observe discovery in this test process only. Product dispatch runs separately.
+        http.client.HTTPSConnection.response_class = ReleaseResponse
         self.unrelated()
         self.absent("before install")
         fresh = part == "lifecycle-fresh"

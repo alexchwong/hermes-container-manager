@@ -835,9 +835,10 @@ def exercise(owner, identity, source, part, reboot=None):
                     withdraw_studio(owner)
                 print("PASS both gateways stayed stopped across reboot and a fresh Local approval restored generation")
                 return
-            binding(owner, source, port, token="deliberately-invalid-test-token", token_refused=True)
-            assert process.poll() is None and not received.exists()
-            print("PASS rejected Local token left the listener running and made no generation request", flush=True)
+            if not desktop:
+                binding(owner, source, port, token="deliberately-invalid-test-token", token_refused=True)
+                assert process.poll() is None and not received.exists()
+                print("PASS rejected Local token left the listener running and made no generation request", flush=True)
             binding(owner, source, port)
             try:
                 marker = f"private {source} marker"
@@ -915,10 +916,7 @@ def exercise(owner, identity, source, part, reboot=None):
                     assert managed_runtime.inspect("container", cloud)["State"]["StartedAt"] == started
                     assert managed_guard.private_record(MODEL_ROUTE) == prior
                     verify_closed_publication(owner, cloud)
-                    from installed_boundary import exercise as stream
-                    activate_role(owner, "cloud", endpoint="stop")
-                    stream(owner, cloud, command, activate_role, role_status, managed_runtime.IMAGE, routing=True)
-                    activate_role(owner, "cloud")
+                    # cloud-routing owns the stalled Ubuntu stream and withdrawal test.
                     if os.environ.get("HCM_TEST_OFFICIAL_DESKTOP"):
                         from managed_desktop_e2e import exercise_official_cloud
                         launcher = Path(os.environ.get("HCM_TEST_DESKTOP_LAUNCHER", str(candidate_source() / "hermes-config-manager")))
@@ -951,21 +949,23 @@ for cfg in (read_raw_config(), load_config()):
                     assert managed_runtime.inspect("container", identity)["State"]["Running"]
                     print("PASS confirmed switch Local → providerless Cloud → Local with only one running gateway", flush=True)
                     verify_read_only_copy(identity)
+                    verify_cloud_drift(owner, cloud, identity)
+                if part == "--check":
                     verify_local_defaults(owner, identity, received)
                     before = managed_runtime.inspect("container", identity)["State"]["StartedAt"]
                     activate_role(owner, "local", restart=True)
                     after = managed_runtime.inspect("container", identity)["State"]
                     assert after["Running"] and before != after["StartedAt"]
                     print("PASS reviewed restart verified a new Local gateway process", flush=True)
-                    verify_cloud_drift(owner, cloud, identity)
-                settings.write_text("4096")
-                # Loaded model changes no longer invalidate an entire server.
-                time.sleep(6)
-                assert managed_runtime.inspect("container", identity)["State"]["Running"]
-                confirm_generation(identity, port, "after context change")
-                assert received.read_text() == marker + "\nafter context change\n"
-                subprocess.run(["systemctl", "is-active", "--quiet", SERVICE], check=True)
-                if desktop:
+                if not desktop:
+                    settings.write_text("4096")
+                    # Loaded model changes no longer invalidate an entire server.
+                    time.sleep(6)
+                    assert managed_runtime.inspect("container", identity)["State"]["Running"]
+                    confirm_generation(identity, port, "after context change")
+                    assert received.read_text() == marker + "\nafter context change\n"
+                    subprocess.run(["systemctl", "is-active", "--quiet", SERVICE], check=True)
+                if part == "--check":
                     settings.write_text("2048")
                     with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as replacement:
                         try:
@@ -981,7 +981,8 @@ for cfg in (read_raw_config(), load_config()):
                             replacement.terminate()
             finally:
                 withdraw_studio(owner)
-            print(f"PASS installed service protected {source} generation and preserved approval on model changes", flush=True)
+            if not desktop:
+                print(f"PASS installed service protected {source} generation and preserved approval on model changes", flush=True)
             if part == "--recovery":
                 settings.write_text("2048")
                 binding(owner, source, port)

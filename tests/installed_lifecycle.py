@@ -1644,6 +1644,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--baseline", type=Path)
     mode.add_argument("--upgrade-maintenance", action="store_true")
+    mode.add_argument("--service-maintenance", action="store_true")
     mode.add_argument("--restore-reinstall", action="store_true")
     mode.add_argument("--deletion-recovery", action="store_true")
     mode.add_argument("--failure-recovery", action="store_true")
@@ -1658,11 +1659,12 @@ if __name__ == "__main__":
     elif arguments.baseline:
         timed("Interrupt, roll back and complete upgrade", lifecycle.mixed_version_update,
               arguments.baseline.resolve(strict=True))
-    elif arguments.upgrade_maintenance:
+    elif arguments.upgrade_maintenance or arguments.service_maintenance:
         timed("Verify uninstall choices and cancellation", lifecycle.interface)
         timed("Verify uninstall refusals", lifecycle.refusals)
         timed("Verify profile preservation", lifecycle.profiles)
-        timed("Verify Agent switching, interruption and rollback", lifecycle.agent_versions)
+        if arguments.upgrade_maintenance:  # Manual combined run. CI shares the lifecycle-switch job.
+            timed("Verify Agent switching, interruption and rollback", lifecycle.agent_versions)
     elif arguments.restore_reinstall or arguments.failure_recovery:
         timed("Keep, restore portable data and delete the reviewed ZIP", lambda: lifecycle.retained_round_trip(portable=True))
     if arguments.deletion_recovery or arguments.failure_recovery:

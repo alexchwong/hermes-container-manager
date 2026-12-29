@@ -109,6 +109,8 @@ jobs:
         uses: ./.github/actions/boot-wsl
       - id: wsl-browser-setup
         uses: ./.github/actions/wsl-browser-setup
+        with:
+          part: ${{ matrix.part }}
       - id: wsl-foundation
         uses: ./.github/actions/wsl-foundation
         if: matrix.part == 'windows-relay'
