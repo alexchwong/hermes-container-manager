@@ -8,7 +8,9 @@ Use the keyboard at wide and narrow widths. Check update warnings, progress, lau
 
 ## Agent version changes and package reuse
 
-The candidate ZIP with SHA-256 `4e3e5088a4b6c080975940448628bc86055bb25192dde515c8dc1718b241d928` launched from a clean extraction as an ordinary Ubuntu user. Both layouts loaded their entry pages and scripts, and the authenticated overview responded. Owner acceptance is pending.
+The development ZIP from `76d5bbfece8236b4b78b83a148eae0e25bda9071` has SHA-256 `c78304ab8ec55b88991dee2d4b90c0f4b64539dd813ec2546ff9f6b2387c8568`. Both layouts launched from a clean extraction as an ordinary Ubuntu user and returned an authenticated overview. [Installed checks](https://github.com/alexchwong/hermes-container-manager/actions/runs/52536037070) passed on Ubuntu with classic Docker and WSL2 with containerd, both on amd64. Both hosts retained the upgraded Agent through purge and fresh reinstall with zero image pulls. Clean portable restore pulled once and resumed without another pull.
+
+Owner acceptance is pending. Record the separate host checks and review the exact release ZIP before accepting it. A changed ZIP needs fresh evidence for the affected paths.
 
 On disposable native Ubuntu and Ubuntu WSL2, record the candidate digest, Docker store, installed and reviewed immutable Agent identities and transfer counts. Review an upgrade and a rollback on each host. Add synthetic work between them. Read the warnings about compatibility and separate approval for restoring data. Check that both gateways stay stopped after recovery and that the newer work and both recovery copies are available. Check that Cloud lacks access to Safe and Local has read-only access to the published Library copy.
 
