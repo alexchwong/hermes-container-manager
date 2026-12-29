@@ -91,6 +91,7 @@ class CloudPickerTest(unittest.TestCase):
         guard.blocked = False
         self.enterContext(patch.object(service.managed_guard, "inventory", return_value=guard.expected))
         self.runtime = self.enterContext(patch.object(runtime, "ManagedDocker")).return_value
+        self.runtime.image_reference = runtime.IMAGE
         self.runtime.network.return_value = "a" * 64
         self.runtime.cloud_home.return_value = self.home
         self.runtime.cloud_provider.return_value = (("updated",), "configured", "codex_saved")
@@ -207,6 +208,7 @@ class StagedProviderTest(unittest.TestCase):
         self.enterContext(patch.object(service.managed_profiles, "AGENT", runtime.AGENT))
         self.enterContext(patch.object(runtime, "verify_daemon", return_value=self.root))
         self.agent = Mock(owner=1000, installation="a"*32)
+        self.agent.image_reference = runtime.IMAGE
         self.agent.profiles.return_value = {"default": [1, 2, 3]}
         self.agent.volume.return_value = self.home
         self.agent.network.return_value = "f"*64

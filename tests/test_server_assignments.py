@@ -31,7 +31,10 @@ class AssignmentTest(unittest.TestCase):
         runtime.role.return_value = {"State": {"Running": False}}
         runtime.profiles.return_value = ["default"]
         runtime.inspect_role_config.return_value = b'["missing"]'
-        self.guard = Mock(runtime=runtime, blocked=False, expected={"image": "pinned", "files": managed_guard.fingerprint([self.policy])})
+        self.guard = Mock(runtime=runtime, blocked=False, expected={
+            "owner": self.owner, "installation": "test", "image": "pinned",
+            "files": managed_guard.fingerprint([self.policy]),
+        })
         self.stop, self.start = Mock(), Mock()
         for name, value in dict(STATE=root, MODEL_ROUTE=self.route, CODE=Path(service.__file__).resolve().parents[1],
                                 owner_runtime=lambda: ({"owner": self.owner}, runtime), installed_files=lambda: [],

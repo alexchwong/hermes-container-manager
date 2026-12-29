@@ -61,13 +61,15 @@ class CombinedBackupTest(unittest.TestCase):
         ).items():
             stack.enter_context(patch.object(managed_service, name, **options))
 
-    def create_backup(self, state, binding, roots, profiles, stores, records, approve, held):
+    def create_backup(self, state, binding, roots, profiles, stores, records, approve, held, *, classify):
+        self.assertTrue(callable(classify))
         if not approve(self.record, {}):
             raise managed_backup.rejected("cancelled or changed")
         self.events.append("saved")
         return dict(self.record)
 
-    def checked_archive(self, state, identifier, binding):
+    def checked_archive(self, state, identifier, binding, *, classify):
+        self.assertTrue(callable(classify))
         self.assertEqual(identifier, self.record["id"])
         self.assertEqual(binding, {"binding": "install"})
         self.events.append("verified")
@@ -126,7 +128,7 @@ class CombinedBackupTest(unittest.TestCase):
 
         self.events.clear()
         self.review_private.return_value = True
-        self.checked.side_effect = lambda *args: protected_engine.refuse("recovery-changed")
+        self.checked.side_effect = lambda *args, classify: protected_engine.refuse("recovery-changed")
         with self.assertRaises(protected_engine.EngineRefused) as refusal:
             self.run_backup()
         self.assertEqual(refusal.exception.code, "recovery-changed")
