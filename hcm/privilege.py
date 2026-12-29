@@ -1484,8 +1484,11 @@ def run(state, code):
             stream_install = action[:2] == [APT, "install"]
             stream_managed = plan["kind"] == "managed" and (plan.get("operation", "install") in {"install", "update", "recover-update"}
                                                                or reviewed_lifecycle)
-            interactive = not reviewed_lifecycle and operation in PROVIDER_OPERATIONS or not reviewed_lifecycle and operation in {"windows-startup", "system-startup", "assign-servers", "helper-pair", "helper-unpair", "resume-removal",
-                                        "reinstall", "recover-transaction", "repair-service"}
+            interactive = not reviewed_lifecycle and (operation in PROVIDER_OPERATIONS or operation in {
+                "windows-startup", "system-startup", "assign-servers", "helper-pair", "helper-unpair"})
+            # Recovery reviews use terminal input and stdout. Keep stderr for fixed refusal codes.
+            stream_review = not reviewed_lifecycle and operation in {
+                "portable-recover", "repair-service", "recover-transaction", "reinstall", "resume-removal"}
             if stream_install or stream_managed:
                 print("Installation output follows. Closing this window can interrupt the installation.", flush=True)
             if operation in {"portable-inspect", "portable-restore"} and not plan.get("backup"):
@@ -1520,8 +1523,9 @@ def run(state, code):
                         break
             else:
                 process = invoke([SUDO, "-n", "--", *action],
-                                 capture=not stream_install and not interactive and operation != "portable-recover",
-                                 stream_stdout=stream_managed and plan.get("removalMode") != "keep", timeout=timeout)
+                                 capture=not stream_install and not interactive,
+                                 stream_stdout=stream_review or (stream_managed and plan.get("removalMode") != "keep"),
+                                 timeout=timeout)
             if operation in PROVIDER_OPERATIONS and process.returncode in protected_engine.PROVIDER_RESULTS:
                 raise ProviderOutcome(process.returncode)
             outstanding = operation in {"update", "recover-update", "repair-service"} and process.returncode == UPDATE_CLEANUP_EXIT

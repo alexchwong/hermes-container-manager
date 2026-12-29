@@ -570,38 +570,63 @@ class LifecyclePlanTest(unittest.TestCase):
         return plan
 
     def test_external_zip_reports_only_fixed_refusals_to_terminal_and_activity(self):
+        for op, marker in (("portable-inspect", "restore-preparation"), ("portable-restore", "agent-unavailable"),
+                           ("portable-restore", "private-marker")):
+            self.check_refusal(op, marker)
+
+    def test_interactive_recovery_preserves_prompts_and_only_fixed_reasons(self):
+        for op, options in (("portable-recover", {}), ("repair-service", {}), ("recover-transaction", {}),
+                            ("reinstall", {}), ("resume-removal", {}), ("portable-restore", {}),
+                            ("reinstall", dict(reference="a"*64, choice="reuse")),
+                            ("resume-removal", dict(reference="a"*64, mode="keep"))):
+            for marker in ("docker-operation", "recovery-changed", "private-marker"):
+                with self.subTest(op=op, options=options, marker=marker):
+                    self.check_refusal(op, marker, **options)
+
+    def check_refusal(self, operation, marker, **options):
         from hcm import discovery
 
-        source = self.state / "private-marker.zip"
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = state / "private-marker.zip"
         source.write_bytes(b"fixture")
-        for operation, marker in (("portable-inspect", "restore-preparation"), ("portable-restore", "agent-unavailable"),
-                                  ("portable-restore", "private-marker")):
-            plan = privilege.managed_plan(self.state, marker, operation)
-            code = privilege.code_for(plan)
-            record = self.state / f"privilege-{code}.json"
-            privilege.write_record(record, {"status": "pending", "plan": plan})
+        plan = privilege.managed_plan(state, "nonce", operation, **options)
+        code = privilege.code_for(plan)
+        record = state / f"privilege-{code}.json"
+        privilege.write_record(record, {"status": "pending", "plan": plan})
+        external = operation in ("portable-inspect", "portable-restore")
 
-            def child(*args, **kwargs):
+        def child(args, **kwargs):
+            if args == [SUDO, "-k"]:
+                return result()
+            self.assertIn(operation, args)
+            if external:
                 self.assertEqual(kwargs["stdin"].read(), b"fixture")
-                self.assertNotIn("stdout", kwargs)
-                raw = f"private-marker token=secret\nHCM-FAILURE:{marker}\n"
-                return result(1, stderr=raw if kwargs.get("stderr") == subprocess.PIPE else None)
+            else:
+                self.assertIsNone(kwargs.get("stdin"))
+            if options.get("mode") != "keep":
+                self.assertIsNone(kwargs.get("stdout"))
+            raw = f"private-marker token=secret\nHCM-FAILURE:{marker}\n"
+            return result(1, stderr=raw if kwargs.get("stderr") == subprocess.PIPE else None)
 
-            with (patch("builtins.open", mock_open()), patch("builtins.print") as terminal,
-                  patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
-                  patch("signal.signal"), patch.object(privilege, "verify_policy"),
-                  patch.object(privilege, "invoke", return_value=result()),
-                  patch.object(subprocess, "run", side_effect=child),
-                  patch("builtins.input", side_effect=[str(source), ""])):
-                self.assertEqual(privilege.run(self.state, code), 1)
-            expected = marker if marker != "private-marker" else "administrator-step"
-            self.assertEqual(json.loads(record.read_text())["failure"], expected)
-            report = discovery.diagnostic_report(self.state, "test")
-            self.assertEqual(report["operations"][0]["reason"], protected_engine.FAILURES[expected])
-            output = str(terminal.call_args_list)
-            self.assertIn(protected_engine.FAILURES[expected], output)
-            self.assertNotRegex(output + record.read_text() + str(report), "private-marker|token=secret")
-            record.unlink()
+        with (patch("builtins.open", mock_open()), patch("builtins.print") as terminal,
+              patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+              patch("signal.signal"), patch.object(privilege, "verify_policy"),
+              patch.object(subprocess, "run", side_effect=child) as run,
+              patch("builtins.input", side_effect=[str(source), ""] if external else [""])):
+            self.assertEqual(privilege.run(state, code), 1)
+            self.assertEqual(run.call_args.args[0], [SUDO, "-k"])
+        expected = marker if marker != "private-marker" else "administrator-step"
+        saved = json.loads(record.read_text())
+        report = discovery.diagnostic_report(state, "test")
+        self.assertEqual((saved["failure"], saved["status"], saved["exitCode"]), (expected, "failed", 1))
+        if operation == "resume-removal":
+            self.assertEqual(privilege.retained_status(state), "removing")
+        if operation == "repair-service":
+            self.assertTrue((state / "managed-update.json").exists())
+        self.assertEqual(report["operations"][0]["reason"], discovery.REPORT_REASONS[expected])
+        output = str(terminal.call_args_list)
+        self.assertIn(protected_engine.FAILURES[expected], output)
+        self.assertNotRegex(output + str(saved) + str(report), "private-marker|token=secret")
 
     def test_only_live_server_choices_reach_the_private_terminal(self):
         from contextlib import nullcontext

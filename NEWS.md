@@ -1,5 +1,8 @@
 # Development
 
+- Portable ZIP checks distinguish a missing Agent image or Docker failure from a damaged backup.
+- Activity now gives specific recovery steps after interrupted maintenance or service repair fails.
+
 - Portable backups now use the recorded Agent throughout verification. Retained restores can download its exact image when missing.
 - Setup and restore show expected image reuse. Failed checks give specific recovery steps.
 - Deleting retained data checks image compatibility only when a compatible snapshot would survive.

@@ -1,5 +1,6 @@
 """Disposable interrupted installs with real locking and simulated private effects."""
 import io
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -200,6 +201,7 @@ class SetupTest(unittest.TestCase):
             refusal(op, target, docker.ImageMissing(secret), "agent-missing", *args)
         for op in ("portable-create", "portable-create-export"):
             refusal(op, "portable_backup", service.managed_backup.rejected(secret), "portable-creation")
+            refusal(op, "portable_backup", docker.RuntimeRefused(secret), "docker-operation")
         refusal("install", "install", ValueError(secret), "protected-service", owner)
 
     def test_clean_inspection_missing_image_suggests_explicit_restore_without_pulling(self):
@@ -227,8 +229,11 @@ class SetupTest(unittest.TestCase):
         self.pulls = []
         self.image_present = False
 
+        def target():
+            return agent["image"] if "agent" in self.config else docker.IMAGE
+
         def inspect(kind, name):
-            self.assertEqual((kind, name), ("image", agent["image"]))
+            self.assertEqual((kind, name), ("image", target()))
             if not self.image_present:
                 raise docker.ImageMissing("missing")
             return dict(Id=agent["configDigest"], RepoDigests=[name], Os="linux",
@@ -236,12 +241,14 @@ class SetupTest(unittest.TestCase):
 
         def engine(*args, **kwargs):
             if args[:2] == ("image", "pull"):
-                self.assertEqual(args[2], agent["image"])
+                self.assertEqual(args[2], target())
                 self.pulls.append(args[2])
                 self.image_present = True
                 return b""
             self.assertEqual(args[:4], ("run", "--rm", "--pull", "never"))
-            self.assertIn(agent["image"], args)
+            self.assertIn(target(), args)
+            if not self.image_present:
+                raise docker.RuntimeRefused("Cannot run the missing image")
             return json.dumps([False]*len(json.loads(kwargs["payload"]))).encode()
 
         self.enterContext(patch.object(docker, "inspect", side_effect=inspect))
@@ -297,6 +304,60 @@ class SetupTest(unittest.TestCase):
                           owner=os.getuid(), digest=backup.file_digest(fd), file=backup.file_identity(fd))
         service.managed_guard.durable_record(receipt, record)
         return target["id"], path
+
+    def test_portable_reader_failure_is_distinct_from_damaged_zip(self):
+        agent = self.recorded_destination()
+        self.retention.return_value = dict(mode="keep", phase="kept")
+        source = agent["image"].replace("c"*64, "b"*64)
+        packed = self.portable_source(source)
+        good, _ = self.saved_portable(packed, source)
+        damaged, _ = self.saved_portable(packed[:-10], source)
+
+        def check(saved, inspect, *, corrupt=False):
+            if saved:
+                return service.restore_saved(self.state, damaged if corrupt else good, inspect_only=inspect)
+            data = packed[:-10] if corrupt else packed
+            service.restore_input(self.state, io.BytesIO(data), len(data), inspect_only=inspect)
+
+        for legacy, saved in product((False, True), repeat=2):
+            if legacy:
+                self.config.pop("agent", None)
+            else:
+                self.config["agent"] = agent
+            service.managed_guard.durable_record(service.CONFIG, self.config)
+            service.RETAINED.touch()
+            for destination in ("inspect", "kept", "installed"):
+                inspect = destination == "inspect"
+                if destination == "installed":
+                    service.RETAINED.unlink()
+                with self.subTest(destination=destination, legacy=legacy, saved=saved):
+                    self.image_present = True
+                    with patch.object(docker, "run_engine", side_effect=docker.RuntimeRefused("offline")) as run:
+                        with self.assertRaisesRegex(docker.RuntimeRefused, "offline"):
+                            check(saved, inspect)
+                        self.assertEqual(run.call_args.args[:4], ("run", "--rm", "--pull", "never"))
+                    with self.assertRaises(service.managed_backup.BackupRejected) as bad:
+                        check(saved, inspect, corrupt=True)
+                    self.assertEqual(bad.exception.code, "archive-rejected")
+                    self.review.assert_not_called()
+
+                with self.subTest(missing=destination, legacy=legacy, saved=saved):
+                    self.image_present = False
+                    self.pulls.clear()
+                    if destination == "kept":
+                        with self.assertRaisesRegex(PermissionError, "Cancelled"):
+                            check(saved, inspect)
+                        self.assertEqual(self.pulls, [docker.IMAGE if legacy else agent["image"]])
+                        self.review.assert_called_once()
+                        self.review.reset_mock()
+                    else:
+                        with self.assertRaises(docker.ImageMissing):
+                            check(saved, inspect)
+                        self.assertEqual(self.pulls, [])
+                        self.review.assert_not_called()
+                    self.assertFalse((service.STATE / service.DATA_JOURNAL).exists())
+                    self.assertEqual(service.owner_configuration(), self.config)
+                    self.writes.assert_not_called()
 
     def test_retained_restore_prepares_before_classifying_only_for_verified_destinations(self):
         agent = self.recorded_destination()

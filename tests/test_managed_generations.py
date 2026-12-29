@@ -322,6 +322,19 @@ class CombinedBackupTest(unittest.TestCase):
               patch.object(runtime, "stores", side_effect=lambda **kw: nullcontext(stores)),
               patch.object(managed_backup, "create_portable", self.real_create),
               patch.object(managed_backup, "checked_portable", self.real_checked)):
+            # This fixture has one ordinary file. Fail its reader on each ZIP pass after planning.
+            for combined in (False, True):
+                for passed in (0, 1):
+                    answers = [[False]] * (1 + passed) + [managed_runtime.RuntimeRefused("offline")]
+                    with (self.subTest(combined=combined, passed=passed),
+                          patch.object(managed_runtime, "private_path_batch", side_effect=answers),
+                          self.assertRaisesRegex(managed_runtime.RuntimeRefused, "offline")):
+                        if combined:
+                            self.run_backup(retained=True)
+                        else:
+                            managed_service.portable_backup()
+                    self.review_private.assert_not_called()
+                    self.assertFalse(list((self.root / "backups").iterdir()))
             self.review_private.return_value = False
             with self.assertRaises(managed_backup.BackupRejected):
                 managed_service.portable_backup()
@@ -426,6 +439,38 @@ class CombinedBackupTest(unittest.TestCase):
 
 
 class PrivateConfirmationTest(unittest.TestCase):
+    def test_legacy_removal_prompt_is_visible_before_exact_confirmation(self):
+        service = managed_service
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        retained = root / "retained"
+        with (patch.multiple(service, STATE=root, RETAINED=retained),
+              patch.dict(os.environ, SUDO_UID="1000"),
+              patch.object(service, "owner_configuration", return_value={"owner": 1000}),
+              patch.object(service, "runtime_for"), patch.object(service, "pending_maintenance", return_value=False),
+              patch.object(service, "retention_record", return_value={"backup": "fixture"}),
+              patch.object(managed_guard, "Guard", return_value=Mock(expected={"files": {}})),
+              patch.object(service, "installed_payload_matches", return_value=True),
+              patch.object(service, "verify_retained", side_effect=InterruptedError("verify retained")),
+              patch.object(managed_guard, "inventory", side_effect=InterruptedError("verify inventory")),
+              patch.object(service.subprocess, "run", side_effect=AssertionError("unexpected system operation")),
+              patch("sys.stdin.isatty", return_value=True)):
+            for saved in (False, True):
+                if saved:
+                    retained.touch()
+                for answer in ("", "remove", "REMOVE"):
+                    def respond(*args):
+                        self.assertTrue(terminal.getvalue().endswith("Type REMOVE to continue: "))
+                        return answer
+
+                    with (self.subTest(saved=saved, answer=answer), patch("sys.stdout", new_callable=io.StringIO) as terminal,
+                          patch("builtins.input", side_effect=respond)):
+                        if answer == "REMOVE":
+                            with self.assertRaisesRegex(InterruptedError, "verify retained" if saved else "verify inventory"):
+                                service.remove_managed()
+                        else:
+                            with self.assertRaisesRegex(PermissionError, "Removal cancelled"):
+                                service.remove_managed()
+
     def confirm(self, answer, options=("Delete retained data",), **kwargs):
         with patch.object(managed_service, "open", side_effect=[io.StringIO(), io.StringIO(answer)], create=True):
             return managed_service.choose_private("Private review", options, **kwargs)

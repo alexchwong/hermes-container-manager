@@ -1033,6 +1033,13 @@ def managed_networks():
         "network", "ls", "--no-trunc", "--format", "{{.Name}} {{.ID}}").decode().splitlines())
 
 
+def confirm_legacy_removal():
+    # input(prompt) can send the prompt to stderr, which the popup captures for failure codes.
+    print("Type REMOVE to continue: ", end="", flush=True)
+    if input().strip() != "REMOVE":
+        raise PermissionError("Removal cancelled.")
+
+
 def remove_managed(reviewed=None):
     config = owner_configuration()
     if int(os.environ.get("SUDO_UID", "0")) != config["owner"]:
@@ -1055,8 +1062,7 @@ def remove_managed(reviewed=None):
                 raise PermissionError("Review remaining managed removal in the owner terminal.")
             print("Stop and remove the remaining verified managed containers and service. Retain all data.")
             print("Private backup " + record["backup"])
-            if input("Type REMOVE to continue: ").strip() != "REMOVE":
-                raise PermissionError("Removal cancelled.")
+            confirm_legacy_removal()
         else:
             guard = managed_guard.Guard(runtime, STATE, installed_files())
             if reviewed is None:
@@ -1065,8 +1071,7 @@ def remove_managed(reviewed=None):
                 if not installed_payload_matches(guard.expected["files"]):
                     raise PermissionError("Review removal through the verified installed service in Agents.")
                 print("Verify the installed service, stop managed work and finish removal. Retain all data.")
-                if input("Type REMOVE to continue: ").strip() != "REMOVE":
-                    raise PermissionError("Removal cancelled.")
+                confirm_legacy_removal()
                 reviewed = managed_guard.reference(guard.expected)
             elif Path(__file__).resolve() != CODE / "hcm/managed_service.py":
                 raise PermissionError("Start removal using the installed protected service.")
@@ -1145,8 +1150,6 @@ def agent_image_expectation(runtime):
 
 
 def portable_classifier(runtime):
-    if runtime.identity is None:
-        return None
     runtime.verify_runtime_image()
     return lambda paths: managed_runtime.private_path_batch(paths, image=runtime.image_reference)
 

@@ -1514,7 +1514,7 @@ def check_portable(stream, scratch, byte_limit, *, classify=None):
             if count > MAX_ENTRIES or expected != actual:
                 raise rejected("Unexpected portable member set.")
             return manifest, disclosure
-    except BackupRejected:
+    except (BackupRejected, managed_runtime.RuntimeRefused):
         raise
     except (KeyError, TypeError, AttributeError, ValueError, EOFError, RecursionError, OverflowError,
             RuntimeError, zipfile.BadZipFile, zlib.error):
