@@ -143,7 +143,7 @@ else
             if [ "${HCM_TEST_DESKTOP_WSLG:-}" = 1 ]; then
                 export WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir
             fi
-            start_browser
+            start_browser "" manager
             trap stop_browser EXIT
             browser_test --resume
         )

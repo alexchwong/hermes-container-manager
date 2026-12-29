@@ -338,6 +338,7 @@ if __name__ == "__main__":
                     raise SystemExit(0)
                 if args.resume:
                     page.goto(address)
+                    expect(page.locator('script[src="/manager.js"]'), "Interrupted setup uses the default interface").to_have_count(1)
                     status = page.request.get(address.split("/#")[0] + "/api/overview",
                                               headers={"X-HCM-Token": urlsplit(address).fragment}).json()
                     print("Setup before resume:", {key: status[key] for key in
