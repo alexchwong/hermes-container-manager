@@ -896,16 +896,16 @@ def lifecycle_plan(state, nonce, operation, reference, mode, choice):
             raise ValueError("Finish managed Desktop removal and check recovery before reusing data.")
         arguments = [str(package), operation, str(state), "--choice", choice, "--reference", reference]
         effect = "Reinstall the protected service using the retained homes, stores and assignments."
-        settings = ["Image " + IMAGE, "Gateways stay stopped. Review new Local access before launch."]
-        warnings = ["Ubuntu contacts the approved image registry."]
+        settings = ["Use the recorded Agent version.", "Gateways stay stopped. Review new Local access before launch."]
+        warnings = ["Ubuntu contacts the approved registry only if the recorded image needs downloading."]
     elif operation == "reinstall":
         if not isinstance(choice, str) or choice != "fresh" and not re.fullmatch(r"[a-f0-9]{32}", choice):
             raise ValueError("Choose Start fresh or one saved ZIP.")
         arguments = [str(package), operation, str(state), "--choice", choice, "--reference", reference]
         effect = ("Reinstall Hermes with two new, empty homes." if choice == "fresh"
                   else "Reinstall Hermes and restore both homes from the selected ZIP.")
-        settings = ["Image " + IMAGE, "Existing Library and Safe stay unchanged. Backups-only setup creates empty stores."]
-        warnings = ["Ubuntu contacts the image registry to pull the approved image."]
+        settings = ["Use the recorded Agent version.", "Existing Library and Safe stay unchanged. Backups-only setup creates empty stores."]
+        warnings = ["Ubuntu contacts the approved registry only if the recorded image needs downloading."]
         if choice != "fresh":
             settings.insert(0, "Saved ZIP " + choice)
             warnings.append("The ZIP can restore saved credentials. It is kept after the restore.")
@@ -1593,7 +1593,7 @@ def run(state, code):
             if operation in UNINSTALL_OPERATIONS:
                 from hcm.desktop_client import retire_desktop
                 try:
-                    retire_desktop(state, plan["desktopTarget"], plan["nonce"])
+                    retire_desktop(state, plan["desktopTarget"])
                 except OSError:
                     result["failure"] = "client-retirement"
                     raise ValueError("Both environments were removed, but Desktop cleanup is incomplete. Close managed Desktop, "

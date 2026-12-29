@@ -16,6 +16,44 @@ from hcm.services import managed_desktop_environment
 
 
 class DesktopEnvironmentTest(unittest.TestCase):
+    def test_retained_verified_package_reinstalls_without_download(self):
+        from hcm import desktop_client as client
+
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"XDG_DATA_HOME": str(state / "data")}))
+        arch = {"x86_64": "x86_64", "aarch64": "arm64"}[os.uname().machine]
+        data = b"verified AppImage fixture"
+        release = {"version": "1.2.3", "architecture": arch, "size": len(data),
+                   "sha512": base64.b64encode(hashlib.sha512(data).digest()).decode(),
+                   "url": f"https://hermes-assets.nousresearch.com/releases/tag/rc.1-v1.2.3/HermesBundled-1.2.3-linux-{arch}.AppImage"}
+        packages = state / "desktop-packages"
+        packages.mkdir(mode=0o700)
+        cached = packages / client.package_name(release)
+        cached.write_bytes(data)
+        receipt = packages / "current.json"
+        client.write_record(receipt, release)
+        old_target = client.desktop_removal_target(state)
+        client.write_record(receipt, release)
+        with self.assertRaises(PermissionError):
+            client.retire_desktop(state, old_target)
+        self.assertTrue(receipt.is_file())
+        client.retire_desktop(state, client.desktop_removal_target(state))
+        self.assertEqual(client.installed_package_evidence(state)["status"], "absent")
+        self.assertIsNone(client.desktop_removal_target(state))
+        self.assertEqual(cached.read_bytes(), data)
+
+        outcome = state / "outcome.json"
+        bundled = state / "bundled"
+        with (patch.object(client, "BWRAP", str(cached)),
+              patch.object(client, "linux_desktop_release", return_value=release),
+              patch.object(client, "unpack", return_value=bundled) as unpack,
+              patch.object(client, "HTTPSConnection") as connection):
+            client.install_package(state, {"release": release}, outcome)
+        self.assertEqual(json.loads(outcome.read_text())["status"], "verified")
+        self.assertEqual(cached.read_bytes(), data)
+        unpack.assert_called_once()
+        connection.assert_not_called()
+
     def test_checkout_and_wslg_entries_follow_managed_desktop(self):
         from hcm import desktop_client as client
         with tempfile.TemporaryDirectory() as directory:
@@ -44,7 +82,7 @@ class DesktopEnvironmentTest(unittest.TestCase):
                     independent.write_text("original")
                     manager = folder / "hermes-config-manager.desktop"
                     manager.write_text("X-HCM-Launcher=1\n")
-                    client.retire_desktop(home, None, "test")
+                    client.retire_desktop(home, None)
                     self.assertFalse(list(folder.glob("hcm-hermes-*.desktop")))
                     self.assertEqual(independent.read_text(), "original")
                     self.assertTrue(manager.is_file())

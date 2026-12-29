@@ -35,6 +35,27 @@ class MaintenanceTest(unittest.TestCase):
                 self.assertTrue(guard.private_record(active.incident)["stopVerified"])
                 active.incident.unlink()
 
+    def test_passive_inspection_reports_drift_without_an_incident_write(self):
+        self.boundary["image"] = "sha256:" + "c"*64
+        guard.durable_record(self.state / "boundary.json", self.boundary)
+        guard.durable_record(self.state / "copier.json", {"id": "d"*64})
+        runtime = Mock(owner=1000)
+        active = guard.Guard(runtime, self.state, [])
+        initial = {path.name: path.read_bytes() for path in self.state.iterdir()}
+        with (patch.object(guard.engine, "verify_daemon", return_value=self.state),
+              patch.object(guard, "inventory", return_value=self.boundary),
+              patch.object(guard.engine, "inspect", side_effect=lambda _, ref: {"Id": ref, "State": {"Running": False}}),
+              patch.object(guard.engine, "run_engine") as execute):
+            self.assertEqual(active.inspect(self.state), self.state)
+            self.assertEqual(active.inspect(self.state), self.state)
+            runtime.verify_copier.assert_called_with(self.state, self.boundary["image"], active.worker)
+            runtime.verify_copier.side_effect = RuntimeRefused("Copier policy changed")
+            with self.assertRaisesRegex(RuntimeRefused, "Copier policy changed"):
+                active.inspect(self.state)
+            execute.assert_not_called()
+        self.assertFalse(active.blocked)
+        self.assertEqual({path.name: path.read_bytes() for path in self.state.iterdir()}, initial)
+
     def test_sigterm_during_supervised_stop_finishes_the_exact_writer_check(self):
         import signal
         from hcm import managed_service as service

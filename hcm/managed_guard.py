@@ -118,23 +118,32 @@ class Guard:
                 self.worker = worker
             return worker
 
-    def check(self):
+    def inspect(self, copier_code=None):
         with self.lock:
             if self.blocked:
                 raise engine.RuntimeRefused("Possible prior exposure. Review both environments and stores. Revoke potentially exposed credentials and restore protection before resuming work.")
-            try:
-                root = engine.verify_daemon(self.runtime.owner)
-                if inventory(self.runtime, self.files, root=root) != self.expected:
-                    raise engine.RuntimeRefused("Installation identity changed. Stop affected work and review the original installation and security incident in Agents.")
-                if self.worker and engine.inspect("container", engine.COPIER)["Id"] != self.worker:
+            root = engine.verify_daemon(self.runtime.owner)
+            if inventory(self.runtime, self.files, root=root) != self.expected:
+                raise engine.RuntimeRefused("Installation identity changed. Stop affected work and review the original installation and security incident in Agents.")
+            if self.worker:
+                if copier_code is not None:
+                    self.runtime.verify_copier(copier_code, self.expected["image"], self.worker)
+                elif engine.inspect("container", engine.COPIER)["Id"] != self.worker:
                     raise engine.RuntimeRefused("The verified copier changed identity. Stop affected work and review the original installation and security incident in Agents.")
-                for identity in self.expected["roles"].values():
-                    current = engine.inspect("container", identity)
-                    if (current["Id"] != identity
-                            or current["State"]["Running"] and not self.approved_running(current)):
-                        raise engine.RuntimeRefused("An unapproved Hermes process was detected. Stop affected work and review the original installation and security incident in Agents.")
-                self.checked = int(time.time())
-                return root
+            for identity in self.expected["roles"].values():
+                current = engine.inspect("container", identity)
+                if (current["Id"] != identity
+                        or current["State"]["Running"] and not self.approved_running(current)):
+                    raise engine.RuntimeRefused("An unapproved Hermes process was detected. Stop affected work and review the original installation and security incident in Agents.")
+            self.checked = int(time.time())
+            return root
+
+    def check(self):
+        with self.lock:
+            if self.blocked:
+                return self.inspect()
+            try:
+                return self.inspect()
             except Exception:
                 self.trip()
                 raise

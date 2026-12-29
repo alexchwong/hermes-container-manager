@@ -25,6 +25,7 @@ from hcm.confinement import private_text
 from hcm.managed_desktop import LOCAL_OPERATIONS, LOCAL_PROTOCOL, LOCAL_TEST_FAILURES, LOCAL_TEST_TIMEOUT, SOCKET, LocalTestFailed, line, reply, transfer
 from hcm.managed_files import owner_token, peer
 from hcm.privilege import progress, transfer_progress, write_record
+from hcm.publication import descriptor, signature
 from hcm.services import managed_desktop_environment
 from hcm.versions import HERMES_ASSETS, RELEASE, linux_desktop_release, linux_desktop_repair_release
 from hcm.workspace import private_directory
@@ -170,6 +171,10 @@ def check_install_receipt(state, plan):
         raise ValueError("The installed Desktop changed after review. Check its version and review the package again.")
 
 
+class DesktopBytesMismatch(ValueError):
+    """The package contents fail the reviewed size or checksum."""
+
+
 def verify_package_bytes(source, destination, release, record=None, message='Copying Desktop'):
     report = transfer_progress(record, message, release['size'])
     remaining = release["size"]
@@ -182,12 +187,42 @@ def verify_package_bytes(source, destination, release, record=None, message='Cop
             report(release['size'] - remaining)
         progress(record, 'Verifying Desktop size and checksum…')
         if remaining or source.read(1):
-            raise ValueError("The Desktop file size does not match the reviewed official release.")
+            raise DesktopBytesMismatch("The Desktop file size does not match the reviewed official release.")
         if not hmac.compare_digest(digest.digest(), base64.b64decode(release["sha512"], validate=True)):
-            raise ValueError("The Desktop bytes do not match the verified official release.")
+            raise DesktopBytesMismatch("The Desktop bytes do not match the verified official release.")
         staged.flush()
         os.fsync(staged.fileno())
     destination.chmod(0o500)
+
+
+@contextmanager
+def package_directory(path):
+    if path.parent.resolve(strict=True) != path.parent:
+        raise ValueError("Review the original private Desktop package location.")
+    with descriptor(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW) as directory:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("Check ownership and permissions on the private Desktop package directory.")
+        yield directory
+
+
+def stage_cached_package(directory, filename, staged, release, record):
+    try:
+        with package_directory(directory) as parent:
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as source:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                    raise ValueError("Review the unsafe file in the private Desktop package directory.")
+                verify_package_bytes(source, staged, release, record, "Reusing verified Desktop package")
+                if signature(os.fstat(fd)) != signature(info):
+                    raise ValueError("The cached Desktop file changed during verification. Review the package again.")
+                return True
+    except FileNotFoundError:
+        return False
+    except DesktopBytesMismatch:
+        staged.unlink(missing_ok=True)
+        return False
 
 
 def install_package(state, plan, record):
@@ -201,13 +236,21 @@ def install_package(state, plan, record):
         private_directory(directory)
         if directory.resolve() != directory or not Path(BWRAP).is_file():
             raise ValueError("Desktop needs a private package directory and bubblewrap in Ubuntu.")
+        with package_directory(directory) as parent:
+            original = os.fstat(parent)
+            directory_id = [original.st_dev, original.st_ino]
+            target = desktop_receipt(parent)
         filename = package_name(release)
         with tempfile.TemporaryDirectory(prefix="stage-", dir=directory) as temporary:
             staged = Path(temporary) / "Hermes.AppImage"
             progress(record, "Preparing the Desktop package…")
             if plan.get("source"):
                 stage_application(Path(plan["source"]), staged, release, record)
-            else:
+            elif not stage_cached_package(directory, filename, staged, release, record) and not any(
+                stage_cached_package(path, filename, staged, release, record)
+                for path in sorted(state.glob("retired-desktop-*"))
+                if re.fullmatch(r"retired-desktop-[0-9a-f]{32,64}", path.name)
+            ):
                 connection = HTTPSConnection(HERMES_ASSETS, timeout=35)
                 try:
                     connection.request("GET", urlsplit(release["url"]).path,
@@ -222,12 +265,20 @@ def install_package(state, plan, record):
             extract.mkdir(mode=0o700)
             progress(record, "Extracting and validating Desktop…")
             bundle = unpack(staged, extract)
-            cache_mark(directory.parent, bundle, release)
             progress(record, "Installing verified Desktop…")
-            check_install_receipt(state, plan)
-            os.replace(staged, directory / filename)
-            write_record(directory / "current.json", release)
-        register_desktop_entries()
+            with desktop_lock(state, "local") as local, desktop_lock(state, "cloud") as cloud:
+                if not (local and cloud):
+                    raise ValueError("Close managed Desktop before activating this package.")
+                with package_directory(directory) as parent:
+                    current = os.fstat(parent)
+                    if [current.st_dev, current.st_ino] != directory_id or desktop_receipt(parent) != target:
+                        raise ValueError("The installed Desktop changed after review. Review the current package before retrying.")
+                    check_install_receipt(state, plan)
+                    os.replace(staged, filename, dst_dir_fd=parent)
+                    write_record(directory / "current.json", release)
+                    os.fsync(parent)
+                register_desktop_entries()
+                cache_mark(state, bundle, release)
         write_record(record, {"status": "verified", "message": "Official Desktop installed. Open Agents to connect it to a managed gateway."})
     except ValueError as error:
         write_record(record, {"status": "failed", "message": str(error)})
@@ -368,37 +419,58 @@ def desktop_preferences(state, role, user_data):
         write_record(path, updated)
 
 
-def desktop_removal_target(state):
-    directory = state / "desktop-packages"
+def desktop_receipt(directory):
     try:
-        info = directory.lstat()
+        with descriptor("current.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, directory) as receipt:
+            info = os.fstat(receipt)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or not 0 < info.st_size <= 16384 or info.st_mode & 0o077):
+                raise ValueError("Review the unsafe Desktop receipt before making changes.")
+            data = os.read(receipt, info.st_size + 1)
+            if len(data) != info.st_size or signature(os.fstat(receipt)) != signature(info):
+                raise ValueError("The Desktop receipt changed. Review it before making changes.")
+            package_name(json.loads(data))
+            return [*signature(info), hashlib.sha256(data).hexdigest()]
     except FileNotFoundError:
         return None
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise PermissionError("Check the private Desktop package directory before reviewing removal.")
+
+
+def desktop_target(directory):
+    directory_info = os.fstat(directory)
+    receipt = desktop_receipt(directory)
+    if receipt is not None:
+        return [directory_info.st_dev, directory_info.st_ino, receipt]
+    return None
+
+
+def desktop_removal_target(state):
+    directory = state / "desktop-packages"
+    if not os.path.lexists(directory):
+        return None
     with desktop_lock(state, "local") as local, desktop_lock(state, "cloud") as cloud:
         if not (local and cloud):
             raise ValueError("Close managed Desktop before reviewing its removal.")
-    return [info.st_dev, info.st_ino]
+        with package_directory(directory) as parent:
+            return desktop_target(parent)
 
 
-def retire_desktop(state, target, nonce):
+def retire_desktop(state, target):
     with desktop_lock(state, "local") as local, desktop_lock(state, "cloud") as cloud:
         if not (local and cloud):
             raise PermissionError("Close managed Desktop and resume the uninstall.")
         directory = state / "desktop-packages"
-        if target is None:
-            if os.path.lexists(directory):
-                raise PermissionError("The Desktop package changed. Review the remaining items.")
+        if target is None and not os.path.lexists(directory):
             remove_desktop_entries()
             return
-        info = directory.lstat()
-        destination = state / ("retired-desktop-" + nonce)
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o077 or [info.st_dev, info.st_ino] != target or os.path.lexists(destination)):
-            raise PermissionError("The reviewed Desktop package changed. Close managed Desktop and review the remaining items.")
-        os.rename(directory, destination)
-        remove_desktop_entries()
+        with package_directory(directory) as parent:
+            if desktop_target(parent) != target:
+                raise PermissionError("The reviewed Desktop package changed. Close managed Desktop and review the remaining items.")
+            remove_desktop_entries()
+            if target is not None:
+                if desktop_target(parent) != target:
+                    raise PermissionError("The Desktop receipt changed. Review the remaining items before retrying.")
+                os.unlink("current.json", dir_fd=parent)
+                os.fsync(parent)
 
 
 def relay(role, application):

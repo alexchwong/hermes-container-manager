@@ -689,15 +689,22 @@ class LifecyclePlanTest(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
     def test_failed_desktop_retirement_retries_only_that_step(self):
-        import json
+        import base64
         from hcm import privilege
-        from hcm.desktop_client import desktop_lock, register_desktop_entries
+        from hcm.desktop_client import desktop_lock, package_name, register_desktop_entries
         register_desktop_entries()
         entries = self.state / "data/applications"
         self.assertEqual(len(list(entries.glob("hcm-hermes-*.desktop"))), 2)
         packages = self.state / "desktop-packages"
         packages.mkdir(mode=0o700)
-        (packages / "Hermes.AppImage").write_text("synthetic")
+        arch = {"x86_64": "x86_64", "aarch64": "arm64"}[os.uname().machine]
+        data = b"synthetic"
+        release = {"version": "1.2.3", "architecture": arch, "size": len(data),
+                   "sha512": base64.b64encode(hashlib.sha512(data).digest()).decode(),
+                   "url": f"https://hermes-assets.nousresearch.com/releases/tag/rc.1-v1.2.3/HermesBundled-1.2.3-linux-{arch}.AppImage"}
+        cached = packages / package_name(release)
+        cached.write_bytes(data)
+        privilege.write_record(packages / "current.json", release)
 
         def run(plan, during=None, stdout=""):
             code = privilege.code_for(plan)
@@ -724,7 +731,8 @@ class LifecyclePlanTest(unittest.TestCase):
         saved, _ = run(self.plan("remove-managed", mode="backup"), during=opened.__enter__)
         opened.__exit__(None, None, None)
         self.assertEqual((saved["status"], saved["failure"]), ("failed", "client-retirement"))
-        self.assertTrue((packages / "Hermes.AppImage").exists())
+        self.assertEqual(cached.read_bytes(), data)
+        self.assertTrue((packages / "current.json").exists())
         self.assertEqual(len(list(entries.glob("hcm-hermes-*.desktop"))), 2)
 
         saved, _ = run(self.plan("inspect-recovery", None), stdout='{"state": "removed", "mode": "backup"}')
@@ -734,9 +742,9 @@ class LifecyclePlanTest(unittest.TestCase):
         saved, commands = run(retry)
         self.assertEqual(saved["status"], "verified", saved)
         self.assertEqual(commands, retry["actions"])
-        self.assertFalse(packages.exists())
+        self.assertFalse((packages / "current.json").exists())
         self.assertFalse(list(entries.glob("hcm-hermes-*.desktop")))
-        self.assertEqual((self.state / ("retired-desktop-nonce") / "Hermes.AppImage").read_text(), "synthetic")
+        self.assertEqual(cached.read_bytes(), data)
         self.assertEqual(privilege.retained_status(self.state), "retained")
 
     def test_pending_update_hint_survives_until_recovery_verifies(self):

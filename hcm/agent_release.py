@@ -43,6 +43,11 @@ def review(value):
     return value
 
 
+def image_ids(receipt):
+    """Docker can identify the verified image by its config or child manifest."""
+    return {receipt["configDigest"], receipt["image"].split("@", 1)[1]} - {receipt.get("indexDigest")}
+
+
 def github(path):
     return document(request(GITHUB, API + path)[0])
 

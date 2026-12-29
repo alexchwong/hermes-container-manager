@@ -135,8 +135,8 @@ def runtime_for(config):
     if (record.get("owner"), record.get("installation")) != (config["owner"], config["installation"]):
         raise PermissionError("The runtime record belongs to another installation. Review protected recovery.")
     identity = agent_release.identity(record["agent"]) if "agent" in record else None
-    if record is not config and identity is not None and record.get("image") != identity["configDigest"]:
-        raise PermissionError("The protected boundary does not match the Agent config digest.")
+    if record is not config and identity is not None and record.get("image") not in agent_release.image_ids(identity):
+        raise PermissionError("The protected boundary does not match the reviewed Agent config digest or platform manifest. Review protected recovery.")
     if identity is None and "agent" in config:
         raise PermissionError("The protected boundary is missing the Agent identity.")
     return managed_runtime.ManagedDocker(config["owner"], config["installation"], identity=identity)
@@ -330,11 +330,11 @@ def install(owner_state, *, reinstall=False, choice=None, reviewed=None, prepari
         root_directory(CODE, 0o755)
         root_directory(CODE / "hcm", 0o755)
         try:
-            print("Checking and pulling the managed Hermes image.", flush=True)
-            managed_runtime.run_engine("image", "pull", runtime.image_reference, timeout=900,
-                                       show_pull_output=sys.stdout.isatty())
-            if runtime.identity is not None:
-                runtime.verify_runtime_image()
+            print("Checking the local managed Hermes image.", flush=True)
+            runtime.prepare_image(
+                before_pull=(lambda: agent_release.review(agent)) if agent is not None and not existing_owner else None,
+                show_pull_output=sys.stdout.isatty(),
+            )
         except managed_runtime.RuntimeRefused as error:
             raise protected_engine.EngineRefused(protected_engine.FAILURES["docker-pull"], "docker-pull") from error
         root_directory(managed_runtime.POLICY, 0o700)
@@ -716,7 +716,7 @@ def setup_container(runtime, network, *arguments):
     managed_guard.durable_record(STATE / CLOUD_SETUP, record)
     try:
         identity = managed_runtime.run_engine(
-            "create", "--label", runtime.label(), "--label", f"{SETUP_LABEL}={record['label']}",
+            "create", "--pull", "never", "--label", runtime.label(), "--label", f"{SETUP_LABEL}={record['label']}",
             "--network", network, *managed_runtime.CLOUD_DNS_ARGS, *arguments).decode("ascii").strip()
         if not re.fullmatch("[0-9a-f]{64}", identity):
             raise managed_runtime.RuntimeRefused("Docker did not identify the Cloud setup container.")
@@ -4416,7 +4416,7 @@ def stage_cloud_settings(guard, operation, profile, terminal):
         os.chown(stage, *managed_runtime.AGENT)
         args = ["auth", "add", "openrouter", "--type", "api-key", "--label", label] if adding else ["model", "--no-browser"]
         process = subprocess.run([
-            managed_runtime.DOCKER, "--host", "unix:///run/docker.sock", "run", "--rm", "-it",
+            managed_runtime.DOCKER, "--host", "unix:///run/docker.sock", "run", "--rm", "--pull", "never", "-it",
             "--network", "none", "--log-driver", "none", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--user", f"{managed_runtime.AGENT[0]}:{managed_runtime.AGENT[1]}",
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec", "--mount", f"type=bind,src={stage},dst=/opt/data",
@@ -4535,7 +4535,7 @@ def configure_cloud(reviewed, *, online=False, operation=None, profile="default"
                         process = subprocess.run([*engine, "start", "--attach", "--interactive", identity],
                                                  env=managed_runtime.ENGINE_ENV, check=False)
                 else:
-                    process = subprocess.run([*engine, "run", "--rm", "--network", "none", *arguments],
+                    process = subprocess.run([*engine, "run", "--rm", "--pull", "never", "--network", "none", *arguments],
                                              env=managed_runtime.ENGINE_ENV, check=False)
             if process.returncode in (130, -signal.SIGINT):
                 return protected_engine.PROVIDER_CANCELLED
@@ -7405,7 +7405,7 @@ def serve():
         with guard.lock:
             if guard.blocked:
                 return read_status()
-            guard.check()
+            guard.inspect(CODE)
             prior = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None
             pairing = model.helper.code
             running_cloud = model.role == "cloud"
@@ -7424,7 +7424,7 @@ def serve():
             return {"incident": managed_guard.incident_reference(guard),
                     "environments": [{"environment": role, "profiles": [], "running": None,
                                       "ready": False, "reason": reason} for role in managed_runtime.ROLES]}
-        guard.check()
+        guard.inspect(CODE)
         evidence = runtime.status()
         observed = model.observed()
         evidence["checkedAt"] = guard.checked

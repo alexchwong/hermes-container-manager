@@ -324,8 +324,8 @@ class LocalSessionTest(unittest.TestCase):
         with (
             patch.object(desk, "linux_desktop_release", return_value=new),
             patch.object(desk, "BWRAP", str(src)),
-            patch.object(desk, "unpack", return_value=None),
-            patch.object(desk, "cache_mark", side_effect=lambda *args: priv.write_record(receipt, changed)),
+            patch.object(desk, "unpack", side_effect=lambda *args: priv.write_record(receipt, changed)),
+            patch.object(desk, "cache_mark", side_effect=AssertionError("no icon change")),
             patch.object(desk, "register_desktop_entries", side_effect=AssertionError("no registration")),
         ):
             desk.install_package(state, plan, pen)

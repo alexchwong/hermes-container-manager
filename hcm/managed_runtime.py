@@ -15,7 +15,7 @@ import sys
 import tarfile
 import time
 
-from hcm import protected_engine
+from hcm import agent_release, protected_engine
 from hcm.cloud_boundary import PRIVATE, private_address
 from hcm.managed_files import UnixConnection
 from hcm.publication import descriptor, mount_identity
@@ -105,6 +105,10 @@ class RuntimeRefused(RuntimeError):
 
 class ResourceConflict(RuntimeRefused):
     """A successful inspection found an incompatible resource."""
+
+
+class ImageMissing(RuntimeRefused):
+    """Docker confirmed that the exact image reference is absent."""
 
 
 class RetainedFolderRefused(RuntimeRefused):
@@ -206,6 +210,11 @@ def inspect(kind, name):
         connection.request("GET", path)
         with connection.getresponse() as response:
             raw = response.read(2 * 1024**2 + 1)
+            if kind == "image" and response.status == 404 and len(raw) <= 2 * 1024**2:
+                error = json.loads(raw)
+                missing = {"No such image: " + name, "No such image: " + name.removeprefix("docker.io/")}
+                if isinstance(error, dict) and error.get("message") in missing:
+                    raise ImageMissing("The approved Hermes image is absent. Review setup or recovery to acquire it.")
             if response.status != 200 or len(raw) > 2 * 1024**2:
                 raise RuntimeRefused("Docker could not verify the requested resource. Check systemctl status docker and Docker storage space, then rescan Agents before repeating changes.")
             record = json.loads(raw)
@@ -587,11 +596,23 @@ class ManagedDocker:
 
     def verify_runtime_image(self, images=None):
         image = self.resolve_image(self.image_reference, images)
-        if self.identity is not None and (image.get("Id") != self.identity["configDigest"]
-                or image.get("Os") != "linux" or "linux/" + image.get("Architecture", "") != self.identity["platform"]
-                or not (image.get("RootFS") or {}).get("Layers")):
+        rootfs = image.get("RootFS")
+        if self.identity is not None and (image.get("Id") not in agent_release.image_ids(self.identity)
+                or image.get("Os") != "linux" or image.get("Architecture") != self.identity["platform"].split("/")[1]
+                or not isinstance(rootfs, dict) or not isinstance(rootfs.get("Layers"), list)
+                or not rootfs["Layers"]):
             raise ResourceConflict("The installed image does not match the reviewed Agent digest and platform. Review recovery in Agents.")
         return image
+
+    def prepare_image(self, *, before_pull=None, show_pull_output=False):
+        try:
+            return self.verify_runtime_image()
+        except (ImageMissing, ResourceConflict):
+            if before_pull:
+                before_pull()
+            print("Downloading the reviewed managed Hermes image.", flush=True)
+            run_engine("image", "pull", self.image_reference, timeout=900, show_pull_output=show_pull_output)
+            return self.verify_runtime_image()
 
     def cloud_home(self):
         return self.volume(verify_daemon(self.owner), "cloud-home")
@@ -643,7 +664,9 @@ class ManagedDocker:
             return images[reference]
         image = inspect("image", reference)
         accepted = {reference, reference.removeprefix("docker.io/")}
-        if not accepted.intersection(image.get("RepoDigests", [])) or not HASH.fullmatch(image.get("Id", "")):
+        references, observed_id = image.get("RepoDigests"), image.get("Id")
+        if (not isinstance(references, list) or not any(isinstance(item, str) and item in accepted for item in references)
+                or not isinstance(observed_id, str) or not HASH.fullmatch(observed_id)):
             raise RuntimeRefused("The pinned Hermes image could not be verified. Check registry access and Docker storage, then prepare the approved image in Agents.")
         if images is not None:
             images[reference] = image
@@ -812,7 +835,7 @@ class ManagedDocker:
     def create_role(self, role, image=None, transaction=None):
         policy = ROLES[role]
         arguments = [
-            "create", "--name", policy["name"], "--label", self.label(), "--restart", "no",
+            "create", "--name", policy["name"], "--pull", "never", "--label", self.label(), "--restart", "no",
             "--init", "--user", f"{AGENT[0]}:{AGENT[1]}", "--entrypoint", GATEWAY,
             "--mount", f"type=bind,src={POLICY / role},dst=/etc/hermes,readonly",
             "--network", policy["network"], "--ipc", "private", "--read-only",
@@ -900,7 +923,7 @@ class ManagedDocker:
             if expected_id:
                 raise RuntimeRefused("The installed copier is missing. Stop publication and review protected service repair or update in Agents.")
             run_engine(
-                "create", "--name", COPIER, "--label", self.label(), "--network", "none",
+                "create", "--name", COPIER, "--pull", "never", "--label", self.label(), "--network", "none",
                 "--read-only", "--user", f"{AGENT[0]}:{AGENT[1]}", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--ipc", "private", "--restart", "no",
                 "--tmpfs", "/opt/data:rw,noexec,nosuid,nodev", "--entrypoint", COPIER_ENTRY,
@@ -909,6 +932,12 @@ class ManagedDocker:
                 "--mount", f"type=bind,src={code},dst=/app,readonly",
                 self.image_reference, *COPIER_COMMAND,
             )
+        container = self.verify_copier(code, image, expected_id)
+        if not container.get("State", {}).get("Running"):
+            run_engine("start", container["Id"])
+        return container["Id"]
+
+    def verify_copier(self, code, image, expected_id):
         container = inspect("container", COPIER)
         if expected_id and container["Id"] != expected_id:
             raise RuntimeRefused("The installed copier was replaced. Stop publication and review protected service repair or update in Agents.")
@@ -931,9 +960,7 @@ class ManagedDocker:
                 or host.get("Tmpfs") != {"/opt/data": "rw,noexec,nosuid,nodev"}
                 or host.get("RestartPolicy", {}).get("Name") not in {"", "no"}):
             raise RuntimeRefused("The Library copier does not match its approved sandbox. Stop publication and review protected service repair or update in Agents.")
-        if not container.get("State", {}).get("Running"):
-            run_engine("start", container["Id"])
-        return container["Id"]
+        return container
 
     def prepare_file_volume(self, volume, *, reuse=False):
         with descriptor(volume, DIRECTORY) as root:

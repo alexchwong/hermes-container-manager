@@ -217,6 +217,8 @@ In **File Browser → Cloud Imports**, select a Cloud agent and upload files. **
 
 Use **Components → Managed Hermes → Uninstall both environments** or **Agents → Manage → Backup and recovery → Review removal**. Both remove Local and Cloud together. Close managed Desktop first. Opening the review stops nothing.
 
+Uninstall removes the managed Desktop launch entries and retains its downloaded packages. Reinstall reuses a matching package after verifying its checksum. Agent setup reuses a locally verified image when its digest and platform match the reviewed target. Reinstalling under the same protected identity keeps the recorded Agent version. HCM leaves Docker images in Docker storage.
+
 | Choice | Result |
 | --- | --- |
 | **Uninstall and back up data** | Saves both homes in a new private ZIP and verifies it before removing anything. If the backup fails, no data is removed and the service stays stopped until you repair it. |

@@ -53,7 +53,15 @@ class SetupTest(unittest.TestCase):
                                        side_effect=lambda path, record: path.write_text(json.dumps(record))))
         self.enable = self.enterContext(patch.object(service, "enable_protected_service"))
         self.enterContext(patch.object(docker, "verify_daemon", return_value=root))
-        self.enterContext(patch.object(docker, "inspect", side_effect=AssertionError("Unexpected Docker call")))
+        self.image_present = True
+
+        def inspect_image(kind, name):
+            self.assertEqual((kind, name), ("image", docker.IMAGE))
+            if not self.image_present:
+                raise docker.ImageMissing("Fixture image is absent")
+            return {"Id": "sha256:" + "a"*64, "RepoDigests": [name]}
+
+        self.enterContext(patch.object(docker, "inspect", side_effect=inspect_image))
         self.engine = self.enterContext(patch.object(docker, "run_engine", return_value=b""))
         self.prepare = self.enterContext(patch.object(docker.ManagedDocker, "prepare"))
         self.snapshot = self.enterContext(patch.object(service.managed_guard, "inventory", return_value={}))
@@ -64,10 +72,12 @@ class SetupTest(unittest.TestCase):
                 raise InterruptedError
             return b""
 
+        self.image_present = False
         self.engine.side_effect = stop
         with self.assertRaises(InterruptedError):
             service.install(self.state)
         self.engine.side_effect = None
+        self.image_present = True
         self.assertEqual(inventory.managed_installation(), "Incomplete")
         return service.recovery_records(self.state)["setupReference"]
 
@@ -137,12 +147,39 @@ class SetupTest(unittest.TestCase):
             boundary.write_text(json.dumps(record))
             boundary.chmod(0o600)
             self.assertEqual(service.runtime_for(config).image_reference, agent["image"])
+            boundary.write_text(json.dumps({**record, "image": agent["image"].split("@", 1)[1]}))
+            self.assertEqual(service.runtime_for(config).image_reference, agent["image"])
             boundary.write_text(json.dumps({**record, "image": local_image["Id"]}))
             with self.assertRaisesRegex(PermissionError, "config digest"):
                 service.runtime_for(config)
             boundary.write_text(json.dumps({k: v for k, v in record.items() if k != "agent"}))
             with self.assertRaisesRegex(PermissionError, "missing the Agent identity"):
                 service.runtime_for(config)
+
+    def check_reviewed_setup_reuses_image(self, store):
+        agent = agent_candidate()
+        image_id = agent["configDigest"] if store == "classic" else agent["image"].split("@", 1)[1]
+        image = {"Id": image_id, "Os": "linux", "Architecture": agent["platform"].split("/")[1],
+                 "RepoDigests": [agent["image"]], "RootFS": {"Layers": ["layer"]}}
+        with (patch.object(agent_release, "discover", return_value=agent),
+              patch.object(docker, "inspect", return_value=image)):
+            service.install(self.state, choice="fresh", agent=agent)
+        self.assertFalse(any(call.args[:2] == ("image", "pull") for call in self.engine.call_args_list))
+
+    def test_reviewed_setup_reuses_config_id(self):
+        self.check_reviewed_setup_reuses_image("classic")
+
+    def test_reviewed_setup_reuses_child_manifest_id(self):
+        self.check_reviewed_setup_reuses_image("containerd")
+
+    def test_setup_refuses_unavailable_image_inspection_without_pulling(self):
+        agent = agent_candidate()
+        with (patch.object(agent_release, "discover", return_value=agent),
+              patch.object(docker, "inspect", side_effect=docker.RuntimeRefused("Docker unavailable"))):
+            with self.assertRaises(protected_engine.EngineRefused):
+                service.install(self.state, choice="fresh", agent=agent)
+        self.assertFalse(any(call.args[:2] == ("image", "pull") for call in self.engine.call_args_list))
+        self.prepare.assert_not_called()
 
     def test_owner_change_or_disappearance_never_creates_a_new_install(self):
         ref = self.interrupt()
