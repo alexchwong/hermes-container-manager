@@ -916,11 +916,13 @@ def stage_homes(state, target, roots, transaction):
     return {home: {"before": identity(root), "after": identity(staged[home])} for home, root in roots.items()}
 
 
-def delete_contents(fd, mount, depth=0):
+def delete_contents(fd, mount, depth=0, *, keep=None):
     """Empty one verified directory through handles, without following links."""
     if depth > 128 or mount_identity(fd) != mount:
         raise PermissionError("A superseded directory crosses a mount. Preserve it for administrator review.")
     for name in os.listdir(fd):
+        if name == keep:
+            continue
         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
         if stat.S_ISDIR(info.st_mode):
             with descriptor(name, DIRECTORY, fd) as child:
@@ -1950,8 +1952,8 @@ def permanent_inventory(state, boundary, runtimes, volume_keys, units, *, classi
     return result
 
 
-def retire_object(path, expected, *, interrupted=False):
-    """Only a protected intent may resume removal of an already partially emptied tree."""
+def retire_object(path, expected, *, interrupted=False, tracking_record=None):
+    """Retire a verified object, keeping a tracking record until the tree is empty."""
     if not os.path.lexists(path):
         if interrupted:
             return
@@ -1963,7 +1965,13 @@ def retire_object(path, expected, *, interrupted=False):
             with descriptor(path.name, DIRECTORY, parent) as child:
                 if file_identity(child) != expected["directory"]:
                     raise rejected("The directory was replaced. Preserve its contents.")
-                delete_contents(child, mount_identity(parent))
+                delete_contents(child, mount_identity(parent), keep=tracking_record)
+                if tracking_record is not None:
+                    if os.listdir(child) != [tracking_record]:
+                        raise rejected("The temporary copy changed during cleanup. Check protected storage before retrying.")
+                    # Make data removal durable before dropping the record used on retry.
+                    os.fsync(child)
+                    os.unlink(tracking_record, dir_fd=child)
             os.rmdir(path.name, dir_fd=parent)
         else:
             if deletion_identity(path) != expected:

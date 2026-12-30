@@ -1005,7 +1005,7 @@ def clear_maintenance_copies(installation):
         raise PermissionError("Review unexpected mounts in protected storage.")
     copies, _ = managed_backup.maintenance_copies(STATE, installation)
     for name, identity in copies.items():
-        managed_backup.retire_object(STATE / "maintenance-copies" / name, identity)
+        managed_backup.retire_object(STATE / "maintenance-copies" / name, identity, tracking_record="temporary.json")
 
 
 def managed_networks():

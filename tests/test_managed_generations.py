@@ -613,6 +613,34 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual((unknown / "marker").read_text(), "keep")
         self.assertTrue(self.snapshot.is_dir())
 
+    def test_interrupted_maintenance_copy_cleanup_keeps_ownership_until_retry(self):
+        service = managed_service
+        temporary = managed_backup.snapshot(self.root, self.volumes, self.boundary, temporary=True)
+        installation = self.boundary["installation"]
+        listdir, unlink = os.listdir, os.unlink
+
+        def marker_first(path):
+            return sorted(listdir(path), key=lambda name: (name != "temporary.json", name))
+
+        def interrupt_with_private_data_left(path, *args, **kwargs):
+            if path == "marker" and kwargs.get("dir_fd") is not None:
+                raise InterruptedError("maintenance cleanup stopped")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(service, "STATE", self.root):
+            with (patch.object(os, "listdir", side_effect=marker_first),
+                  patch.object(os, "unlink", side_effect=interrupt_with_private_data_left),
+                  self.assertRaisesRegex(InterruptedError, "maintenance cleanup stopped")):
+                service.clear_maintenance_copies(installation)
+            copies, unknown = managed_backup.maintenance_copies(self.root, installation)
+            self.assertEqual(set(copies), {temporary.name})
+            self.assertEqual(unknown, 0)
+            self.assertEqual((temporary / "cloud-home/marker").read_text(), "current")
+            service.clear_maintenance_copies(installation)
+        self.assertFalse(temporary.exists())
+        self.assertTrue(self.snapshot.is_dir())
+        self.assertTrue(all((path / "marker").read_text() == "current" for path in self.volumes.values()))
+
     def test_keep_envelope_refuses_old_reinstall_and_removal_choices(self):
         retained = self.root / "retained.json"
         with (patch.object(managed_service, "STATE", self.root),
