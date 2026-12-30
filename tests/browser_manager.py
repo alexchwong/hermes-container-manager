@@ -471,6 +471,30 @@ def privileged_progress(t):
         if status == "interrupted":
             t.see("Terminal closed before verification.")
 
+    for width, terminal in ((1340, "launcher"), (420, "window")):
+        t.page.set_viewport_size({"width": width, "height": 760})
+        for operation, message in (
+            ("assign-servers", "Server assignments verified."),
+            ("dispatch", "Protected dispatch policy saved."),
+            ("remove-profile", "Profile removal verified."),
+            ("credentials", "Credential removal verified."),
+            ("portable-export", "Private encrypted copy verified."),
+        ):
+            display = dict(terminal=terminal, family="managed", operation=operation)
+            t.overview["privilegedWork"] = display
+            t.values["managed/result"] = dict(status="pending", **display)
+            before = len(t.calls)
+            t.open()
+            dialog = t.page.get_by_role("dialog")
+            expect(dialog.get_by_role("heading")).to_be_focused()
+            t.values["managed/result"] = dict(status="verified", message=message)
+            if operation == "portable-export":
+                t.values["managed/result"]["portable"] = dict(id=ID, digest=REF, size=1024, exported=True)
+            expect(dialog).to_have_count(0)
+            t.see(message)
+            t.overview.pop("privilegedWork")
+            assert not any(path == "managed/apply" for path, _ in t.calls[before:])
+
 
 def partial_setup(t):
     t.values["managed/result"] = dict(status="verified", detailState="incomplete")
@@ -2151,9 +2175,12 @@ def A12(t):
         path = "" if name.endswith("html") else name
         with urllib.request.urlopen(f"http://{t.app.authority}/{path}") as response:
             assert response.read() == (root / name).read_bytes(), name
+    t.values["inventory"] = {"parts": {"hermes": {"paths": ["/home/owner/.hermes/hermes-agent"], "version": "0.23.0"}}}
     t.open()
     expect(t.page.locator("nav button")).to_have_count(3)
     expect(t.button("Managed Hermes")).to_be_visible()
+    t.see("Independent Hermes")
+    t.see("0.23.0")
 
 
 def deadlines(t):

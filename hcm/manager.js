@@ -1072,7 +1072,7 @@
       foreground(() => monitor({ family: "workflow", title: "Workflow", body: {} }));
     else if (data.privilegedWork) {
       const { family, operation, terminal } = data.privilegedWork;
-      foreground(() => monitor({ family, title: "Administrator action in progress", body: { operation }, terminal }));
+      foreground(() => monitor({ family, title: "Administrator action in progress", body: { operation }, terminal, resumed: true }));
     } else if (pending?.stage || pending?.next) stage(pending.next || pending, null);
     else if (pending?.status === "interrupted" && pending.operation === "setup" && desktopSetupStopped(pending))
       setupStopped(pending);
@@ -1425,6 +1425,7 @@
   function dashboard() {
     const release = (v, app) =>
       (v || "Unknown") + " · " + (releases[app]?.latest || releases[app]?.status || "Checking…");
+    const independent = inventory?.parts?.hermes;
     const active = roles.filter((role) => rowFor(role)?.running);
     const summary =
       checked(boundary) && roles.every((role) => typeof rowFor(role).running === "boolean")
@@ -1442,6 +1443,8 @@
         small("Storage checks cannot establish LAN or VPN protection.") +
         "<h3>Versions</h3>" +
         line("Hermes Agent", boundary?.agentVersion, "gateway") +
+        (independent?.paths?.length ? line("Independent Hermes", independent.version || "Detected") +
+          independent.paths.map(small).join("") : "") +
         line("Hermes Desktop", release(data.desktopVersion, "desktop-linux"), "monitor") +
         (olderDesktopNotice ? small("Earlier managed Desktop files can be removed with the HCM version that made them.") : "") +
         line("HCM", release(data.appVersion, "hcm"), "box") +
@@ -1791,6 +1794,10 @@
   }
   async function verified(entry, p, savedInventory) {
     const op = entry.body.operation;
+    if (entry.resumed && ["assign-servers", "dispatch", "remove-profile", "credentials", "portable-export"].includes(op)) {
+      // Reload restores the terminal job without the original action's selection.
+      return notice((p.message || "Administrator operation finished.") + " Check the latest status before continuing.");
+    }
     if (op === "assign-servers") {
       const changes = Object.entries(entry.body.assignments);
       if (!available() || !serverListVerified()) return lost(entry);
