@@ -738,6 +738,32 @@ class LifecyclePlanTest(unittest.TestCase):
         self.assertEqual(plan["agent"], agent)
         self.assertIn("Use the reviewed Agent release.", plan["settings"])
 
+    @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
+    def test_cancelling_backup_key_selection_never_starts_restore(self):
+        source = self.state / "restore.zip"
+        self.make_reviewed_zip(source)
+        saved_backup = CombinedBackupTest.receipt
+        privilege.remember_backup(self.state, saved_backup)
+        for selection in ({"source": str(source)}, {"backup": saved_backup["id"]}):
+            with self.subTest(selection=selection):
+                plan = self.plan("portable-restore", reference=None, destination_reference="b" * 64, **selection)
+                code = privilege.code_for(plan)
+                record = self.state / f"privilege-{code}.json"
+                privilege.write_record(record, {"status": "pending", "plan": plan})
+                with (patch("builtins.open", mock_open()), patch("builtins.print"),
+                      patch("builtins.input", return_value=""), patch("signal.signal"),
+                      patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+                      patch.object(privilege.backup_envelope, "read_key", side_effect=FileNotFoundError),
+                      patch.object(privilege, "verify_policy") as authenticate,
+                      patch.object(subprocess, "run", return_value=result()) as command):
+                    self.assertEqual(privilege.run(self.state, code), 1)
+                authenticate.assert_not_called()
+                self.assertEqual([entry.args[0] for entry in command.call_args_list], [[SUDO, "-k"]])
+                saved = json.loads(record.read_text())
+                self.assertEqual(saved["status"], "cancelled")
+                self.assertEqual(saved["completed"], [])
+                self.assertFalse(list(self.state.glob("backup-key-*.json")))
+
     def test_portable_operations_never_pass_owner_path_to_the_privileged_entry(self):
         import sys
         from hcm.privilege import export_portable

@@ -1213,7 +1213,11 @@ def run(state, code):
             except (FileNotFoundError, backup_envelope.BackupKeyError):
                 key = None
             if key is None or key["id"] != key_id:
-                selected = Path(input(f"Absolute path to backup key {key_id} (Enter cancels): "))
+                answer = input(f"Absolute path to backup key {key_id} (Enter cancels): ")
+                if not answer:
+                    result["status"] = "cancelled"
+                    raise ValueError("Backup key selection cancelled. No administrator steps ran.")
+                selected = Path(answer)
                 if not selected.is_absolute() or backup_envelope.read_key(selected, owner)["id"] != key_id:
                     raise ValueError("Choose the original key file for this backup, then review the backup again.")
                 backup_key_selection = state / f"backup-key-{plan['nonce']}.json"
