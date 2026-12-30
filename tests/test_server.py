@@ -1082,9 +1082,13 @@ class LocalSessionTest(unittest.TestCase):
             self.assertIn("sudo apt install xterm", error["error"])
 
     def test_retired_plans_are_refused_before_starting_a_terminal(self):
-        with patch("hcm.server.subprocess.Popen") as terminal:
+        with (patch("hcm.server.subprocess.Popen") as terminal,
+              patch("hcm.server.sudo_terminal", return_value="/usr/bin/xterm")):
             for source in ("llmster", "windows-llmster", "lmstudio", "windows-lmstudio"):
                 request = dict(operation="model-bind", modelVendor=source, environment="local", reference="a"*64)
+                self.assertEqual(self.request("/api/managed/plan", "POST", request, **self.auth())[0], 409)
+            for role in ("cloud", "local"):
+                request = dict(operation="model-stop", environment=role, reference="a"*64)
                 self.assertEqual(self.request("/api/managed/plan", "POST", request, **self.auth())[0], 409)
             for action in ("install", "configure", "start", "load-saved", "update", "apply-reload"):
                 self.assertEqual(self.request("/api/models/plan", "POST", {"action": action}, **self.auth())[0], 409)

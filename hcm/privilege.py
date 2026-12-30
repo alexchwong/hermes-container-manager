@@ -32,7 +32,7 @@ UNCHANGED_REMOVALS = {"removal-unstarted", "removal-changed", "removal-blocked",
 PROVIDER_OPERATIONS = {"cloud-provider", "cloud-provider-online",
                        "cloud-select-default", "cloud-settings-recover", "cloud-approve-servers", "cloud-withdraw-servers"}
 INSTALLED_MUTATIONS = (PROVIDER_OPERATIONS - {"cloud-settings-recover"}) | {
-    "credentials", "dispatch", "helper-pair", "helper-unpair", "model-stop", "recheck", "recover-writer",
+    "credentials", "dispatch", "helper-pair", "helper-unpair", "recheck", "recover-writer",
     "remove-managed", "remove-profile",
 }
 COMBINED_BACKUP = "portable-create-export"
@@ -616,25 +616,19 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
                              "The setup terminal will have Cloud network access for provider sign-in."
                              if operation == "cloud-provider-online" else "The setup process has no network access."]}
 
-    if operation in {"model-stop", "recover-writer"}:
+    if operation == "recover-writer":
         if (not isinstance(reference, str) or not re.fullmatch("[a-f0-9]{64}", reference)
                 or environment not in ("cloud", "local")):
             raise ValueError("Rescan and choose the managed environment.")
         action = ["/usr/bin/python3", "-I", str(CODE / "hcm/managed_service.py"), operation, reference,
                   "--environment", environment]
-        if operation == "recover-writer":
-            effect = f"Stop the reviewed paused writer for {environment.title()} Hermes."
-            next_step = ("Review Local model access again before starting Hermes." if environment == "local"
-                         else "Review the configured Cloud provider before starting Hermes.")
-            return {**with_sudo([action], effect), "kind": "managed", "operation": operation,
-                    "nonce": nonce, "reference": reference, "environment": environment,
-                    "target": environment.title() + " Hermes",
-                    "settings": ["Keep the files and completed transfers.", next_step],
-                    "warnings": ["Active sessions in the affected environment will end."]}
-        effect = f"Stop the former model route for {environment.title()} Hermes."
+        effect = f"Stop the reviewed paused writer for {environment.title()} Hermes."
+        next_step = ("Review Local model access again before starting Hermes." if environment == "local"
+                     else "Review the configured Cloud provider before starting Hermes.")
         return {**with_sudo([action], effect), "kind": "managed", "operation": operation, "nonce": nonce,
                 "reference": reference, "environment": environment, "target": environment.title() + " Hermes",
-                "settings": [], "warnings": ["The protected service briefly pauses during this change."]}
+                "settings": ["Keep the files and completed transfers.", next_step],
+                "warnings": ["Active sessions in the affected environment will end."]}
     if operation in {"restore", "migrate-storage", "migrate-image"}:
         raise ValueError("This maintenance operation has retired. Use Storage & Backups to review a portable restore.")
     if operation == "repair-service":

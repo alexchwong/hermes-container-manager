@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from hcm import managed_guard, managed_service as service
+from hcm import managed_guard, managed_service as service, privilege
 from test_vendor_model_route import VendorRouteTest as _VendorFixtures
 from vendor_api_fixture import TOKEN
 
@@ -161,18 +161,18 @@ class AssignmentTest(unittest.TestCase):
                 stop.reset_mock()
                 self.start.reset_mock()
                 with self.assertRaisesRegex(PermissionError, "paused process"):
-                    service.select_model("0" * 64, role, recover_writer=True)
+                    service.recover_paused_writer("0" * 64, role)
                 stop.assert_not_called()
                 stopped = {"Running": False, "Paused": False}
                 for observed in (paused, {"Id": "other", "State": stopped}):
                     evidence = iter((paused, observed))
                     runtime.role.side_effect = lambda name, _: next(evidence) if name == role else idle
                     with self.assertRaisesRegex(PermissionError, "verified stopped"):
-                        service.select_model(reviewed, role, recover_writer=True)
+                        service.recover_paused_writer(reviewed, role)
                 self.start.assert_not_called()
                 evidence = iter((paused, {"Id": identity, "State": stopped}))
                 runtime.role.side_effect = lambda name, _: next(evidence) if name == role else idle
-                service.select_model(reviewed, role, recover_writer=True)
+                service.recover_paused_writer(reviewed, role)
                 self.start.assert_called_once()
                 self.assertEqual(before, (self.route.read_bytes(), self.policy.read_bytes()))
 
@@ -338,8 +338,9 @@ class AssignmentTest(unittest.TestCase):
                 self.apply(dict.fromkeys(self.keys, "neither"))
             before = managed_guard.private_record(self.route)
             reference = service.model_reference(self.guard.expected, before)
-            with self.assertRaises(PermissionError):
-                service.select_model(reference, "local", "windows-lmstudio")
+            with self.assertRaises(ValueError):
+                privilege.managed_plan(self.route.parent, "fixture", "model-bind", reference, "local",
+                                       model_vendor="windows-lmstudio")
             self.assertEqual(managed_guard.private_record(self.route), before)
             self.assertIn(self.two.authority[4], service.reserved_ports())
 

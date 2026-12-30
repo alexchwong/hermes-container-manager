@@ -96,10 +96,10 @@ class LocalLaunch(unittest.TestCase):
                 "--source", "lmstudio", "--port", "1234", "--pid", "123", "--reviewed-start", "10"]
         with (patch("sys.argv", args), patch("os.geteuid", return_value=0),
               patch("sys.stdin.isatty", return_value=True), patch("sys.stderr"),
-              patch.object(managed_service, "select_model") as select):
+              patch.object(managed_service, "recover_paused_writer") as recover):
             with self.assertRaises(SystemExit):
                 managed_service.main()
-            select.assert_not_called()
+            recover.assert_not_called()
 
     def test_private_window_uses_reviewed_role(self):
         for role in ("local", "cloud"):

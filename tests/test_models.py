@@ -1,4 +1,6 @@
 """Replay and interruption at the retired model boundaries."""
+from contextlib import redirect_stderr
+import io
 from pathlib import Path
 import subprocess
 import sys
@@ -24,8 +26,13 @@ class Retirement(unittest.TestCase):
             for operation in ("model-bind", "model-reconnect"):
                 with self.assertRaisesRegex(ValueError, "supported Local"):
                     privilege.current_plan(self.state, dict(kind="managed", operation=operation, modelVendor=vendor))
-            with self.assertRaises(PermissionError):
-                managed_service.select_model("old", "local", vendor)
+        for operation in ("model-bind", "model-reconnect", "model-stop"):
+            args = ["managed_service", operation, "a" * 64, "--environment", "local"]
+            with (patch.object(sys, "argv", args), redirect_stderr(io.StringIO()) as error,
+                  self.assertRaises(SystemExit) as refused):
+                managed_service.main()
+            self.assertEqual(refused.exception.code, 2)
+            self.assertIn("invalid choice", error.getvalue())
         for action in ("watchdog", "start", "restart", "repair"):
             result = subprocess.run([sys.executable, "-m", "hcm.models", str(self.state), action],
                                     capture_output=True, text=True)

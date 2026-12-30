@@ -594,14 +594,14 @@ class LocalModelAuthorityTest(unittest.TestCase):
         self.assertIsNone(paused_writer_reference(guard, binding, "local"))
 
     def test_single_model_plans_never_reopen_either_role(self):
-        from hcm.managed_service import select_model
         from hcm.privilege import current_plan, managed_plan
 
         for role in ("cloud", "local"):
-            with self.assertRaises(PermissionError):
-                select_model("0" * 64, role=role, source="lmstudio")
             with self.assertRaises(ValueError):
                 managed_plan(None, "nonce", "model-bind", "0"*64, role)
             with self.assertRaises(ValueError):
                 current_plan(None, dict(kind="managed", operation="model-bind", environment=role,
                                         reference="0"*64, modelVendor="lmstudio"))
+            with self.assertRaises(ValueError):
+                current_plan(None, dict(kind="managed", operation="model-stop", environment=role,
+                                        reference="0"*64))

@@ -5939,10 +5939,8 @@ def server_mode(record, owner):
     return bool(checked_assignments(record, owner) or record.get("pendingServers"))
 
 
-def select_model(reference, role=None, source=None, *, recover_writer=False):
-    """Only stop a legacy binding or recover a paused writer."""
-    if source is not None:
-        raise PermissionError("Single-model approval is retired. Review server assignments.")
+def recover_paused_writer(reference, role):
+    """Recover a paused writer through the reviewed environment."""
     config = owner_configuration()
     if (int(os.environ.get("SUDO_UID", "0")) != config["owner"]
             or Path(__file__).resolve() != CODE / "hcm/managed_service.py"):
@@ -5951,8 +5949,6 @@ def select_model(reference, role=None, source=None, *, recover_writer=False):
     with state_lock() as state:
         guard = managed_guard.Guard(runtime, STATE, installed_files())
         prior = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None
-        if server_mode(prior, config["owner"]) and not recover_writer:
-            raise PermissionError("Use Configure Local Providers to change server assignments.")
         if retired_binding(prior) or (prior and "retired" in prior):
             raise PermissionError("Complete the reviewed service update before connecting LM Studio.")
         if guard.blocked or pending_maintenance():
@@ -5962,33 +5958,24 @@ def select_model(reference, role=None, source=None, *, recover_writer=False):
             raise PermissionError("The managed installation changed. Refresh Agents, check the current selection and approve a new plan.")
         # Paused file writers belong to a role. Stopping one does not withdraw
         # server assignments or replace the protected provider list.
-        stop_only = recover_writer and (bool(prior and prior.get("version") == 2)
-                                        or role == "cloud" and (not prior or prior["role"] != role or not prior["enabled"]))
-        if not stop_only and (not prior or retired_binding(prior) or prior.get("version") == 2
-                                                 or not prior["enabled"] or prior["role"] != role):
+        stop_only = (bool(prior and prior.get("version") == 2)
+                     or role == "cloud" and (not prior or prior["role"] != role or not prior["enabled"]))
+        if not stop_only and (not prior or not prior["enabled"] or prior["role"] != role):
             raise ValueError("There is no configured model route to stop. Refresh Models or stop an independent server through its own controls.")
-        expected = (paused_writer_reference(guard, prior, role) if recover_writer
-                    else model_reference(guard.expected, prior))
+        expected = paused_writer_reference(guard, prior, role)
         if expected is None or expected != reference:
             raise PermissionError("The reviewed route or paused process changed. Refresh Agents and review the current affected environment.")
-        if stop_only:
-            subprocess.run([SYSTEMD, "stop", SERVICE], check=True, timeout=190)
-            guard.check()
-            stopped = runtime.role(role, guard.expected["image"])
-            if (stopped["Id"] != guard.expected["roles"][role]
-                    or stopped["State"]["Running"] or stopped["State"]["Paused"]):
-                raise PermissionError("The reviewed writer could not be verified stopped.")
-            start_after_review()
-            return
-        if role == "local" and runtime.role("cloud", guard.expected["image"])["State"]["Running"]:
+        if not stop_only and role == "local" and runtime.role("cloud", guard.expected["image"])["State"]["Running"]:
             raise PermissionError("Stop Cloud through Agents before changing Local model authority.")
         subprocess.run([SYSTEMD, "stop", SERVICE], check=True, timeout=190)
         guard.check()
-        if recover_writer:
-            stopped = runtime.role(role, guard.expected["image"])
-            if (stopped["Id"] != guard.expected["roles"][role]
-                    or stopped["State"]["Running"] or stopped["State"]["Paused"]):
-                raise PermissionError("The original writer could not be verified stopped. Preserve the files and seek administrator recovery in Agents.")
+        stopped = runtime.role(role, guard.expected["image"])
+        if (stopped["Id"] != guard.expected["roles"][role]
+                or stopped["State"]["Running"] or stopped["State"]["Paused"]):
+            raise PermissionError("The reviewed writer could not be verified stopped. Preserve the files and review recovery in Agents.")
+        if stop_only:
+            start_after_review()
+            return
         path = policy_paths()[role]
         original_policy = path.read_bytes()
         profiles = runtime.profiles(managed_runtime.verify_daemon(config["owner"]), role)
@@ -8154,7 +8141,7 @@ def main():
                                               "remove-managed", "resume-removal", "reinstall", "install-after-purge", "repair-service",
                                               *DELETE_TARGETS, *AGENT_OPERATIONS, "agent-recover", "portable-handoff", "portable-inspect", "portable-restore", "portable-recover",
                                               "portable-create", "portable-create-export", "portable-export", "inspect-cloud", "inspect-storage", "inspect-recovery", "recover-update",
-                                              "cloud-select-default", *CLOUD_SERVERS, "cloud-settings-recover", "assign-servers", "windows-startup", "system-startup", "model-stop", "recover-writer", "cloud-provider", "cloud-provider-online", "helper-pair", "helper-unpair"))
+                                              "cloud-select-default", *CLOUD_SERVERS, "cloud-settings-recover", "assign-servers", "windows-startup", "system-startup", "recover-writer", "cloud-provider", "cloud-provider-online", "helper-pair", "helper-unpair"))
     parser.add_argument("owner_state", nargs="?", type=Path)
     parser.add_argument("--state-fd", type=int)
     parser.add_argument("--input-fd", type=int)
@@ -8285,8 +8272,8 @@ def main():
             change_provider_startup(args.operation, str(args.owner_state), json.loads(args.assignments), args.review_until)
         elif args.operation == "assign-servers" and args.owner_state and args.assignments:
             review_assignments(str(args.owner_state), json.loads(args.assignments), args.review_until)
-        elif args.operation in {"model-stop", "recover-writer"} and args.owner_state and args.environment:
-            select_model(str(args.owner_state), args.environment, recover_writer=args.operation == "recover-writer")
+        elif args.operation == "recover-writer" and args.owner_state and args.environment:
+            recover_paused_writer(str(args.owner_state), args.environment)
         elif args.operation in {"helper-pair", "helper-unpair"} and args.owner_state is None:
             pair_helper(args.operation, args.reference)
         elif args.operation == "serve" and args.owner_state is None:
