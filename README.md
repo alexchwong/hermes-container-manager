@@ -135,7 +135,7 @@ Use Ctrl/Cmd or Shift to select multiple entries. **Move to…** supports keyboa
 
 Profiles in one runtime share its files and credentials. Treat Cloud publications as untrusted reference material. Owner credentials, administrator privileges and direct Windows control of WSL are outside the ordinary access boundary.
 
-On Ubuntu, bind each LM Studio server to a different port on 127.0.0.1. In **Managed Hermes → Local Hermes → Configure model servers**, choose **Local** for each server you trust, then **Apply**. Check each port and executable digest in the private terminal. Use a dedicated token if authentication is enabled. Without authentication, other users on the same computer could use the server. Servers can log requests.
+On Ubuntu, bind each LM Studio server to a different port on 127.0.0.1. In **Managed Hermes → Local Hermes → Configure model servers**, choose **Local** for each server you trust, then **Apply**. Review the server and port in the private terminal. Use a dedicated token if authentication is enabled. Without authentication, other users on the same computer could use the server. Servers can log requests.
 
 For Ubuntu Ollama or llama.cpp, choose **Local**, **Cloud** or **Neither**. Cloud keeps internet access. Moving a server between environments takes two reviews. After access closes, stop the server and its workers, restart it yourself and review again. HCM checks that the previous processes have exited.
 
@@ -310,7 +310,7 @@ Save work in **all** WSL distributions before running `wsl --shutdown` in PowerS
 2. In **Managed Hermes → Local Hermes → Providers** choose **Open Windows helper**. If Ubuntu cannot start Windows programs, for example after WSL hardening, HCM shows a command to paste into Windows PowerShell.
 3. In that window check each program's location, SHA-256 and address, then type `yes`.
 4. Choose **Pair Windows helper** and paste the window's code into the private terminal.
-5. In **Configure model servers** choose **Local** for each Windows LM Studio server, then **Apply**. Verify the account, server and CLI digest in the private terminal. Compare the CLI digest with `Get-FileHash "$env:USERPROFILE\.lmstudio\bin\lms.exe"` in PowerShell. Enter a dedicated API token if prompted.
+5. In **Configure model servers** choose **Local** for each Windows LM Studio server, then **Apply**. Review the server and port in the private terminal. Enter a dedicated API token if prompted.
 
 HCM uses that CLI through the paired window to check LM Link. Keep Link off. Enabling it between checks can expose prompts to other devices for up to two minutes. A missing CLI or uncertain result blocks access. Disable Link, check the CLI and rescan.
 
