@@ -556,6 +556,8 @@ def direct_upload(browser, fixture, width):
 
 def queued_download(browser, fixture, width):
     root = fixture.directory / "safe"
+    for name in ("Checks.pdf", "Agents.pdf"):
+        (root / name).write_bytes(b"example")
     (root / "Archive").mkdir()
     (root / "notes.txt").write_bytes(b"original")
     with browser.new_page(viewport={"width": width, "height": 840}) as page:
@@ -567,6 +569,14 @@ def queued_download(browser, fixture, width):
         page.goto("http://" + fixture.server.authority + "/#" + fixture.server.token)
         button(files_label).click()
         button("Local Safe").click()
+        for name in ("Checks.pdf", "Agents.pdf"):
+            page.get_by_role("treeitem", name=name).click()
+            with page.expect_download() as result:
+                button("Download " + name).click()
+            assert result.value.suggested_filename == name
+            expect(page.locator(".hc-explorer-info")).to_contain_text(name + " · Sent to browser")
+            if width < 650:
+                button("Back to explorer").click()
         page.get_by_role("treeitem", name="notes.txt").click()
         button("Move to…").click()
         button("Archive").click()

@@ -376,7 +376,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
                                or not isinstance(source, str) or not 0 < len(source) <= 4096):
         raise ValueError("Choose a single external ZIP backup.")
     if destination_reference is not None and (operation != "portable-restore" or reference is not None
-            or not isinstance(destination_reference, str) or not re.fullmatch(r"[a-f0-9]{64}", destination_reference)):
+            or not isinstance(destination_reference, str) or not re.fullmatch(r"(?:backups-only:)?[a-f0-9]{64}", destination_reference)):
         raise ValueError("Review the destination again before restoring.")
     from hcm.managed_service import AGENT_OPERATIONS, CODE, MODULES, service_version
 
@@ -529,9 +529,10 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
 
             args.extend(["--archive-digest", review["digest"], "--summary-reference", summary_reference(review["summary"]),
                          "--key-selection", nonce])
+        installing = agent is not None or (destination_reference or "").startswith("backups-only:")
         effect = {"portable-inspect": "Check the selected portable ZIP without replacing any data.",
                   "portable-restore": ("Continue the interrupted restore using the same ZIP." if reference else
-                                       "Install managed Hermes and restore the selected backup." if agent else
+                                       "Install managed Hermes and restore the selected backup." if installing else
                                        "Replace both homes and stores with the selected backup."),
                   "portable-recover": ("Keep the restored files as shown and finish cleanup." if choice == "keep" else
                                        "Recover the reviewed interrupted restore.")}[operation]

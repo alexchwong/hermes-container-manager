@@ -729,7 +729,7 @@
       ["Ubuntu contacts the approved registry only if the recorded image needs downloading."]);
     if (op === "portable-restore" || op === "portable-inspect") return fields(
       op === "portable-restore" ? body.reference ? "Continue the interrupted restore using the same ZIP." :
-        body.agent ? "Install managed Hermes and restore the selected backup." :
+        body.agent || body.destinationReference?.startsWith("backups-only:") ? "Install managed Hermes and restore the selected backup." :
         "Replace both homes and stores with the selected backup." :
         "Check the selected portable ZIP without replacing any data.",
       [op === "portable-restore" ? body.agent ? "Use the reviewed Agent release." : "Use the recorded Agent for this restore." :
@@ -765,8 +765,11 @@
       requireMatch(valid(reference));
       body.destinationReference = reference;
     } else if (spec.reviewDestination === "retained") {
-      requireMatch(valid(storage?.restoreDestination));
-      body.destinationReference = storage.restoreDestination;
+      const destination = storage?.restoreDestination;
+      requireMatch(recovery?.state === "backups-only"
+        ? typeof destination === "string" && /^backups-only:[a-f0-9]{64}$/.test(destination)
+        : valid(destination));
+      body.destinationReference = destination;
     } else if (spec.reviewDestination === "clean") {
       const { agent } = await api("backup/restore-agent", {});
       requireMatch(agent?.version);
@@ -788,6 +791,7 @@
       return;
     }
     requireMatch(same(before, identity()) && (!current || current()));
+    if (spec.reviewDestination && !spec.direct) requireMatch(directPlan(body, plan));
     if (family === "workflow") {
       if (body.operation === "upgrade" && hcmUpdate() && plan.stage === "review")
         requireMatch(plan.components?.hcm?.eligible && plan.steps?.[0]?.release?.version === releases.hcm.latest);
@@ -3005,7 +3009,7 @@
       releaseTransfers();
       releaseTransfers = null;
       if (op.type === "download" && !fileOperation && !op.previous) {
-        fileNotice = op.message || op.items[0].name + " · Sent to browser";
+        fileNotice = op.message ? guide(op.message) : op.items[0].name + " · Sent to browser";
       } else if (fileOperation?.stage === "review") finishedDuringReview = op;
       else fileOperation = explorer ? op : null;
       renderFileBrowser();
@@ -4222,8 +4226,8 @@
         ? "Agent read/write · /library/files/ · No Safe access"
         : "Agent read/write · /safe/files/ · Published Library read-only";
     explorer.querySelector(".hc-explorer-info").textContent =
-      folderError || fileNotice
-        ? guide(folderError || fileNotice)
+      folderError ? guide(folderError)
+        : fileNotice ? fileNotice
         : root?.loading
           ? "Loading files…"
           : !writable

@@ -3342,18 +3342,24 @@ def restore_live_references(roots):
             for area, path in roots.items()}
 
 
+def restore_reference(origin, review, live):
+    # Only a backups-only restore reuses a recorded Agent without replacing data.
+    digest = managed_guard.reference([origin, review, live])
+    return "backups-only:" + digest if origin == "backups-only" else digest
+
+
 def installed_restore_review(guard, root):
     review = removal_review(guard)[0]
     if review["running"]:
         protected_engine.refuse("restore-running")
     roots = {area: guard.runtime.volume(root, area) for area in managed_runtime.VOLUMES if area != "copy"}
-    return managed_guard.reference(["installed", review["reference"], restore_live_references(roots)])
+    return restore_reference("installed", review["reference"], restore_live_references(roots))
 
 
 def retained_restore_review(runtime, root, record):
     origin = "kept" if record["mode"] == "keep" else "backups-only"
     roots = {area: runtime.volume(root, area) for area in managed_runtime.VOLUMES} if origin == "kept" else {}
-    return managed_guard.reference([origin, removal_reference(record), restore_live_references(roots)])
+    return restore_reference(origin, removal_reference(record), restore_live_references(roots))
 
 
 def check_prepared_areas(record, runtime, root):
@@ -3411,7 +3417,7 @@ def restore_locked(owner_state, fd, stream, digest, root, owner, *, clean_runtim
         live_review = {area: managed_guard.reference(entries) for area, entries in live_lists.items()}
         if destination_reference is not None:
             reference = review["reference"] if origin == "installed" else review
-            if managed_guard.reference([origin, reference, live_review]) != destination_reference:
+            if restore_reference(origin, reference, live_review) != destination_reference:
                 protected_engine.refuse("recovery-changed")
         if (origin == "installed" and removal_review(guard)[0] != review
                 or restore_live_references(live_roots) != live_review):
@@ -6729,7 +6735,7 @@ class RunningModel:
                 except (OSError, ValueError, managed_runtime.RuntimeRefused):
                     provider = "invalid"
             notes = {
-                "blocked": "Cloud cannot use LM Studio, llmster or an unassigned local address. Review the provider in Hermes and use the exact Cloud server address from Models.",
+                "blocked": "Cloud cannot use LM Studio, llmster or an unassigned local address. In Local Hermes → Configure model servers, copy the assigned Cloud address and use it in your Hermes provider settings.",
                 "invalid": "Cloud provider routing could not be verified. Review the Cloud configuration before launching.",
             }.get(provider)
             if notes is None:

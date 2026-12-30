@@ -1,5 +1,8 @@
 # Development
 
+- Restore prompts distinguish installing with only backups left from replacing existing data.
+- File System keeps the original filename in download notices.
+
 - Profile and saved-key removal warn of permanent loss. Dispatch and Agent switches no longer create recovery copies.
 
 - Approving LM Studio on Ubuntu no longer asks for a checksum. HCM records it on approval.

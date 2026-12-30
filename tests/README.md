@@ -13,6 +13,8 @@ node --check hcm/manager_assignments.js
 PYTHONPATH=. python3 tests/browser_manager.py
 ```
 
+The storage cases check restore wording for live, kept, backups-only and clean destinations. File downloads preserve names such as `Checks.pdf`. Run `PYTHONPATH=tests:. python3 -m unittest test_approval_gates` for the shipped approval scan and examples of forbidden comparisons, terminal reads and permitted inputs.
+
 The main suite covers service update returns, session references and Local approval, cancelled and stale reviews, provider and display recovery, and Windows source settings. File cases hold a Safe upload while opening Cloud Imports and verify navigation after the transfer closes. See [owner validation](../docs/owner-validation.md) for live terminal and ZIP checks.
 
 ### Three-tab entry

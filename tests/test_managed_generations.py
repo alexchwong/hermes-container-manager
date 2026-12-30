@@ -2192,6 +2192,51 @@ class PortableSwitchTest(unittest.TestCase):
         self.assertFalse(service.pending_maintenance())
         self.assertEqual(self.inventory(), self.guard.expected)
 
+    def test_restore_refuses_changed_destination_before_preparing_image(self):
+        service = managed_service
+        runtime = self.guard.runtime
+        config = self.state / "owner.json"
+        config.touch()
+        self.state.chmod(0o700)
+        service.RETAINED.touch()
+        empty = {"mode": "backups-only"}
+        kept = {"mode": "keep"}
+        reference = service.retained_restore_review(runtime, self.root, empty)
+        kept_reference = service.retained_restore_review(runtime, self.root, kept)
+        with (patch.object(service, "CONFIG", config), patch.object(service, "owner_runtime", return_value=({}, runtime)),
+              patch.object(service, "root_directory"), patch.object(service, "retention_record") as retention,
+              patch.object(managed_runtime, "verify_daemon", return_value=self.root),
+              patch.object(service, "restore_locked") as restore, tempfile.TemporaryFile() as archive):
+            for current, stale in ((kept, reference), (empty, kept_reference),
+                                   (empty, reference.removeprefix("backups-only:")),
+                                   (kept, "backups-only:" + kept_reference),
+                                   ({**empty, "changed": True}, reference)):
+                retention.return_value = current
+                with self.subTest(current=current, stale=stale):
+                    with self.assertRaises(protected_engine.EngineRefused) as error:
+                        service.restore_verified_input(self.root, archive, archive, 1001, "a" * 64, {},
+                                                       inspect_only=False, managed=None, recovery_reference=None,
+                                                       destination_reference=stale, reviewed_agent=None, require_destination=True)
+                    self.assertEqual(error.exception.code, "recovery-changed")
+            runtime.prepare_image.assert_not_called()
+            restore.assert_not_called()
+            retention.return_value = empty
+            with (patch.object(service, "runtime_present", return_value=False), patch.object(service, "verify_removed"),
+                  patch.object(service, "portable_classifier"), patch.object(managed_backup, "check_portable")):
+                service.restore_verified_input(self.root, archive, archive, 1001, "a" * 64, {},
+                                               inspect_only=False, managed=None, recovery_reference=None,
+                                               destination_reference=reference, reviewed_agent=None, require_destination=True)
+            runtime.prepare_image.assert_called_once()
+            self.assertEqual(restore.call_args.kwargs["destination_reference"], reference)
+            config.unlink()
+            with self.assertRaises(protected_engine.EngineRefused) as error:
+                service.restore_verified_input(self.root, archive, archive, 1001, "a" * 64, {},
+                                               inspect_only=False, managed={"id": "b" * 32}, recovery_reference=None,
+                                               destination_reference=None, reviewed_agent={"version": "1.2.3"},
+                                               require_destination=True)
+            self.assertEqual(error.exception.code, "recovery-changed")
+            restore.assert_called_once()
+
     def test_installed_restore_reviews_library_copy_only_after_service_has_stopped(self):
         service = managed_service
         config = self.state / "owner.json"

@@ -694,6 +694,31 @@ class LifecyclePlanTest(unittest.TestCase):
                                                   source=str(source), **kwargs)
                     self.assertEqual(plan["effect"], effect)
 
+    def test_restore_effect_tracks_the_reviewed_data_for_both_sources(self):
+        from hcm.managed_service import retained_restore_review
+
+        source = self.state / "restore.zip"
+        self.make_reviewed_zip(source)
+        privilege.remember_backup(self.state, CombinedBackupTest.receipt)
+        empty = retained_restore_review(None, None, {"mode": "backups-only"})
+        for selection in ({"source": str(source)}, {"backup": CombinedBackupTest.identifier}):
+            for destination, expected in (
+                (empty, "Install managed Hermes and restore the selected backup."),
+                ("a" * 64, "Replace both homes and stores with the selected backup."),
+            ):
+                with self.subTest(destination=destination, source=next(iter(selection))):
+                    plan = self.plan("portable-restore", None, destination_reference=destination, **selection)
+                    self.assertEqual(plan["effect"], expected)
+                    self.assertIn(destination, plan["actions"][0])
+            self.assertEqual(self.plan("portable-restore", **selection)["effect"],
+                             "Continue the interrupted restore using the same ZIP.")
+
+    def test_recovery_instructions_avoid_retired_tabs(self):
+        for code in protected_engine.FAILURES:
+            with self.subTest(code=code):
+                self.check_refusal("repair-service", code)
+                self.assertNotRegex(protected_engine.FAILURES[code], r"\b(Components|Backup and recovery|Agents|Checks|Models|Inference)\b")
+
     def test_external_zip_reports_only_fixed_refusals_to_terminal_and_activity(self):
         for op, marker in (("portable-inspect", "restore-preparation"), ("portable-restore", "agent-unavailable"),
                            ("portable-restore", "private-marker")):

@@ -75,6 +75,7 @@ class Screen:
             "backup/restore-review": {"reference": OTHER},
             "backup/choose": {"source": "/home/owner/selected.zip"},
         }
+        self.empty_restore = False
         self.direct_plans = {"inspect-recovery", "inspect-storage", "remove-managed"}
         self.feeds = {
             "hcm": {"status": "Unavailable", "latest": None},
@@ -136,7 +137,7 @@ class Screen:
                 settings = ["Check contents with the destination Agent before restoring."]
             else:
                 effect = ("Continue the interrupted restore using the same ZIP." if body.get("reference")
-                          else "Install managed Hermes and restore the selected backup." if body.get("agent")
+                          else "Install managed Hermes and restore the selected backup." if self.empty_restore
                           else "Replace both homes and stores with the selected backup.")
                 settings = ["Use the reviewed Agent release." if body.get("agent") else "Use the recorded Agent for this restore."]
             return {"kind": "managed", **body, "effect": effect,
@@ -1236,6 +1237,10 @@ def A6(t):
         t.focus()
         t.see(destination)
         expect(t.page.locator("body")).not_to_contain_text(message)
+    for code in ("removal-unstarted", "removal-incomplete", "wsl-mode"):
+        t.rows[0]["launchFailure"] = protected_engine.FAILURES[code]
+        t.focus()
+        t.see(protected_engine.FAILURES[code])
     t.status.update(folderIssue=True, folderRecovery="The profile folder assignment is unresolved. Review the original profile assignment in Agents.")
     t.focus()
     t.see("HCM kept the files and blocked the affected work.")
@@ -1669,7 +1674,7 @@ def A10(t):
         scan(t, inventory())
         t.values["managed/result"] = {"status": "verified"}
         t.button("Replace current data from backup").nth(index).click()
-        expect(t.page.get_by_role("dialog")).to_be_visible()
+        expect(t.page.get_by_role("dialog")).to_contain_text("Replace both homes and stores with the selected backup.")
         assert next(body for path, body in reversed(t.calls) if path == "managed/plan") == dict(
             operation="portable-restore", destinationReference=OTHER, **fields)
         t.approve()
@@ -1998,6 +2003,7 @@ def restore_reuse(t):
         before = len(t.calls)
         saved = status == "verified"
         t.button(label).nth(int(saved)).press("Enter")
+        expect(t.page.get_by_role("dialog")).to_contain_text("Replace both homes and stores with the selected backup.")
         t.approve()
         t.see("Restore cancelled.")
         expect(t.page.locator("dialog[open]")).to_have_count(0)
@@ -2014,6 +2020,7 @@ def restore_into_empty(t):
     t.overview.update(managedInstallation="Missing", managedServiceInstalled=False, serviceVersion=None,
                       desktopPackageStatus="absent", desktopVersion=None)
     agent = agent_candidate()
+    t.empty_restore = True
     t.values["backup/restore-agent"] = {"agent": agent}
     t.open()
     inspect(t, "absent", reference=REF)
@@ -2021,6 +2028,7 @@ def restore_into_empty(t):
     before = len(t.calls)
     t.click("Choose ZIP to restore")
     t.see("Agent to install")
+    t.see("Install managed Hermes and restore the selected backup.")
     t.see("Cloud profiles")
     assert t.calls[before:] == [("backup/choose", {}), ("backup/restore-agent", {}),
                                ("managed/plan", {"operation": "portable-restore", "agent": agent,
@@ -2032,9 +2040,25 @@ def restore_into_empty(t):
     t.see("Both gateways stopped")
 
     inspect(t, "backups-only", reference=REF)
-    data = dict(inventory("backups-only"), restoreDestination=OTHER)
+    destination = "backups-only:" + OTHER
+    data = dict(inventory("backups-only"), restoreDestination=destination)
     t.click("Storage & Backups")
     scan(t, data)
+
+    t.click("Choose ZIP to restore")
+    expect(t.page.get_by_role("dialog")).to_contain_text("Install managed Hermes and restore the selected backup.")
+    t.click("Cancel")
+
+    def wrong_effect(route, body):
+        plan = t.plan_details(body)
+        plan["effect"] = "Replace both homes and stores with the selected backup."
+        route.fulfill(json={**plan, "code": "synthetic"})
+
+    t.values["managed/plan"] = wrong_effect
+    before = len(t.calls)
+    t.click("Restore")
+    t.see("Evidence changed")
+    assert not any(path == "managed/apply" for path, _ in t.calls[before:])
 
     def swapped(route, body):
         plan = t.plan_details(body)
@@ -2046,10 +2070,10 @@ def restore_into_empty(t):
     t.click("Restore")
     t.see("Evidence changed")
     assert [(path, body) for path, body in t.calls[before:] if path.startswith("managed/")] == [
-        ("managed/plan", {"operation": "portable-restore", "backup": ID, "destinationReference": OTHER})]
+        ("managed/plan", {"operation": "portable-restore", "backup": ID, "destinationReference": destination})]
     del t.values["managed/plan"]
     t.values["managed/result"] = {"status": "verified"}
-    t.click_direct("Restore", {"operation": "portable-restore", "backup": ID, "destinationReference": OTHER})
+    t.click_direct("Restore", {"operation": "portable-restore", "backup": ID, "destinationReference": destination})
     t.see("Both gateways stopped")
 
 

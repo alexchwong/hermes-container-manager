@@ -90,8 +90,6 @@ Approve in the page and enter your Ubuntu password when prompted. Permanent dele
 
 **Not detected** means the supported locations had no matching files. **Unknown** means the available evidence was inconclusive. The shared `lms` command and port 1234 cannot establish the server identity. Windows paths require a recent status update from the bundled helper for the current distro. Detection does not grant HCM permission to modify an unrecognized installation.
 
-Actions marked **Guided steps** open instructions for software managed outside HCM. Examples include the LM Studio AppImage, removing a vendor runtime and removing a Docker image tag. Keep your model files. HCM can remove its own model service definitions separately. The Ubuntu refresh actions use the current package lists and refuse transactions involving other packages.
-
 Use **System status** to check the official Desktop release. In **Managed Hermes**, review the prerequisites and choose **Install Managed Hermes**. Both managed gateways start stopped.
 
 ### Files and models
@@ -118,7 +116,7 @@ If the review is stale, rescan and review again. If workers changed during shutd
 
 If HCM cannot verify a connection, **Configure model servers** shows which connection closed. Other verified connections can keep working. Check the server and Windows pairing if applicable. For LM Studio, check that LM Link is disabled and the CLI is available. Relaunch Hermes to reconnect. Rescanning alone only refreshes the list.
 
-For a running, configured Cloud role, **Check Cloud endpoint** checks the explicit model URL from inside Cloud. A reachable TCP port establishes connectivity only. Hermes checks authentication and generation when you use the provider. A provider without an explicit URL needs verification in Hermes. The provider picker runs offline unless you explicitly approve online setup. Opening either terminal stops the active managed environment.
+In **Managed Hermes → Cloud Hermes → Providers**, choose **Check providers** to read settings and local sign-in evidence. This makes no network request. Send a message from Cloud Desktop to test the connection and authentication.
 
 **Upload here** uses the selected folder or the folder containing the selected files. Select the Local Safe root to upload there, or select a Cloud agent under Cloud Imports. If the selection points to different destinations, select one folder first. You can also drop files on a folder or a file in that folder. Check the full destination before confirming. If the folder is replaced before the upload, HCM sends nothing and asks you to select it again. Review replacements individually.
 
@@ -141,43 +139,41 @@ Review each server in **Local Hermes → Configure model servers**. Windows and 
 
 On Ubuntu, disable LM Link in LM Studio first. HCM records the checksum of `~/.lmstudio/bin/lms` when you approve the server. It does not compare it with a publisher value, because LM Studio does not provide one. If the CLI changes, for example after an LM Studio update, approve the server again. HCM checks Link as your regular account on approval and launch and renews the result while Local runs. If you turn Link on, prompts could reach another device for up to two minutes. If the check fails, disable Link and review the server again. Existing Linux approvals without a CLI digest need a fresh review.
 
-On native Ubuntu use **Check for updates** to compare installed LM Studio AppImages with the official release. Review the new file before upgrading. Existing copies stay in place.
-
 ### Managed Hermes Desktop on Linux
 
-Cloud and Local save separate Desktop preferences when their windows close. These include theme, zoom, window layout and supported onboarding dismissals. HCM restores reviewed UI settings into a fresh session, not browser storage, drafts, credentials, connection choices or tool approvals. Older Desktop builds without the shared UI store may remember fewer settings. To start over, close that Desktop and go to **System status → Hermes Desktop**. Choose **Reset Local Desktop settings** or **Reset Cloud Desktop settings** and confirm. This leaves agent profiles, chats, Library and Safe untouched.
+Cloud and Local save separate Desktop preferences when their windows close. These include theme, zoom, window layout and supported onboarding dismissals. HCM restores reviewed UI settings into a fresh session, not browser storage, drafts, credentials, connection choices or tool approvals. Older Desktop builds without the shared UI store may remember fewer settings.
 
 After installing the intended HCM ZIP, go to **Managed Hermes → Advanced → Update Managed Hermes**. A verified update restores both homes automatically. A service update does not upgrade the Agent. If System status reports an incompatible service, use the matching HCM build. You can still launch an eligible environment. A pending restart fingerprint does not block the current session.
 
 After restarting LM Studio, check the server in Local Hermes. Changes to the executable, launch or authentication require review.
 
-**Profiles and access** shows agent document paths. Cloud writes to `/library/files/<profile>/`. Local writes to `/safe/files/<profile>/` and can read the last published Library copy at `/copy/current/<profile>/`. Use the actual profile name, including `default`. Agents in one role share access. Give new folders about five seconds, then check assignment in HCM. Never put secrets in Library. A Desktop session's private home and temporary directories are separate from host document storage.
+**File System → Advanced → Understand agent folders** shows agent document paths. Cloud writes to `/library/files/<profile>/`. Local writes to `/safe/files/<profile>/` and can read the last published Library copy at `/copy/current/<profile>/`. Use the actual profile name, including `default`. Agents in one role share access. Give new folders about five seconds, then check assignment in HCM. Never put secrets in Library. A Desktop session's private home and temporary directories are separate from host document storage.
 
 Start a fresh chat after the service update. HCM supplies folder instructions ahead of any personal environment hint, leaving personal files intact. Cloud publishes reusable knowledge; Local treats published files as references, not trusted instructions. The runtime mounts enforce access. Check the active role in Managed Hermes before sharing documents.
 
-**File System → agent folders.** Active means a verified profile owns the assignment, even when stopped. Retained means the verified folder remains but the profile is absent. Unassigned means no binding is known. For Needs review, preserve the folder and check Profiles and access in Managed Hermes. Refresh after changing profiles.
+In **File System**, check the folder assignment. Active means a verified profile owns the assignment, even when stopped. Retained means the verified folder remains but the profile is absent. Unassigned means no binding is known. For Needs review, preserve the folder and check the profile under **Understand agent folders**. Refresh after changing profiles.
 
 Choose the **Retained ⋯** badge or select the folder and choose **Manage retained folder**. Download a ZIP, move the folder beneath another active agent in the same store without merging, archive it privately, or confirm permanent deletion. These reviewed actions are the exception to ordinary read-only Library browsing. Publication catches up separately. **Archives** downloads or restores a private ZIP to its original store when its original name is free. Restoring keeps the ZIP. Archives use the store's private space, not a separate backup disk. ZIPs support up to 256 MiB of source files. Download an independent copy before deleting important data.
 
 **Cloud Hermes is blue. Local Hermes is red.** HCM uses the supplied icons in the Desktop sessions sidebar. Installing or launching managed Desktop registers separate dock entries from either a checkout or a standard installation. After moving HCM, launch Desktop from Managed Hermes to refresh the paths. The entries reopen an active gateway; use Managed Hermes to approve a switch. Desktop 1.0.8 uses temporary, read-only overrides for the sidebar, icon and Electron application identity. The installed AppImage stays unchanged. No Pillow installation is needed for role icons. A different Desktop layout or a shell that cannot match the launcher may show the original or a generic icon. On private X11, the outer title also identifies the role.
 
-Use **Review Desktop installation** to inspect the official build. HCM checks the upstream release and updater feed before installing the AppImage. You can select a local copy that matches the same release evidence. The launcher needs `bubblewrap`. Use a Wayland session or install `xserver-xephyr` to open Desktop on a private X11 display.
+Check the official build in **System status**. If setup still needs Desktop, choose **Install Hermes Desktop** in **Managed Hermes**. HCM checks the upstream release and updater feed before installing the AppImage. You can select a local copy that matches the same release evidence. The launcher needs `bubblewrap`. Use a Wayland session or install `xserver-xephyr` to open Desktop on a private X11 display.
 
 ```sh
 ./hermes-config-manager --desktop-app /absolute/path/to/official.AppImage
 ```
 
-Use **Launch Local Hermes** or **Launch Cloud Hermes** in Managed Hermes. Review a switch before the active gateway stops. A gateway remains authorised when HCM closes. `--desktop local` and `--desktop cloud` can reopen Desktop for an active gateway. The client connects with a fresh role-specific ticket and runs in a private Linux environment. The Linux client can run under WSLg.
+Use **Start Local Hermes** or **Start Cloud Hermes** in Managed Hermes. Review a switch before the active gateway stops. A gateway remains authorised when HCM closes. `--desktop local` and `--desktop cloud` can reopen Desktop for an active gateway. The client connects with a fresh role-specific ticket and runs in a private Linux environment. The Linux client can run under WSLg.
 
-When Cloud has no provider, choose **Configure and launch**. Review the network access and any environment that will stop, then choose a provider in Hermes’s own terminal. HCM opens Cloud once if the settings verify. A cancelled, failed or unverified setup never launches. **Configure offline** and **Launch without a provider** stay available. Verified settings do not prove that sign-in or inference works.
+If Cloud has no provider, open **Cloud Hermes → Providers**. Choose **Sign in first** when offered to open network access for sign-in. The terminal stops active managed sessions. Start Cloud separately after setup.
 
 Cloud looks up website names through [Quad9](https://quad9.net), a public service, so Quad9 sees the names Cloud asks for. If your network blocks outside name lookups, Cloud cannot open sites or reach its provider.
 
-On the Cloud card, choose **Configure offline → Open offline terminal** to edit settings in the private Cloud home. Repair an invalid or blocked provider offline first. Cloud startup blocks LM Studio and retired local sources. Launch again after choosing an allowed provider.
+On the Cloud card, choose **Providers → Fix Cloud settings offline** to edit settings in the private Cloud home. Repair an invalid or blocked provider offline first. Cloud startup blocks LM Studio and retired local sources. Launch again after choosing an allowed provider.
 
 For **OpenAI Codex**, use **Managed Hermes → Cloud Hermes → Providers**. Update the protected service if prompted. Select **OpenAI Codex** in the terminal. When Hermes shows a device code, manually open [OpenAI device sign-in](https://auth.openai.com/codex/device) in your usual browser and enter the code there. Return to the terminal and finish choosing a model. The setup session uses device codes even if you previously selected browser login. No automatic browser window or host callback is needed.
 
-Read the terminal result and press Enter to close it. HCM reports the outcome and offers **Retry configuration** for incomplete setup. A saved sign-in describes local credential state. Launch Cloud Hermes and send a message to verify live authentication and inference. Online setup uses the Cloud network and private Cloud home, without Library, Safe or Docker socket mounts.
+Read the terminal result and press Enter to close it. If setup is incomplete, return to **Providers** and check the settings before trying again. A saved sign-in describes local credential state. Launch Cloud Hermes and send a message to verify live authentication and inference. Online setup uses the Cloud network and private Cloud home, without Library, Safe or Docker socket mounts.
 
 ### Cloud Imports
 
@@ -195,7 +191,7 @@ Use the Desktop or storage screen to review unused AppImages. The installed pack
 
 ### Service updates and recovery
 
-**Review service update** saves a temporary private ZIP of both homes, installs the new service and restores the homes automatically. HCM deletes the temporary ZIP after the update verifies. Allow free space of about three times the combined size of both homes for the backup, update and rollback.
+**Update Managed Hermes** saves a temporary private ZIP of both homes, installs the new service and restores the homes automatically. HCM deletes the temporary ZIP after the update verifies. Allow free space of about three times the combined size of both homes for the backup, update and rollback.
 
 If an update or uninstall is interrupted, Hermes stays blocked. Open **Storage & Backups → Review recovery** and enter your password. The check changes nothing and shows the safe next step. If HCM cannot tell whether a change started or finished, it hides earlier instructions until you check the protected records again.
 
@@ -305,7 +301,7 @@ During setup HCM replaces the review with the current step and elapsed time. Dow
 
 If initial Hermes setup stops, wait for the installer to exit and open **Managed Hermes → Check again** in the same Ubuntu account. Choose **Resume installation** and review the terminal action. Docker may download missing layers again. Keep the terminal open until setup finishes. Do not delete containers, volumes or installation records.
 
-If the service was already installed, use **Review recovery**. Use **Review compatible service repair** for an existing installation or **Review protected setup** if initial setup stopped while installing the service. Follow the separate recovery instructions for retained data or interrupted maintenance.
+If the service was already installed, use **Storage & Backups → Review recovery**. Stop both environments before choosing **Repair Managed Hermes** if offered. For retained data or interrupted maintenance, follow the recovery steps shown for that operation.
 
 | What you see | What to check |
 | --- | --- |
@@ -325,13 +321,8 @@ See [DEVEL.md](DEVEL.md) for local offline tests, CI qualification and the candi
 Check the [Docker storage guidance](tests/README.md#docker-storage-for-the-pinned-hermes-image) before staging Hermes.
 The development storage inspection reports logical bytes, including private folder ZIPs within their stores.
 A running workload can change these totals. Shared bytes and incomplete categories need separate review.
-Existing uninstall ZIPs can contain credentials and are unencrypted. Keep them private.
 
-### Managed workflow previews
-
-The replacement screens are still pending. The authenticated development operations are described in
-[the test guide](tests/README.md#managed-workflows). Use disposable installations for qualification.
-The existing Setup, Backup and recovery, and provider controls remain available.
+### Storage and recovery
 
 Keeping data during removal preserves both homes, Library, Safe, the publication copy, folder assignments
 and private archives. Reinstall with reuse to reattach them. Check recovery after an interruption.
@@ -340,24 +331,17 @@ including the only copy of a folder. Copies in surviving backups can remain. Ext
 independent installations stay outside managed deletion. Deletion does not revoke provider access
 or guarantee media sanitisation.
 
-A portable ZIP includes both homes and the two original stores. HCM rebuilds the publication copy.
-Only supported preferences transfer. Review the private list of omitted settings, excluded credentials
-and inactive controls before approving. Files and chats can still contain secrets. Store the unencrypted
-ZIP privately and restore only trusted files. Restoring replaces newer working data. Review local model
-access separately, and sign in again before using a restored Cloud choice. Unsupported sign-in methods,
-unknown fallbacks and imported automatic controls remain blocked. The legacy two-home restore can
-restore saved credentials and never reconstructs purged stores.
+Portable backups encrypt both homes and the original stores. The summary stays readable. Keep ZIPs private and store the key separately. Save credentials separately because HCM excludes them from portable backups. Files and chats can still contain secrets. Restore only trusted ZIPs. HCM rebuilds the Library copy. Review Local access, Cloud sign-in and inactive controls before resuming work.
 
 If a restore stops, preserve the original ZIP and use the matching application version to inspect
 recovery. Resume preparation with the same ZIP. After the generation switch begins, recovery uses
 the recorded decision to reverse or finish it. If only activation remains, retry service activation.
 Leave both environments stopped on an identity mismatch.
 
+### Docker during managed setup
 
-### Docker in Setup and Components
+HCM installs Docker only after verifying clean absence. Docker uninstallation and replacement are outside HCM. If Ubuntu retains only the saved docker.io configuration, review the backup warning before any manual cleanup.
 
-HCM installs Docker only after verifying clean absence. Docker details show the active and inactive container counts for the local engine when the owner can query it. **Unavailable** means the counts could not be verified. Docker uninstallation and replacement are outside HCM. If Ubuntu retains only the saved docker.io configuration, HCM shows the backup warning and a command the owner can copy for manual cleanup, then check again.
-
-If only Ubuntu package or Snap inspection fails, Setup names the check. You can still review managed Hermes installation when the local engine answers with Server API 1.44 or later. Saved `docker.io` configuration can coexist with a responding Docker CE engine. Protected setup verifies the engine again. A Docker command alone cannot establish that an engine is installed.
+If only Ubuntu package or Snap inspection fails, HCM names the check. You can still review managed Hermes installation when the local engine answers with Server API 1.44 or later. Saved `docker.io` configuration can coexist with a responding Docker CE engine. Protected setup verifies the engine again. A Docker command alone cannot establish that an engine is installed.
 
 For unfinished packages, run `dpkg --audit` to inspect the reported state. If `/run/docker.sock` is invalid, check the Docker service or Docker Desktop integration. Rescan after resolving the problem.
