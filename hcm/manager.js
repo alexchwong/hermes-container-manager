@@ -357,7 +357,7 @@
   }
   const verbs = {
     "assign-servers": "Save server assignments", "cloud-settings-recover": "Recover Cloud settings",
-    "cloud-add-openrouter": "Save OpenRouter provider", "cloud-select-default": "Set default provider",
+    "cloud-select-default": "Set default provider",
     "cloud-approve-servers": "Approve servers", "cloud-withdraw-servers": "Withdraw servers",
     "helper-pair": "Pair Windows helper", "helper-unpair": "Disconnect Windows helper",
     "windows-startup": "Save startup setting", "system-startup": "Save startup setting",
@@ -1877,7 +1877,7 @@
     }
     if (entry.family === "desktop" || entry.family === "workflow" ||
         ["install", "install-after-purge", "update", "repair-service", "remove-managed", "resume-removal", "reinstall",
-          "recover-update", "recover-writer", "cloud-provider", "cloud-provider-online", "cloud-add-openrouter",
+          "recover-update", "recover-writer", "cloud-provider", "cloud-provider-online",
           "cloud-select-default", "cloud-approve-servers", "cloud-withdraw-servers", "cloud-settings-recover",
           "system-startup", "windows-startup"].includes(op)) returnTo(0);
     notice(

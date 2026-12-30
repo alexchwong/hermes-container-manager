@@ -4569,7 +4569,6 @@ def temporary_policy(settings):
 
 
 CLOUD_SETTINGS = ("config.yaml", "auth.json", ".env")
-CLOUD_WRITES = {"cloud-add-openrouter", "cloud-select-default"}
 CLOUD_SERVERS = {"cloud-approve-servers", "cloud-withdraw-servers"}
 
 
@@ -4583,25 +4582,11 @@ def cloud_hashes(files):
     return {key: hashlib.sha256(data).hexdigest() for key, data in files.items()}
 
 
-def provider_change(operation, before, after, original, staged):
+def provider_change(before, after, original, staged):
     """Support only the representations exercised on the pinned client."""
     if original.get(".env") != staged.get(".env") or before["env"] != after["env"]:
         return False
-    if operation == "cloud-add-openrouter":
-        if (before != after or original.get("config.yaml") != staged.get("config.yaml")
-                or not staged.get("auth.json") or original.get("auth.json") == staged["auth.json"]):
-            return False
-        # No old account, key or pool entry may disappear during add.
-        def preserved(old, new):
-            if type(old) is not type(new):
-                return False
-            if isinstance(old, dict):
-                return all(key in new and preserved(value, new[key]) for key, value in old.items())
-            if isinstance(old, list):
-                return all(value in new for value in old)
-            return old == new
-        return preserved(json.loads(original.get("auth.json", b"{}")), json.loads(staged["auth.json"]))
-    if operation != "cloud-select-default" or original.get("auth.json") != staged.get("auth.json"):
+    if original.get("auth.json") != staged.get("auth.json"):
         return False
     if before["override"] or after["override"]:
         return False
@@ -4612,55 +4597,9 @@ def provider_change(operation, before, after, original, staged):
     return True
 
 
-# Only the pin's newly added, uniquely labelled key may reach the fixed TLS endpoint.
-# This interpreter receives no imported code, browser data, service token or live profile.
-OPENROUTER_CHECK = """
-import contextlib, http.client, json, os, sys
-sys.path.insert(0, "/opt/hermes")
-with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-    from agent.credential_pool import load_pool
-    entries = load_pool("openrouter").entries()
-    entry, = [e for e in entries if e.label == sys.argv[1]]
-    token = entry.access_token
-    if not token or len(token) > 1024 or not token.isprintable():
-        raise ValueError()
-    conn = http.client.HTTPSConnection("openrouter.ai", timeout=12)
-    conn.request("GET", "/api/v1/key", headers={"Authorization": "Bearer " + token})
-    response = conn.getresponse()
-    if response.status != 200 or not isinstance(json.loads(response.read(65537)).get("data"), dict):
-        raise ValueError()
-    conn.close()
-print("accepted")
-"""
-
-
-def verify_new_key(runtime, stage, network, label):
-    with setup_container(
-        runtime, network, "--log-driver", "none",
-        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--user", f"{managed_runtime.AGENT[0]}:{managed_runtime.AGENT[1]}", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec",
-        "--mount", f"type=bind,src={stage},dst=/opt/data,readonly",
-        "--env", "HOME=/opt/data", "--entrypoint", "/opt/hermes/.venv/bin/python", runtime.image_reference,
-        "-I", "-c", OPENROUTER_CHECK, label) as identity:
-        reply = managed_runtime.run_engine("start", "--attach", identity, timeout=30)
-    if reply != b"accepted\n":
-        raise PermissionError("The new OpenRouter credential could not be verified.")
-
-
 def openrouter_only(review):
     return not review["override"] and all(row["provider"] == "openrouter" and not row["automatic"]
                                           and not row["inline"] for row in review["choices"])
-
-
-def sole_openrouter_key(contents, label):
-    """Re-authorise a populated store only when no other candidate can inherit proof."""
-    try:
-        auth = json.loads(contents["auth.json"], object_pairs_hook=managed_backup.unique_fields)
-        entries = auth["credential_pool"]["openrouter"]
-        return (isinstance(entries, list) and len(entries) == 1 and entries[0]["label"] == label
-                and not auth.get("providers", {}).get("openrouter") and not contents.get(".env"))
-    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
-        return False
 
 
 def cloud_proof(policy, profile, settings, contents):
@@ -4799,34 +4738,26 @@ def finish_provider_write(runtime, record):
     shutil.rmtree(directory)
 
 
-def stage_cloud_settings(guard, operation, profile, terminal):
+def stage_cloud_settings(guard, profile, terminal):
     runtime = guard.runtime
     root = managed_runtime.verify_daemon(runtime.owner)
     profiles = runtime.profiles(root, "cloud")
     home = managed_profiles.profile_directory(runtime, root, "cloud", profile, profiles)
     original = cloud_files(home)
     before = managed_runtime.choice_review(home, image=runtime.image_reference)
-    adding = operation == "cloud-add-openrouter"
     print("For additional providers, use Hermes Desktop in an approved Cloud session. Adding a provider and selecting its default are separate actions.", flush=True)
-    label = "hcm-" + secrets.token_hex(12)
-    network = runtime.network() if adding else "none"
-    if adding and not re.fullmatch("[a-f0-9]{64}", network):
-        raise PermissionError("Cloud network is not verified.")
-    if adding:
-        verified_table(runtime)
     with tempfile.TemporaryDirectory(dir=STATE) as temporary, provider_policy(False) as policy:
         stage = Path(temporary)
         for key, data in original.items():
             replace_private(stage / key, data, 0o600, managed_runtime.AGENT)
         os.chown(stage, *managed_runtime.AGENT)
-        args = ["auth", "add", "openrouter", "--type", "api-key", "--label", label] if adding else ["model", "--no-browser"]
         process = subprocess.run([
             managed_runtime.DOCKER, "--host", "unix:///run/docker.sock", "run", "--rm", "--pull", "never", "-it",
             "--network", "none", "--log-driver", "none", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--user", f"{managed_runtime.AGENT[0]}:{managed_runtime.AGENT[1]}",
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec", "--mount", f"type=bind,src={stage},dst=/opt/data",
             "--mount", f"type=bind,src={policy},dst=/etc/hermes,readonly", "--env", "HOME=/opt/data",
-            "--env", f"TERM={terminal}", "--entrypoint", managed_runtime.GATEWAY, runtime.image_reference, *args,
+            "--env", f"TERM={terminal}", "--entrypoint", managed_runtime.GATEWAY, runtime.image_reference, "model", "--no-browser",
         ], env=managed_runtime.ENGINE_ENV, check=False)
         if process.returncode:
             return protected_engine.PROVIDER_CANCELLED if process.returncode in (130, -signal.SIGINT) else protected_engine.PROVIDER_FAILED
@@ -4834,10 +4765,8 @@ def stage_cloud_settings(guard, operation, profile, terminal):
         if original == staged:
             return protected_engine.PROVIDER_UNCHANGED
         after = managed_runtime.choice_review(stage, image=runtime.image_reference)
-        if not provider_change(operation, before, after, original, staged):
+        if not provider_change(before, after, original, staged):
             return protected_engine.PROVIDER_INVALID
-        if adding:
-            verify_new_key(runtime, stage, network, label)
         guard.check()
         if (cloud_files(home) != original or runtime.profiles(root, "cloud") != profiles
                 or managed_runtime.choice_review(home, image=runtime.image_reference) != before or cloud_files(stage) != staged):
@@ -4855,11 +4784,6 @@ def stage_cloud_settings(guard, operation, profile, terminal):
             prior = managed_guard.private_record(STATE / PORTABLE_AUTH)
             verified = dict(prior.get("verified", {}))
             verified.pop(profile, None)
-            if adding and openrouter_only(after) and (
-                    "auth.json" not in original or
-                    prior.get("verified", {}).get(profile) == cloud_proof(prior, profile, before, original)
-                    or sole_openrouter_key(staged, label)):
-                verified[profile] = cloud_proof(prior, profile, after, staged)
             record.update(prior=prior, policy={**prior, "verified": verified})
         managed_guard.durable_record(journal, record)
         try:
@@ -4877,6 +4801,8 @@ def stage_cloud_settings(guard, operation, profile, terminal):
 
 
 def configure_cloud(reviewed, *, online=False, operation=None, profile="default"):
+    if operation not in {None, "cloud-select-default", "cloud-settings-recover", *CLOUD_SERVERS}:
+        raise PermissionError("Use the current Cloud provider controls in Managed Hermes.")
     config = owner_configuration()
     recovery = operation == "cloud-settings-recover"
     if (int(os.environ.get("SUDO_UID", "0")) != config["owner"] or
@@ -4918,7 +4844,7 @@ def configure_cloud(reviewed, *, online=False, operation=None, profile="default"
             provider_files = managed_runtime.cloud_policy_fingerprint(runtime.cloud_home())
             if cloud_setup_reference(guard, runs=runs, fingerprint=provider_files) != reviewed:
                 protected_engine.refuse("recovery-changed")
-        if (online or operation in {"cloud-add-openrouter", "cloud-approve-servers"}) and cloud_boundary.mode_refusal(cloud_boundary.network_mode()):
+        if (online or operation == "cloud-approve-servers") and cloud_boundary.mode_refusal(cloud_boundary.network_mode()):
             protected_engine.refuse("wsl-mode")
         remove_setup(runtime)
         if (environment_run_reference(runtime, guard.expected) != runs
@@ -4943,13 +4869,12 @@ def configure_cloud(reviewed, *, online=False, operation=None, profile="default"
                 verified_table(runtime)
                 print("Choose a provider and follow its sign-in steps. For OpenAI Codex, open https://auth.openai.com/codex/device in your browser and enter the code shown here.", flush=True)
             else:
-                print("OpenRouter key verification uses the reviewed Cloud network." if operation == "cloud-add-openrouter"
-                      else "Offline provider setup. Sign-in requires online setup.", flush=True)
+                print("Offline provider setup. Sign-in requires online setup.", flush=True)
             terminal = os.environ.get("TERM", "dumb")
             if not re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", terminal):
                 terminal = "dumb"
-            if operation in CLOUD_WRITES:
-                return stage_cloud_settings(guard, operation, profile, terminal)
+            if operation == "cloud-select-default":
+                return stage_cloud_settings(guard, profile, terminal)
             with provider_policy(online) as policy:
                 engine = [managed_runtime.DOCKER, "--host", "unix:///run/docker.sock"]
                 arguments = [

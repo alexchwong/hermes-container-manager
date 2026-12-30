@@ -37,12 +37,7 @@ class WorkflowClient:
         plan = self.request("managed/plan", {"operation": operation, **fields})
         if not approve(plan):
             return None
-        request = {"code": plan["code"]}
-        if operation in {"cloud-provider-online", "cloud-add-openrouter"}:
-            request["confirmation"] = "cloud-online"
-        if plan.get("approval", {}).get("authentication") == "disabled":
-            request["confirmation"] = "local-only"
-        self.request("managed/apply", request)
+        self.request("managed/apply", {"code": plan["code"]})
         deadline = time.monotonic() + 7200
         while time.monotonic() < deadline:
             result = self.request("managed/result")
