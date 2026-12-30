@@ -18,9 +18,6 @@ PRIVATE_INPUT = {
     },
     ("hcm/managed_service.py", "assignment_input"): {"getpass(prompt)"},
     ("hcm/managed_service.py", "ask_token"): {"assignment_input('Dedicated vendor API token: ')"},
-    ("hcm/managed_service.py", "review_assignments"): {
-        "assignment_input('Trusted SHA-256 of ~/.lmstudio/bin/lms: ')",
-    },
     ("hcm/managed_service.py", "pair_helper"): {"getpass('Windows helper pairing code: ')"},
 }
 PIPE_READ = {

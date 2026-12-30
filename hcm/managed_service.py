@@ -5586,11 +5586,8 @@ def review_assignments(reference, changes, deadline):
             elif row["source"].startswith("windows-"):
                 target = managed_inference.WindowsNative(HelperClient(HELPER_SOCKET), owner, row["server"], role, ask_token=ask_token)
             elif row["source"] == "lmstudio":
-                digest = assignment_input("Trusted SHA-256 of ~/.lmstudio/bin/lms: ").strip()
-                if digest != row["linkDigest"]:
-                    raise PermissionError(managed_inference.LINK_REFUSAL)
                 target = managed_inference.LinuxVendorModel.studio(
-                    owner, row["port"], row["digest"], digest, ask_token=ask_token)
+                    owner, row["port"], row["digest"], row["linkDigest"], ask_token=ask_token)
             else:
                 target = managed_inference.NativeServer.review(
                     row["owner"], row["source"], row["port"], row["digest"], role, ask_token=ask_token)

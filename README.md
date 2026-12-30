@@ -147,7 +147,7 @@ Each approval covers all eligible models on that server, including future additi
 
 A service update closes former single-model approvals. Review each server in **Local Hermes → Configure model servers**. Windows and Ubuntu servers can share the list. Give each a distinct port.
 
-On Ubuntu, disable LM Link in LM Studio first. Run `sha256sum ~/.lmstudio/bin/lms` and verify that this is the CLI from your trusted installation. Paste its digest in the private terminal when prompted. HCM checks Link as your regular account on approval and launch and renews the result while Local runs. If you turn Link on, prompts could reach another device for up to two minutes. If the check fails, disable Link, verify the CLI and reconnect. Existing Linux approvals without a CLI digest need a fresh review.
+On Ubuntu, disable LM Link in LM Studio first. HCM records the checksum of `~/.lmstudio/bin/lms` when you approve the server. It does not compare it with a publisher value, because LM Studio does not provide one. If the CLI changes, for example after an LM Studio update, approve the server again. HCM checks Link as your regular account on approval and launch and renews the result while Local runs. If you turn Link on, prompts could reach another device for up to two minutes. If the check fails, disable Link and review the server again. Existing Linux approvals without a CLI digest need a fresh review.
 
 On native Ubuntu use **Check for updates** to compare installed LM Studio AppImages with the official release. Review the new file before upgrading. Existing copies stay in place.
 

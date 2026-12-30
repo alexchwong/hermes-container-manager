@@ -1,5 +1,7 @@
 # Development
 
+- Approving LM Studio on Ubuntu no longer asks for a checksum. HCM records it on approval.
+
 - Portable ZIP checks distinguish a missing Agent image or Docker failure from a damaged backup.
 - Activity now gives specific recovery steps after interrupted maintenance or service repair fails.
 

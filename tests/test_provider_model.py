@@ -81,9 +81,7 @@ class InstalledStudioTest(unittest.TestCase):
                       patch.object(route, "real_agent_test", side_effect=RuntimeError("Client failed")) as chat):
                     with self.assertRaisesRegex(RuntimeError, "Client failed"):
                         route.real_studio(owner, source, "fixture", token, pid=456 if source == "lmstudio" else None)
-                    answers = [] if source == "windows-lmstudio" else [("Trusted SHA-256 of ~/.lmstudio/bin/lms: ", digest)]
-                    if token:
-                        answers.append(("Dedicated vendor API token: ", token))
+                    answers = [("Dedicated vendor API token: ", token)] if token else []
                     self.assertEqual(assign.call_args_list, [call(owner, {"key": "local"}, answers),
                                                             call(owner, {"key": "neither"})])
                     chat.assert_called_once_with(owner, "key", "LM Studio", 1234, "fixture")

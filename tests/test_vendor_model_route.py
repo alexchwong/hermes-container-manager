@@ -320,7 +320,7 @@ class LinkStatusTest(unittest.TestCase):
     @unittest.skipIf(os.getuid() == 0, "The Link command only runs as the ordinary owner")
     def test_fixed_owner_command_and_affirmative_disabled_status(self):
         import time
-        from hcm.managed_inference import linux_link_disabled
+        from hcm.managed_inference import linux_link_disabled, observed_link_digest
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         cli = home / ".lmstudio/bin/lms"
         cli.parent.mkdir(parents=True)
@@ -351,6 +351,11 @@ class LinkStatusTest(unittest.TestCase):
             cli.write_text(affirmative)
             approved_digest = hashlib.sha256(cli.read_bytes()).hexdigest()
             target = SimpleNamespace(loopback=peer)
+            self.assertEqual(observed_link_digest(os.getuid()), approved_digest)
             self.assertTrue(linux_link_disabled(target, approved_digest, time.monotonic() + 3))
             cli.write_text(affirmative + "# Different executable bytes\n")
             self.assertFalse(linux_link_disabled(target, approved_digest, time.monotonic() + 3))
+            cli.chmod(0o722)
+            self.assertIsNone(observed_link_digest(os.getuid()))
+            cli.unlink()
+            self.assertIsNone(observed_link_digest(os.getuid()))

@@ -63,11 +63,7 @@ def binding(owner, source, port, *, token=TOKEN, start=True, token_refused=False
 
     proof_until(find, "The reviewed server did not appear.", 60)
     key = find()
-    prompts = []
-    if source == "lmstudio":
-        cli = Path(owner.pw_dir) / ".lmstudio/bin/lms"
-        prompts.append(("Trusted SHA-256 of ~/.lmstudio/bin/lms: ", hashlib.sha256(cli.read_bytes()).hexdigest()))
-    prompts.append(("Dedicated vendor API token: ", token))
+    prompts = [("Dedicated vendor API token: ", token)]
     if token_refused:
         ref, _ = role_status(owner, "server-review")
         args = command(owner, "assign-servers", ref, "--assignments", json.dumps({key: "local"}),
@@ -1422,8 +1418,6 @@ def assignment_recovery(owner, identity):
     settings.write_text("2048")
     os.chown(settings, owner.pw_uid, owner.pw_gid)
     Path(f"{receiver}-anonymous").touch()
-    cli = hashlib.sha256((home / ".lmstudio/bin/lms").read_bytes()).hexdigest()
-    prompt = ("Trusted SHA-256 of ~/.lmstudio/bin/lms: ", cli)
     journal = STATE / "pending-policy.json"
     with subprocess.Popen(["runuser", "-u", owner.pw_name, "--", str(binary), "-c", VENDOR,
                            "127.0.0.1", str(settings), str(receiver)], stdout=subprocess.PIPE, text=True) as process:
@@ -1434,7 +1428,7 @@ def assignment_recovery(owner, identity):
             for stage in ("intent", "drain", "withdrawal", "grant", "acknowledgement"):
                 grant = stage == "grant"
                 if not grant:
-                    installed_assign(owner, {key: "local"}, [prompt])
+                    installed_assign(owner, {key: "local"})
                 if stage == "intent":
                     activate_role(owner, "local")
                     reference, _ = role_status(owner, "server-review")
@@ -1446,7 +1440,7 @@ def assignment_recovery(owner, identity):
                 changes = json.dumps({key: "local" if grant else "neither"})
                 args = ["/usr/bin/env", f"SUDO_UID={owner.pw_uid}", "/usr/bin/python3", "-I", "-c",
                         CUT_ASSIGNMENT, str(CODE), stage, reference, changes]
-                result, _ = terminal(args, [prompt] if grant else [])
+                result, _ = terminal(args, [])
                 assert result == 73, stage
                 if stage == "intent":
                     proof_until(lambda: not managed_runtime.inspect("container", identity)["State"]["Running"],
@@ -1464,7 +1458,7 @@ def assignment_recovery(owner, identity):
                 assert not managed_runtime.inspect("container", identity)["State"]["Running"]
                 assert not role_status(owner, "local")["actionReference"]
                 replay, transcript = terminal(args, [], seconds=30)
-                assert replay not in (0, 73) and not journal.exists() and "Trusted SHA-256" not in transcript
+                assert replay not in (0, 73) and not journal.exists() and "The protected service pauses." not in transcript
                 print(f"PASS installed assignment interrupted at {stage}, closed and rejected replay", flush=True)
         finally:
             process.terminate()
@@ -1503,10 +1497,10 @@ def same_name_servers(owner, identity, *, prepare_relay=False):
             port, pid = map(int, process.stdout.readline().split())
             servers[server_key(owner.pw_uid, port, digest)] = (port, receiver)
         assert len(servers) == 2
-        prompt = ("Trusted SHA-256 of ~/.lmstudio/bin/lms: ", cli)
-        installed_assign(owner, dict.fromkeys(servers, "local"), [prompt, prompt, ("Dedicated vendor API token: ", TOKEN)])
+        installed_assign(owner, dict.fromkeys(servers, "local"), [("Dedicated vendor API token: ", TOKEN)])
         approved = managed_guard.private_record(MODEL_ROUTE)
         assert set(approved["servers"]) == set(servers)
+        assert {item["authority"]["linkDigest"] for item in approved["servers"].values()} == {cli}
         if prepare_relay:
             # The paired Windows exercise must follow an actual Ubuntu withdrawal.
             installed_assign(owner, dict.fromkeys(servers, "neither"))
@@ -2055,12 +2049,7 @@ def real_studio(owner, source, model, token, *, pid=None):
 
     proof_until(lambda: len(candidates()) == 1, "Expected one reviewed LM Studio listener.", 60)
     key, = candidates()
-    answers = []
-    if source == "lmstudio":
-        cli = Path(owner.pw_dir) / ".lmstudio/bin/lms"
-        answers.append(("Trusted SHA-256 of ~/.lmstudio/bin/lms: ", hashlib.sha256(cli.read_bytes()).hexdigest()))
-    if token:
-        answers.append(("Dedicated vendor API token: ", token))
+    answers = [("Dedicated vendor API token: ", token)] if token else []
     installed_assign(owner, {key: "local"}, answers)
     try:
         item = managed_guard.private_record(MODEL_ROUTE)["servers"][key]

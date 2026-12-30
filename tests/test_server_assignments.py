@@ -39,7 +39,7 @@ class AssignmentTest(unittest.TestCase):
         for name, value in dict(STATE=root, MODEL_ROUTE=self.route, CODE=Path(service.__file__).resolve().parents[1],
                                 owner_runtime=lambda: ({"owner": self.owner}, runtime), installed_files=lambda: [],
                                 policy_paths=lambda: {"local": self.policy}, quiesce=self.stop, start_after_review=self.start,
-                                getpass=Mock(side_effect=lambda prompt: "b" * 64 if prompt.startswith("Trusted SHA-256") else TOKEN)).items():
+                                getpass=Mock(return_value=TOKEN)).items():
             stack.enter_context(patch.object(service, name, value))
         stack.enter_context(patch.object(managed_guard, "Guard", return_value=self.guard))
         stack.enter_context(patch.object(managed_guard, "inventory", side_effect=lambda *args: {
@@ -63,18 +63,28 @@ class AssignmentTest(unittest.TestCase):
     def apply(self, changes, ref=None):
         service.review_assignments(ref or self.reference(), changes, int(time.monotonic()) + 600)
 
-    def test_linux_cli_review_binds_observation_and_requires_separate_trusted_digest(self):
+    def test_linux_cli_review_records_the_observed_digest_without_asking(self):
         reference = self.reference()
+        observed = service.managed_inference.observed_link_digest
         with patch.object(service.managed_inference, "observed_link_digest", return_value="c" * 64):
             with self.assertRaises(service.AssignmentRefused) as refused:
                 self.apply(self.changes, reference)
             self.assertEqual(refused.exception.code, "assignment-stale")
-        with patch.object(service, "getpass", return_value="c" * 64):
-            with self.assertRaisesRegex(PermissionError, "LM Link could not be verified"):
+        # The CLI changes after the click, just before the approval is saved.
+        with patch.object(service.managed_inference, "observed_link_digest", side_effect=["b" * 64, "c" * 64]):
+            with self.assertRaises(service.AssignmentRefused) as refused:
                 self.apply(self.changes, reference)
+            self.assertEqual(refused.exception.code, "assignment-stale")
+        with patch.object(service.managed_inference, "observed_link_digest", return_value=None):
+            with self.assertRaisesRegex(PermissionError, "LM Link could not be verified"):
+                self.apply(self.changes, self.reference())
         self.stop.assert_not_called()
         self.assertFalse(self.route.exists() or self.journal.exists())
+        service.getpass.reset_mock()
         self.apply(self.changes, reference)
+        self.assertEqual([call.args[0] for call in service.getpass.call_args_list], ["Dedicated vendor API token: "])
+        saved = managed_guard.private_record(self.route)["servers"]
+        self.assertEqual({item["authority"]["linkDigest"] for item in saved.values()}, {observed.return_value})
         self.assertNotIn("b" * 64, self.output.getvalue())
         self.assertGreaterEqual(service.managed_inference.linux_link_disabled.call_count, 2)
 
