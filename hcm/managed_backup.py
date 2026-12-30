@@ -1,10 +1,11 @@
 """Create and verify private backups of quiescent, identified installation state."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import shutil
@@ -17,6 +18,7 @@ import zipfile
 import zlib
 
 from hcm.managed_guard import durable_record, private_record
+from hcm import backup_envelope
 from hcm.publication import atomic_rename, descriptor, mount_identity, signature
 from hcm.store_files import DIRECTORY
 
@@ -84,7 +86,7 @@ def tree_digest(root, *, home=None):
             raise ValueError("A maintenance directory changed. Stop writes to the affected data and request a fresh backup plan.")
         record(None)
 
-    with descriptor(root, DIRECTORY) as source:
+    with (nullcontext(root) if isinstance(root, int) else descriptor(root, DIRECTORY)) as source:
         visit(source, mount_identity(source), 0)
     return digest.hexdigest()
 
@@ -99,8 +101,8 @@ def checked_copy(source, destination, expected):
     subprocess.run(["/usr/bin/sync", "-f", destination], check=True, timeout=120)
 
 
-def snapshot(state, roots, boundary):
-    parent = state / "backups"
+def snapshot(state, roots, boundary, *, temporary=False):
+    parent = state / ("maintenance-copies" if temporary else "backups")
     parent.mkdir(mode=0o700, exist_ok=True)
     info = parent.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
@@ -108,6 +110,8 @@ def snapshot(state, roots, boundary):
     token = secrets.token_hex(16)
     target = parent / token
     target.mkdir(mode=0o700)
+    if temporary:
+        durable_record(target / "temporary.json", {"id": token, "installation": boundary["installation"]})
     digests = {}
     for name, source in roots.items():
         if not name.isascii() or not name.replace("-", "").isalnum():
@@ -140,10 +144,33 @@ def private_directory(path):
     return path
 
 
-def backup_record(state, name):
+def backup_record(state, name, *, temporary=False):
     if not isinstance(name, str) or not re.fullmatch(r"[0-9a-f]{32}", name):
         raise ValueError("Choose an exact private backup.")
-    return private_record(private_directory(private_directory(state / "backups") / name) / "complete.json")
+    parent = state / ("maintenance-copies" if temporary else "backups")
+    return private_record(private_directory(private_directory(parent) / name) / "complete.json")
+
+
+def maintenance_copies(state, installation):
+    """Identify this installation's private copies, including interrupted writes."""
+    parent = state / "maintenance-copies"
+    if not os.path.lexists(parent):
+        return {}, 0
+    try:
+        entries = sorted(private_directory(parent).iterdir())
+    except (OSError, PermissionError):
+        return {}, 1
+    recognized, unknown = {}, 0
+    for entry in entries:
+        try:
+            if (not ARCHIVE_ID.fullmatch(entry.name) or private_record(private_directory(entry) / "temporary.json")
+                    != {"id": entry.name, "installation": installation}):
+                unknown += 1
+                continue
+            recognized[entry.name] = deletion_identity(entry)
+        except (OSError, ValueError):
+            unknown += 1
+    return recognized, unknown
 
 
 def compatible(snapshot_boundary, current, units=()):
@@ -248,25 +275,25 @@ def rejected(message):
     return BackupRejected(message, "archive-rejected")
 
 
-def attributes(handle):
+def attributes(handle, *, recovery=False, follow_symlinks=True):
     """Record restorable attributes. Refuse any others before data is removed."""
     result = {}
-    for name in sorted(os.listxattr(handle)):
-        if name == "security.selinux":
+    for name in sorted(os.listxattr(handle, follow_symlinks=follow_symlinks)):
+        if name == "security.selinux" and not recovery:
             continue
-        if not name.startswith(KEPT_ATTRIBUTES):
+        if not recovery and not name.startswith(KEPT_ATTRIBUTES):
             raise ValueError("A Hermes home uses file attributes that a backup cannot restore. Review special permissions in both homes before retrying.")
-        result[name] = os.getxattr(handle, name).hex()
+        result[name] = os.getxattr(handle, name, follow_symlinks=follow_symlinks).hex()
     return result
 
 
-def describe_tree(root, *, portable=False):
+def describe_tree(root, *, portable=False, recovery=False):
     """List a quiescent home in restore order without following links or crossing mounts."""
     entries, links = [], {}
     remaining_links = {}
 
     def add(path, info, kind, **fields):
-        if len(entries) >= MAX_ENTRIES:
+        if not recovery and len(entries) >= MAX_ENTRIES:
             raise ValueError("A Hermes home exceeds the backup entry limit. Remove unused files in Hermes before retrying.")
         entries.append({"path": path, "type": kind, "mode": stat.S_IMODE(info.st_mode), "uid": info.st_uid,
                         "gid": info.st_gid, "mtime": info.st_mtime_ns, **fields})
@@ -275,15 +302,19 @@ def describe_tree(root, *, portable=False):
         if depth > 128 or mount_identity(fd) != mount:
             raise ValueError("A Hermes home crosses a mount or exceeds the depth limit. Check for nested mounts or deep folders before retrying.")
         before = os.fstat(fd)
-        add(path, before, "directory", attributes=attributes(fd))
+        add(path, before, "directory", attributes=attributes(fd, recovery=recovery))
         for name in sorted(os.listdir(fd)):
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             child_path = path + "/" + name if path else name
+            if recovery and stale_socket(fd, name, info, root):
+                continue
             if stat.S_ISDIR(info.st_mode):
                 with descriptor(name, DIRECTORY, fd) as child:
                     visit(child, mount, child_path, depth + 1)
             elif stat.S_ISLNK(info.st_mode):
-                add(child_path, info, "link", target=os.readlink(name, dir_fd=fd))
+                link_attributes = ({"attributes": attributes(f"/proc/self/fd/{fd}/{name}", recovery=True, follow_symlinks=False)}
+                                   if recovery else {})
+                add(child_path, info, "link", target=os.readlink(name, dir_fd=fd), **link_attributes)
             elif stat.S_ISREG(info.st_mode):
                 identity = (info.st_dev, info.st_ino)
                 if portable and info.st_nlink > 1:
@@ -297,7 +328,8 @@ def describe_tree(root, *, portable=False):
                         raise ValueError("A Hermes home changed during backup. Stop its writers before retrying.")
                     with os.fdopen(source, "rb", closefd=False) as stream:
                         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                    add(child_path, info, "file", size=info.st_size, sha256=digest, attributes=attributes(source))
+                    add(child_path, info, "file", size=info.st_size, sha256=digest,
+                        attributes=attributes(source, recovery=recovery))
                     if signature(info) != signature(os.fstat(source)):
                         raise ValueError("A Hermes home changed during backup. Stop its writers before retrying.")
             else:
@@ -310,6 +342,26 @@ def describe_tree(root, *, portable=False):
     if any(remaining_links.values()):
         raise rejected("A file has an unverified link outside its portable tree. Review the links before backup.")
     return entries
+
+
+def recovery_fingerprints(root):
+    """Identify individual objects without treating directory times or hard-link counts as edits."""
+    return recovery_fingerprints_from_entries(describe_tree(root, recovery=True))
+
+
+def recovery_fingerprints_from_entries(entries):
+    fingerprints, files = {}, {}
+    for entry in entries:
+        path = entry["path"]
+        # An archive describes repeated hard links by target. The recovery comparison uses the underlying bytes.
+        if entry["type"] == "same":
+            item = {**files[entry["target"]], "path": path}
+        else:
+            item = {key: value for key, value in entry.items() if key != "mtime"}
+            if item["type"] == "file":
+                files[path] = item
+        fingerprints[path] = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
+    return fingerprints
 
 
 def unique_fields(items):
@@ -390,7 +442,9 @@ def portable_policy(source, paths, profiles=(), *, folder_archive=False, directo
     non-discoverable storage even when a folder archive is unpacked later.
     """
     from hcm import managed_runtime
-    classify = classify or managed_runtime.private_path_batch
+
+    if classify is None:
+        raise rejected("Review the approved Agent before classifying backup contents.")
 
     if source not in (*HOMES, "library", "safe") or (source in HOMES and folder_archive):
         raise rejected("Unknown portable data source. Review the four managed locations.")
@@ -910,8 +964,6 @@ def archive_inventory(state, installation, owner, runtimes):
         return result
     for path in sorted(private_directory(parent).iterdir()):
         name = path.name
-        if name.endswith(".zip.review") and attached_review(path):
-            continue
         if name.endswith(".zip.json") or name.startswith(".partial-"):
             if name.startswith(".partial-") or not os.path.lexists(path.with_suffix("")):
                 result["unverified"] += 1
@@ -927,8 +979,11 @@ def archive_inventory(state, installation, owner, runtimes):
                     entry.update(created=record["created"], size=record["size"])
                     if (record["installation"], record["owner"]) != (installation, owner):
                         entry["reason"] = "Belongs to another installation"
-                    elif target["purpose"] == "portable" and record["format"] in (1, 2, 3):
-                        entry.update(compatible=True, reason=None)
+                    elif target["purpose"] == "portable":
+                        if record["format"] == backup_envelope.FORMAT:
+                            entry.update(compatible=True, reason=None)
+                        else:
+                            entry["reason"] = "Needs the HCM version that created this backup"
                     elif record["format"] != ARCHIVE_FORMAT or record["runtime"] not in runtimes:
                         entry["reason"] = "Needs a different HCM version"
                     else:
@@ -1072,12 +1127,21 @@ def inspect_backups(state, usage, boundary, runtimes, volume_keys, units, *, cla
                     with checked_portable(state, match[2], binding, classify=classify) as (_, record, _, _):
                         category = "portable"
                         items.append({"id": match[2], "kind": category, "created": record["created"],
-                                      "compatible": True, "size": record["size"], "digest": record["digest"]})
+                                      "compatible": True, "size": record["size"], "digest": record["digest"],
+                                      "summary": record["summary"]})
                 except PortableClassifierUnavailable:
                     category = "portable"
                     usage.incomplete.add("portable")
                     items.append({"id": match[2], "kind": category, "compatible": None,
                                   "verification": "unchecked", "size": path.lstat().st_size})
+                except backup_envelope.BackupKeyError:
+                    with open_portable(state, match[2], binding) as (source, record, _):
+                        if backup_envelope.read_summary(source) != record["summary"]:
+                            raise rejected("The backup summary differs from the protected receipt.")
+                        category = "portable"
+                        items.append({"id": match[2], "kind": category, "created": record["created"],
+                                      "compatible": None, "verification": "unchecked-key",
+                                      "size": record["size"], "digest": record["digest"], "summary": record["summary"]})
             elif match:
                 purpose = "update" if match[1] == "update" else "uninstall"
                 target = {"id": match[2], "name": name, "purpose": purpose}
@@ -1090,8 +1154,6 @@ def inspect_backups(state, usage, boundary, runtimes, volume_keys, units, *, cla
                 category = "temporary" if purpose == "update" else "uninstall"
                 items.append({"id": match[2], "kind": category, "created": record["created"],
                               "compatible": supported, "size": record["size"], "digest": record["digest"]})
-            elif name.endswith(".zip.review") and attached_review(path):
-                category = "records"
             elif (name.endswith(".zip.json") and ARCHIVE_NAME.fullmatch(name[:-5])
                   and os.path.lexists(path.with_suffix("")) and stat.S_ISREG(path.lstat().st_mode)):
                 category = "records"
@@ -1111,7 +1173,6 @@ def inspect_backups(state, usage, boundary, runtimes, volume_keys, units, *, cla
 
 PORTABLE_SOURCES = (*HOMES, "library", "safe")
 MANIFEST_LIMIT = 32 * 1024**2
-RECEIPT_LIMIT = 512 * 1024
 
 
 def loss_summary(rows):
@@ -1128,40 +1189,9 @@ def loss_summary(rows):
         yield root, "exclude" if count == 1 else {"excluded": count}
 
 
-def review_inventory(path, record):
-    if "review" not in record:
-        return record.get("losses", {})
-    with descriptor(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW) as fd:
-        info = os.fstat(fd)
-        if (info.st_uid != os.geteuid() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > MANIFEST_LIMIT):
-            raise rejected("Unsafe private review inventory.")
-        body = os.read(fd, info.st_size + 1)
-    if hashlib.sha256(body).hexdigest() != record["review"]:
-        raise rejected("The private review inventory changed.")
-    return json.loads(body)
-
-
-def attached_review(path):
-    name = path.name.removesuffix(".review")
-    if not name.startswith("portable-") or not ARCHIVE_NAME.fullmatch(name):
-        return False
-    try:
-        record = private_record(path.with_suffix(".json"))
-        return ("review" in record and record["name"] == name and path.with_suffix("").exists()
-                and isinstance(review_inventory(path, record), dict))
-    except (OSError, KeyError, ValueError, TypeError):
-        return False
-
-
-
-def portable_header(runtime=None):
+def portable_header(runtime):
     from hcm import managed_runtime
-    # This field is the historical v1/v2 interchange marker, not executable
-    # authority. The reader reevaluates members with its own approved classifier.
-    header = {"kind": "hcm-portable", "format": 1, "layout": 1, "runtime": managed_runtime.IMAGE}
-    if runtime is not None and runtime != managed_runtime.IMAGE:
-        header.update(format=3, runtime=runtime)
+    header = {"kind": "hcm-portable", "format": backup_envelope.FORMAT, "layout": 1, "runtime": runtime}
     managed_runtime.portable_header(header)
     return header
 
@@ -1189,7 +1219,7 @@ def portable_folders(stores, profiles, assignments):
     return folders
 
 
-def portable_plan(roots, profiles, folders, held=None, *, classify=None, runtime=None):
+def portable_plan(roots, profiles, folders, held=None, *, classify, runtime):
     """The disclosure is private. Only the manifest and admitted bytes belong in the ZIP."""
     from hcm import managed_folders
     if set(roots) != set(PORTABLE_SOURCES) or len({tuple(identity(p)[:2]) for p in roots.values()}) != 4:
@@ -1234,8 +1264,6 @@ def portable_plan(roots, profiles, folders, held=None, *, classify=None, runtime
             versions[prefix] = tree
         if versions:
             manifest["inactive"] = versions
-            if manifest["format"] == 1:
-                manifest["format"] = 2
     return manifest, disclosure
 
 
@@ -1280,10 +1308,12 @@ def portable_file(root, path):
             raise rejected("A portable source changed. Review again.")
 
 
-def portable_zip(output, roots, profiles, stores, assignments, scratch, held=None, *, classify=None, runtime=None):
+def portable_zip(output, roots, profiles, stores, assignments, scratch, held=None, *, classify, runtime, summary):
     from hcm import managed_folders
     folders = portable_folders(stores, profiles, assignments)
     manifest, disclosure = portable_plan(roots, profiles, folders, held, classify=classify, runtime=runtime)
+    sign_ins = set()
+    signed_providers = {"openrouter": "OpenRouter", "openai-codex": "OpenAI Codex", "custom": "Custom provider"}
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         for source, tree in manifest["trees"].items():
             with descriptor(roots[source], DIRECTORY) as root:
@@ -1294,7 +1324,11 @@ def portable_zip(output, roots, profiles, stores, assignments, scratch, held=Non
                     with portable_file(root, path) as stream, \
                             archive.open(f"{source}/{i:08d}", "w", force_zip64=True) as dst:
                         if isinstance(disclosure[source][path], dict):
-                            dst.write(portable_settings(stream.read(512 * 1024 + 1))[0])
+                            settings, _ = portable_settings(stream.read(512 * 1024 + 1))
+                            dst.write(settings)
+                            provider = json.loads(settings).get("model", {}).get("provider")
+                            if provider in signed_providers:
+                                sign_ins.add(signed_providers[provider])
                         else:
                             shutil.copyfileobj(stream, dst, 1024 * 1024)
         if "inactive" in manifest:
@@ -1315,6 +1349,17 @@ def portable_zip(output, roots, profiles, stores, assignments, scratch, held=Non
                         shutil.copyfileobj(stream, dst, 1024 * 1024)
                     disclosure[store + "/" + item["id"]] = decisions
                     manifest["private"].append(item)
+        public = {**summary, "profiles": {role: sorted(profiles[role]) for role in backup_envelope.ROLES},
+                  "areas": {area: sum(entry.get("size", 0) for entry in manifest["trees"][area])
+                            + sum(row["size"] for row in manifest["private"] if row["store"] == area)
+                            for area in backup_envelope.AREAS},
+                  "excluded": sum(value == "exclude" or isinstance(value, dict) and "excluded" in value
+                                  for paths in disclosure.values() for value in paths.values()),
+                  "dropped": sum(len(value.get("dropped", ())) for paths in disclosure.values()
+                                 for value in paths.values() if isinstance(value, dict)),
+                  "returns": backup_envelope.RETURN_CHANGES, "signIns": sorted(sign_ins)}
+        backup_envelope.summary_bytes(public)
+        manifest["about"] = public
         encoded = json.dumps(manifest, sort_keys=True, allow_nan=False).encode()
         if len(encoded) > MANIFEST_LIMIT:
             raise rejected("Portable inventory exceeds the supported manifest limit.")
@@ -1404,7 +1449,7 @@ def check_assignments(folders, actual_dirs, profiles):
             raise rejected("A portable folder belongs to a different profile.")
 
 
-def check_portable(stream, scratch, byte_limit, *, classify=None):
+def check_portable(stream, scratch, byte_limit, *, classify=None, summary=None):
     """Re-evaluate the entire source, even for a local ZIP with a receipt."""
     from hcm import managed_runtime, managed_folders
     from hcm.store_files import MAX_MOVED_ENTRIES, MAX_ARCHIVE
@@ -1420,8 +1465,10 @@ def check_portable(stream, scratch, byte_limit, *, classify=None):
                 raise rejected("Duplicate, unsupported or oversized archive entries.")
             manifest = json.loads(archive.read("manifest.json"), object_pairs_hook=unique_fields)
             managed_runtime.portable_header(manifest)
-            fields = {*portable_header(), "trees", "folders", "private"}
-            if manifest["format"] == 2 or manifest["format"] == 3 and "inactive" in manifest:
+            fields = {"kind", "format", "layout", "runtime", "trees", "folders", "private", "about"}
+            if summary is None or manifest["about"] != summary:
+                raise rejected("The backup summary differs from its encrypted contents. Review the original backup again.")
+            if "inactive" in manifest:
                 fields.add("inactive")
                 if not isinstance(manifest.get("inactive"), dict) or not manifest["inactive"]:
                     raise rejected("Missing inactive generation inventory.")
@@ -1521,6 +1568,20 @@ def check_portable(stream, scratch, byte_limit, *, classify=None):
         raise rejected("Cannot verify this portable ZIP. Check the archive, required image and free space.") from None
 
 
+def check_encrypted_summary(stream, public):
+    """Check the authenticated manifest before choosing or downloading a reader image."""
+    try:
+        with bounded_zip(stream, MAX_ENTRIES + 1) as archive:
+            entry = archive.getinfo("manifest.json")
+            if entry.file_size > MANIFEST_LIMIT:
+                raise rejected("The encrypted backup contains an oversized manifest.")
+            manifest = json.loads(archive.read(entry), object_pairs_hook=unique_fields)
+            if manifest["format"] != backup_envelope.FORMAT or manifest["about"] != public:
+                raise rejected("The backup summary differs from its encrypted contents. Review the original backup again.")
+    except (KeyError, TypeError, EOFError, RecursionError, zipfile.BadZipFile, zlib.error):
+        raise rejected("The encrypted backup is damaged. Choose the original backup again.") from None
+
+
 def portable_record(state, identifier):
     if not isinstance(identifier, str) or not ARCHIVE_ID.fullmatch(identifier):
         raise rejected("Select a managed portable ID.")
@@ -1536,6 +1597,8 @@ def portable_record(state, identifier):
 def open_portable(state, identifier, binding):
     """Bind the protected bytes before choosing a reader. Contents still need checked_portable."""
     path, record = portable_record(state, identifier)
+    if record["format"] != backup_envelope.FORMAT:
+        raise rejected("Open this backup with the HCM version that created it.")
     if any(record.get(k) != v for k, v in binding.items()):
         raise rejected("Check the portable backup's installation and owner.")
     with descriptor(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK) as fd:
@@ -1551,53 +1614,61 @@ def open_portable(state, identifier, binding):
             raise rejected("The portable backup changed during use.")
 
 
+def owner_backup_key(owner):
+    try:
+        return backup_envelope.read_key(backup_envelope.key_path(Path(pwd.getpwuid(owner).pw_dir)), owner)
+    except FileNotFoundError:
+        raise backup_envelope.BackupKeyError("The backup key is missing. Select the original key file to restore this backup.") from None
+
+
 @contextmanager
-def checked_portable(state, identifier, binding, *, classify=None):
-    with open_portable(state, identifier, binding) as (stream, record, path):
-        manifest, disclosure = check_portable(stream, state, shutil.disk_usage(state).free, classify=classify)
-        if (record["format"] != manifest["format"]
-                or manifest["format"] == 3 and record["runtime"] != manifest["runtime"]):
-            raise rejected("The portable format or source differs from the protected receipt. Review the selected backup.")
+def checked_portable(state, identifier, binding, *, classify=None, key=None):
+    with open_portable(state, identifier, binding) as (stream, record, _):
+        with backup_envelope.unpack(stream, state, key or owner_backup_key(record["owner"]),
+                                    reviewed=record["summary"]) as (inner, summary):
+            manifest, disclosure = check_portable(inner, state, shutil.disk_usage(state).free, classify=classify,
+                                                  summary=summary)
+        if record["runtime"] != manifest["runtime"] or record["id"] != summary["id"]:
+            raise rejected("The backup differs from the protected receipt. Review the selected backup.")
         stream.seek(0)
-        for source, changes in review_inventory(path.with_suffix(".zip.review"), record).items():
-            for relative, action in changes.items():
-                if action != "exclude" and not (isinstance(action, dict) and ("dropped" in action or "excluded" in action)):
-                    raise rejected("Invalid private disclosure. Review the managed ZIP again.")
-                disclosure.setdefault(source, {})[relative] = action
         yield stream, record, manifest, disclosure
 
 
-def create_portable(state, binding, roots, profiles, stores, assignments, approve, held=None, *, classify=None):
+def create_portable(state, binding, roots, profiles, stores, assignments, approve, held=None, *, classify=None,
+                    key, versions):
     """Build privately. Publish only reviewed bytes after rechecking the four source trees."""
     target = reserve_archive(state, "portable")
     final, receipt, partial = archive_paths(state, target)
     need = sum(tree_bytes(path) for path in roots.values()) + (tree_bytes(held) if held else 0)
     need += sum(os.stat(name, dir_fd=files.staging, follow_symlinks=False).st_size
                 for files in (stores["library"], stores["safe"]) for name in os.listdir(files.staging))
-    require_space([(state, need * 2 + MANIFEST_LIMIT)])
+    require_space([(state, (need + MANIFEST_LIMIT) * 4)])
     published = False
-    review = None
+    created = int(time.time())
+    summary = {"format": backup_envelope.FORMAT, "id": target["id"], "created": created,
+               "owner": pwd.getpwuid(binding["owner"]).pw_name, "versions": versions,
+               "keyId": key["id"]}
     handle = os.open(partial, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(handle, "w+b") as output:
-            manifest, disclosure = portable_zip(output, roots, profiles, stores, assignments, state, held,
-                                                classify=classify, runtime=binding.get("runtime"))
-            checked, _ = check_portable(output, state, shutil.disk_usage(state).free, classify=classify)
+            with tempfile.TemporaryFile(dir=state) as inner:
+                manifest, disclosure = portable_zip(inner, roots, profiles, stores, assignments, state, held,
+                                                    classify=classify, runtime=binding["runtime"], summary=summary)
+                inner.flush()
+                checked, _ = check_portable(inner, state, shutil.disk_usage(state).free, classify=classify,
+                                            summary=manifest["about"])
+                if checked != manifest:
+                    raise rejected("The backup contents did not match the source inventory.")
+                backup_envelope.pack(output, inner, manifest["about"], key, state)
             os.fsync(output.fileno())
-            checked, _ = check_portable(output, state, shutil.disk_usage(state).free, classify=classify)
+            with backup_envelope.unpack(output, state, key, reviewed=manifest["about"]) as (inner, public):
+                checked, _ = check_portable(inner, state, shutil.disk_usage(state).free, classify=classify,
+                                            summary=public)
             if checked != manifest:
                 raise rejected("The new ZIP did not match the source inventory.")
-            record = {**binding, **target, "format": manifest["format"], "created": int(time.time()),
+            record = {**binding, **target, "format": manifest["format"], "created": created, "summary": public,
                       "size": os.fstat(output.fileno()).st_size, "file": file_identity(output.fileno()),
                       "digest": file_digest(output.fileno())}
-            # The protected receipt retains exclusions that cannot be derived from the filtered ZIP.
-            record["losses"] = {source: dict(loss_summary(rows)) for source, rows in disclosure.items()}
-            if len(json.dumps(record, sort_keys=True).encode()) > RECEIPT_LIMIT:
-                detail = record.pop("losses")
-                body = json.dumps(detail, sort_keys=True, allow_nan=False).encode()
-                if len(body) > MANIFEST_LIMIT:
-                    raise rejected("Private disclosure exceeds the review inventory limit.")
-                record["review"] = hashlib.sha256(body).hexdigest()
             if not approve(record, disclosure):
                 raise rejected("Portable backup cancelled. No ZIP was published.")
             folders = portable_folders(stores, profiles, assignments)
@@ -1622,12 +1693,6 @@ def create_portable(state, binding, roots, profiles, stores, assignments, approv
             atomic_rename(partial.name, final.name, parent, parent, 1)
             published = True
             os.fsync(parent)
-        if "review" in record:
-            target_review = receipt.with_suffix(".review")
-            if os.path.lexists(target_review):
-                raise rejected("The private review path is occupied.")
-            review = target_review
-            durable_record(review, detail)
         durable_record(receipt, record)
         return record
     except BaseException:
@@ -1635,8 +1700,6 @@ def create_portable(state, binding, roots, profiles, stores, assignments, approv
         if published:
             final.unlink(missing_ok=True)
             receipt.unlink(missing_ok=True)
-            if review:
-                review.unlink(missing_ok=True)
         raise
 
 
@@ -1852,10 +1915,14 @@ def deletion_identity(path, *, home=None):
         return {"file": file_identity(fd), "digest": file_digest(fd), "bytes": info.st_size}
 
 
-def permanent_inventory(state, boundary, runtimes, volume_keys, units, *, classify=None):
-    usage = StorageUsage()
-    items = inspect_backups(state, usage, boundary, runtimes, volume_keys, units, classify=classify)
-    if usage.incomplete or any(item["kind"] == "temporary" for item in items):
+def permanent_inventory(state, boundary, runtimes, volume_keys, units, *, classify=None, inspected=None):
+    if inspected is None:
+        usage = StorageUsage()
+        items = inspect_backups(state, usage, boundary, runtimes, volume_keys, units, classify=classify)
+        incomplete = usage.incomplete
+    else:
+        items, incomplete = inspected
+    if incomplete or any(item["kind"] == "temporary" for item in items):
         raise rejected("Resolve incomplete or temporary backups before deleting anything.")
     parent = state / "backups"
     result = {}
@@ -1872,14 +1939,14 @@ def permanent_inventory(state, boundary, runtimes, volume_keys, units, *, classi
                 raise rejected("The backup selection changed.")
             files = [names[0], names[0].with_suffix(".zip.json")]
             binding = private_record(files[1])
-            if item["kind"] == "portable" and "review" in binding:
-                files.append(files[1].with_suffix(".review"))
-                review_inventory(files[-1], binding)
-            if binding.get("file") != deletion_identity(files[0])["file"]:
-                raise rejected("The backup file identity differs from its receipt.")
         if any(binding[k] != boundary[k] for k in ("owner", "installation")):
             raise rejected("A backup belongs to a different installation. Preserve it for review.")
-        result[key] = {**item, "objects": {p.name: deletion_identity(p) for p in files}}
+        objects = {p.name: deletion_identity(p) for p in files}
+        if item["kind"] != "snapshot":
+            archive = objects[files[0].name]
+            if binding.get("file") != archive["file"] or item["digest"] != archive["digest"]:
+                raise rejected("The backup changed during inspection. Check storage again.")
+        result[key] = {**item, "objects": objects}
     return result
 
 

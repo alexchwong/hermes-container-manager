@@ -10,8 +10,12 @@ if [ "${1:-}" = 26.04 ]; then
         useradd -m -G sudo hcmpolicy
         export HCM_FIXTURE_PASSWORD=$(python3 -c "import secrets; print(secrets.token_hex(16))")
         printf "%s:%s\n" hcmpolicy "$HCM_FIXTURE_PASSWORD" | chpasswd
-        export PYTHONPATH=/source
-        check() { runuser -u hcmpolicy -- python3 /source/tests/sudo_policy_pty.py sudo "$1"; }
+        mkdir /fixture
+        cp -R /source/hcm /fixture/
+        cp /source/tests/sudo_policy_pty.py /fixture/
+        chown -R hcmpolicy:hcmpolicy /fixture
+        export PYTHONPATH=/fixture
+        check() { runuser -u hcmpolicy -- python3 /fixture/sudo_policy_pty.py sudo "$1"; }
         check password
         policy() { printf "%s\n" "$@" >/etc/sudoers; }
         policy "%sudo ALL=(ALL:ALL) NOPASSWD: ALL"
@@ -53,20 +57,6 @@ docker run --rm --volume "$PWD:/source:ro" ubuntu:24.04 sh -ec '
     runuser -u hcmpolicy -- python3 sudo_policy_pty.py sudo denied
     configure_classic "Defaults:hcmpolicy timestamp_type=ppid"
     runuser -u hcmpolicy -- python3 sudo_policy_pty.py sudo unknown
-    rm /etc/sudoers.d/99-hcm-fixture
-    configure_rust() {
-        printf "%s\n" "root ALL=(ALL:ALL) ALL" "$@" >/etc/sudoers-rs
-        chmod 0440 /etc/sudoers-rs
-    }
-    configure_rust "%sudo ALL=(ALL:ALL) ALL"
-    runuser -u hcmpolicy -- python3 sudo_policy_pty.py sudo-rs password
-    configure_rust "%sudo ALL=(ALL:ALL) NOPASSWD: ALL"
-    runuser -u hcmpolicy -- python3 sudo_policy_pty.py sudo-rs passwordless
-    configure_rust "%sudo ALL=(ALL:ALL) ALL" "hcmpolicy ALL=(root) NOPASSWD: /usr/bin/id -u"
-    runuser -u hcmpolicy -- python3 sudo_policy_pty.py sudo-rs mixed
-    configure_rust "%sudo ALL=(ALL:ALL) /usr/bin/true"
-    runuser -u hcmpolicy -- python3 sudo_policy_pty.py sudo-rs denied
-    rm /etc/sudoers-rs
-    mkdir /etc/sudoers-rs
-    runuser -u hcmpolicy -- python3 sudo_policy_pty.py sudo-rs unknown
+    sudo-rs --version 2>&1 | grep -Fx "sudo-rs 0.2.2"
+    runuser -u hcmpolicy -- python3 sudo_policy_pty.py sudo-rs unsupported
 '

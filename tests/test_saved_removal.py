@@ -64,27 +64,16 @@ class RemovalCompatibility(unittest.TestCase):
             user.assert_not_called()
         return result, json.loads(record.read_text())
 
-    def test_original_removal(self):
+    def test_even_an_exact_old_plan_refuses_before_sudo(self):
         plan, code = self.saved_plan()
-        self.assertEqual(privilege.current_plan(self.state, plan), plan)
-        self.assertEqual(self.execute(plan, code)[0], 0)
-        self.assertEqual(self.commands, plan["actions"])
-        self.assertIsNone(self.unit)
-        self.assertEqual(Path(plan["backup"]).read_bytes(), b"fixture")
+        with self.assertRaisesRegex(ValueError, "Unknown privileged operation"):
+            privilege.current_plan(self.state, plan)
+        self.assertEqual(self.execute(plan, code)[0], 1)
+        self.assertEqual(self.commands, [])
+        self.assertEqual(self.unit, b"fixture")
+        self.assertFalse(Path(plan["backup"]).exists())
 
-    def test_after_stop_failure(self):
-        plan, code = self.saved_plan()
-        self.fail_remove = True
-        rc, record = self.execute(plan, code)
-        self.assertEqual(rc, 1)
-        self.assertEqual(self.commands, plan["actions"][:2])
-        self.assertIn("prior unit remains", record["message"])
-        backup = Path(plan["backup"])
-        self.assertEqual(backup.read_bytes(), b"fixture")
-        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(backup.parent.stat().st_mode & 0o777, 0o700)
-
-    def test_only_explicit_unchanged_removal(self):
+    def test_old_plan_remains_retired_if_recreated_or_if_unit_changed(self):
         for flag in (False, None, 1, "true"):
             plan, _ = self.saved_plan()
             if flag is None:

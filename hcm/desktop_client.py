@@ -22,10 +22,12 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from hcm.agent_release import SUPPORTED_VERSION, VERSION_REQUIRED
 from hcm.confinement import private_text
 from hcm.managed_desktop import LOCAL_OPERATIONS, LOCAL_PROTOCOL, LOCAL_TEST_FAILURES, LOCAL_TEST_TIMEOUT, SOCKET, LocalTestFailed, line, reply, transfer
 from hcm.managed_files import owner_token, peer
-from hcm.privilege import progress, transfer_progress, write_record
+from hcm.privilege import code_for, progress, transfer_progress, write_record
+from hcm.protected_engine import INSTALLATION_FORMAT
 from hcm.publication import atomic_rename, descriptor, signature
 from hcm.services import managed_desktop_environment
 from hcm.versions import HERMES_ASSETS, RELEASE, linux_desktop_release, linux_desktop_repair_release
@@ -36,6 +38,14 @@ BWRAP = "/usr/bin/bwrap"
 XEPHYR = "/usr/bin/Xephyr"
 DIST = Path("resources/app.asar.unpacked/dist")
 ROLE_COLORS = {"cloud": "blue", "local": "red"}
+DESKTOP_PACKAGES = f"desktop-packages-v{INSTALLATION_FORMAT}"
+DESKTOP_PREFERENCES = f"desktop-data-v{INSTALLATION_FORMAT}"
+DESKTOP_MARK = f"desktop-mark-v{INSTALLATION_FORMAT}.json"
+
+
+def older_desktop_data(state):
+    return (any(os.path.lexists(state / name) for name in ("desktop-data", "desktop-packages"))
+            or any(re.fullmatch(r"retired-desktop-[0-9a-f]{32,64}", entry.name) for entry in state.glob("retired-desktop-*")))
 
 
 def application_id(role):
@@ -118,6 +128,8 @@ def package_name(release):
             or release["architecture"] != {"x86_64": "x86_64", "aarch64": "arm64"}.get(os.uname().machine)
             or type(release["size"]) is not int or not 0 < release["size"] <= 2 * 1024**3):
         raise ValueError("Managed Desktop metadata does not match this platform.")
+    if not SUPPORTED_VERSION.fullmatch(release["version"]):
+        raise ValueError(VERSION_REQUIRED)
     digest = base64.b64decode(release["sha512"], validate=True)
     origin = urlsplit(release["url"])
     if (len(digest) != 64 or origin.scheme != "https" or origin.netloc != HERMES_ASSETS
@@ -129,7 +141,7 @@ def package_name(release):
 
 
 def installed_package(state):
-    directory = state / "desktop-packages"
+    directory = state / DESKTOP_PACKAGES
     receipt = directory / "current.json"
     if directory.resolve() != directory:
         raise ValueError("Managed Desktop data has a linked directory.")
@@ -139,7 +151,7 @@ def installed_package(state):
 
 def installed_package_evidence(state):
     """Describe the receipt and its matching file without reading AppImage bytes."""
-    directory = state / "desktop-packages"
+    directory = state / DESKTOP_PACKAGES
     try:
         try:
             info = directory.lstat()
@@ -176,6 +188,8 @@ def installed_version(state):
 def check_install_receipt(state, plan):
     if "installedPackage" in plan and installed_package_evidence(state) != plan["installedPackage"]:
         raise ValueError("The installed Desktop changed after review. Check its version and review the package again.")
+    if "installedReference" in plan and installed_review(state) != plan["installedReference"]:
+        raise ValueError("The Desktop receipt changed after review. Check the package again.")
 
 
 class DesktopBytesMismatch(ValueError):
@@ -231,27 +245,18 @@ def open_cached_package(directory, filename):
                 raise ValueError("The cached Desktop file changed during verification. Review the package again.")
 
 
-def package_locations(state):
-    yield state / "desktop-packages"
-    for path in sorted(state.glob("retired-desktop-*")):
-        if re.fullmatch(r"retired-desktop-[0-9a-f]{32,64}", path.name):
-            yield path
-
-
 def desktop_package_expectation(state, release, *, source=None):
     if source:
         return "HCM will verify the selected local AppImage before use."
     name = package_name(release)
     try:
-        for path in package_locations(state):
-            try:
-                with open_cached_package(path, name) as (package, info):
-                    matched = (info.st_size == release["size"]
-                               and hashlib.file_digest(package, "sha512").hexdigest() + ".AppImage" == name)
-                if matched:
-                    return "The matching verified Desktop package is expected to be reused."
-            except FileNotFoundError:
-                continue
+        with open_cached_package(state / DESKTOP_PACKAGES, name) as (package, info):
+            matched = (info.st_size == release["size"]
+                       and hashlib.file_digest(package, "sha512").hexdigest() + ".AppImage" == name)
+        if matched:
+            return "The matching verified Desktop package is expected to be reused."
+    except FileNotFoundError:
+        pass
     except (OSError, ValueError):
         return "Local Desktop package reuse is unverified. HCM will check it before continuing."
     return "No verified matching Desktop package was found. Expect a download from the official feed."
@@ -278,11 +283,12 @@ def install_package(state, plan, record):
             return
         release = plan["release"]
         with locked_packages(state):
+            check_install_receipt(state, plan)
             verified = (linux_desktop_repair_release(plan["installedVersion"]) if plan.get("operation") == "repair"
                         else linux_desktop_release())
             if verified != release:
                 raise ValueError("The official release changed after review. Check versions and review the new package.")
-            directory = state / "desktop-packages"
+            directory = state / DESKTOP_PACKAGES
             private_directory(directory)
             if directory.resolve() != directory or not Path(BWRAP).is_file():
                 raise ValueError("Desktop needs a private package directory and bubblewrap in Ubuntu.")
@@ -298,8 +304,7 @@ def install_package(state, plan, record):
                 progress(record, "Preparing the Desktop package…")
                 if plan.get("source"):
                     stage_application(Path(plan["source"]), staged, release, record)
-                elif not any(stage_cached_package(path, filename, staged, release, record)
-                             for path in package_locations(state)):
+                elif not stage_cached_package(directory, filename, staged, release, record):
                     connection = HTTPSConnection(HERMES_ASSETS, timeout=35)
                     try:
                         connection.request("GET", urlsplit(release["url"]).path,
@@ -417,7 +422,7 @@ PREFERENCE_FILES = (UI_STORE, "native-theme.json", "window-state.json", "zoom-st
 def preference_path(state, role):
     if role not in ("local", "cloud"):
         raise ValueError("Choose Local or Cloud in Desktop settings.")
-    root = state / "desktop-data"
+    root = state / DESKTOP_PREFERENCES
     private_directory(root)
     private_directory(root / role)
     return root / role / "preferences.json"
@@ -516,8 +521,23 @@ def desktop_target(directory):
     return None
 
 
+def installed_review(state):
+    """Capture the installation for the owner before presenting a change."""
+    from hcm.managed_guard import reference
+
+    directory = state / DESKTOP_PACKAGES
+    try:
+        target = None
+        if os.path.lexists(directory):
+            with package_directory(directory) as parent:
+                target = desktop_target(parent)
+        return reference([installed_package_evidence(state), target])
+    except (OSError, ValueError):
+        return None
+
+
 def desktop_removal_target(state):
-    directory = state / "desktop-packages"
+    directory = state / DESKTOP_PACKAGES
     if not os.path.lexists(directory):
         return None
     with locked_packages(state):
@@ -527,7 +547,7 @@ def desktop_removal_target(state):
 
 def retire_desktop(state, target):
     with locked_packages(state):
-        directory = state / "desktop-packages"
+        directory = state / DESKTOP_PACKAGES
         if target is None and not os.path.lexists(directory):
             remove_desktop_entries()
             return
@@ -566,18 +586,21 @@ def desktop_cache_inventory(directory):
 
 def desktop_cache_status(state):
     try:
-        if not os.path.lexists(state / "desktop-packages"):
-            return {"count": 0, "bytes": 0, "unused": 0}
-        with package_directory(state / "desktop-packages") as directory:
-            entries = desktop_cache_inventory(directory)["entries"]
+        if not os.path.lexists(state / DESKTOP_PACKAGES):
+            return {"count": 0, "bytes": 0, "unused": 0, "unusedBytes": 0}
+        with package_directory(state / DESKTOP_PACKAGES) as directory:
+            inventory = desktop_cache_inventory(directory)
+        entries = inventory["entries"]
+        unused = [item for item in entries if not item["active"]]
         return {"count": len(entries), "bytes": sum(item["size"] for item in entries),
-                "unused": sum(not item["active"] for item in entries)}
+                "unused": len(unused), "unusedBytes": sum(item["size"] for item in unused),
+                "reference": code_for({**inventory, "entries": unused})}
     except (OSError, ValueError):
-        return {"count": None, "bytes": None, "unused": None}
+        return {"count": None, "bytes": None, "unused": None, "unusedBytes": None}
 
 
 def review_desktop_cache(state):
-    with locked_packages(state), package_directory(state / "desktop-packages") as directory:
+    with locked_packages(state), package_directory(state / DESKTOP_PACKAGES) as directory:
         inventory = desktop_cache_inventory(directory)
     inventory["entries"] = [item for item in inventory["entries"] if not item["active"]]
     if not inventory["entries"]:
@@ -587,16 +610,14 @@ def review_desktop_cache(state):
 
 def clean_desktop_cache(state, reviewed):
     removed, kept = [], []
-    with locked_packages(state), package_directory(state / "desktop-packages") as directory:
+    with locked_packages(state), package_directory(state / DESKTOP_PACKAGES) as directory:
         current = desktop_cache_inventory(directory)
         if any(current[field] != reviewed[field] for field in ("directory", "receipt")):
             raise ValueError("The Desktop installation changed. Review the unused packages again.")
-        observed = {item["name"]: item for item in current["entries"]}
+        if [item for item in current["entries"] if not item["active"]] != reviewed["entries"]:
+            raise ValueError("The unused Desktop packages changed. Refresh the list before removing any packages.")
         for index, item in enumerate(reviewed["entries"]):
             name = item["name"]
-            if observed.get(name) != item or item["active"]:
-                kept.append(name)
-                continue
             try:
                 with descriptor(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, directory) as fd:
                     if list(signature(os.fstat(fd))) != item["identity"]:
@@ -822,7 +843,7 @@ def cache_mark(state, bundle, release):
         mask = Image.new("L", light.size, 255)
         mask.paste(light, mask=rgba.getchannel("A"))
         bits = "".join("1" if n < 128 else "0" for n in mask.resize((32, 32)).tobytes())
-        write_record(state / "desktop-mark.json", [package_name(release), bits])
+        write_record(state / DESKTOP_MARK, [package_name(release), bits])
     except (ImportError, OSError, ValueError, RuntimeError, SyntaxError, AttributeError, TypeError, KeyError):
         pass
 
@@ -908,7 +929,7 @@ def role_art(bundle, role, directory):
 
 def installed_mark(state):
     try:
-        name, bits = json.loads(private_text(state / "desktop-mark.json", 2048))
+        name, bits = json.loads(private_text(state / DESKTOP_MARK, 2048))
         if installed_package(state)[0].name == name and re.fullmatch("[01]{1024}", bits):
             return bits
     except (OSError, ValueError, KeyError, TypeError):

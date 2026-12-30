@@ -14,9 +14,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hcm import cloud_boundary, managed_guard, managed_inference, managed_runtime, managed_service as service, server
-from hcm.vendor_model import HelperClient, HelperClosed, HelperControl, ModelRefused, helper_server
+from hcm.vendor_model import HelperClient, HelperClosed, HelperControl, ModelRefused, PairingChanged, WindowsHelper, helper_server
 
 CODE = "a" * 64 + "." + "b" * 43
+PAIRING = "e" * 64
 SERVER = {"principal": "pc/S-1-5-21-1001", "source": "windows-lmstudio", "path": r"C:\Apps\LM Studio.exe", "sha256": "c" * 64, "port": 1234, "pid": 9, "started": "638"}
 
 
@@ -63,16 +64,19 @@ class ExposureEvidenceTest(unittest.TestCase):
         self.model = service.RunningModel(Mock(expected={"network": "a" * 64}))
         self.model.mode = "nat"
         self.helper = self.model.helper = Mock()
+        self.helper.lock = threading.RLock()
         self.probe = self.enterContext(patch.object(self.model, "probe_exposure"))
         self.reserve({"role": "local", "enabled": True, "source": "windows-lmstudio", "evidence": {"nativePort": 1235}})
 
     def reserve(self, record):
         managed_guard.durable_record(self.route, record)
 
-    def test_pairing_and_optional_recheck_have_distinct_terminal_results(self):
+    def test_pairing_rechecks_prior_use_only_for_its_own_connected_helper(self):
         helper, guard = self.helper, self.model.guard
         helper.code, helper.lock = object(), threading.RLock()
         helper.state.return_value = "connected"
+        helper.status.return_value = "connected", PAIRING
+        helper.hold.return_value = PAIRING
         helper.report.return_value = {"servers": []}
         guard.blocked, guard.lock = False, threading.RLock()
         path = self.state / "helper.sock"
@@ -90,11 +94,11 @@ class ExposureEvidenceTest(unittest.TestCase):
                       "windowsHistory": {"1235": {"principal": SERVER["principal"], "complete": True,
                                                   "workers": [[9, "638"]]}}})
         saved = self.route.read_bytes()
-        def pair(expected, answer=None):
+        def pair(expected):
             output = StringIO()
-            with redirect_stdout(output), patch("builtins.input", side_effect=answer) as prompt:
+            with redirect_stdout(output), patch("builtins.input") as prompt:
                 service.pair_helper("helper-pair")
-            self.assertEqual(prompt.called, answer is not None)
+            prompt.assert_not_called()
             self.assertIn("Windows helper is connected", output.getvalue())
             self.assertIn(expected, output.getvalue())
             self.assertNotIn(CODE, output.getvalue())
@@ -108,25 +112,22 @@ class ExposureEvidenceTest(unittest.TestCase):
         self.model.role = None
         with patch.object(service, "pending_maintenance", return_value=True):
             pair("Complete recovery")
-        pair("connected", ["cancel"])
-        def launched(prompt):
-            self.model.role = "cloud"
-            return "recheck"
-        pair("Stop both environments", launched)
-        self.model.role = None
+        helper.status.side_effect = [("connected", PAIRING), ("connected", PAIRING), ("closed", None)]
+        pair("session or pairing changed")
+        helper.status.side_effect = None
         helper.compare_workers.assert_not_called()
         helper.compare_workers.return_value = {"principal": SERVER["principal"], "survivor": True}
-        pair("Still reserved", ["recheck"])
+        pair("Still reserved")
         def race(workers):
             self.model.role = "local"
             return {"principal": SERVER["principal"], "survivor": False}
         helper.compare_workers.side_effect = race
-        pair("session or pairing changed", ["recheck"])
+        pair("session or pairing changed")
         self.model.role = None
         self.assertEqual(saved, self.route.read_bytes())
         helper.compare_workers.side_effect = None
         helper.compare_workers.return_value["survivor"] = False
-        pair("No access was granted", ["recheck"])
+        pair("No access was granted")
         self.assertEqual(managed_guard.private_record(self.route), {"role": "local", "enabled": False})
         exited = helper.compare_workers.return_value
         survivor = dict(exited, survivor=True)
@@ -135,7 +136,7 @@ class ExposureEvidenceTest(unittest.TestCase):
                           withdrawnWindows=[1235, 1236, 1237, 1238],
                           windowsHistory={str(port): proof for port in (1235, 1236, 1237)}))
         helper.compare_workers.side_effect = [exited, OSError("private-canary"), survivor, exited]
-        text = pair("Could not finish checking: 1236", ["recheck"])
+        text = pair("Could not finish checking: 1236")
         self.assertIn("Still reserved: 1237", text)
         self.assertIn("1238", text)
         self.assertIn("pair again", text)
@@ -147,20 +148,20 @@ class ExposureEvidenceTest(unittest.TestCase):
         helper.compare_workers.side_effect = None
         with patch.object(service, "time", wraps=time) as clock:
             clock.monotonic.side_effect = [0, 30, 31, 32]
-            text = pair("Could not finish checking: 1236 1237 1238", ["recheck"])
+            text = pair("Could not finish checking: 1236 1237 1238")
         helper.compare_workers.assert_not_called()
         self.assertNotIn("Stop prior workers", text)
         self.assertIn("remain reserved", text)
         self.assertEqual(managed_guard.private_record(self.route), current)
-        pair("Still reserved: 1238", ["recheck"])
+        pair("Still reserved: 1238")
         self.assertEqual(managed_guard.private_record(self.route)["withdrawnWindows"], [1238])
         self.reserve(json.loads(saved))
         helper.compare_workers.side_effect = HelperClosed("private-canary")
-        text = pair("Could not finish checking: 1235", ["recheck"])
+        text = pair("Could not finish checking: 1235")
         self.assertNotIn("restart", text.lower())
         self.assertNotIn("Prior Windows use ended", text)
         helper.compare_workers.side_effect = None
-        pair("No access was granted", ["recheck"])
+        pair("No access was granted")
         helper.report.side_effect = HelperClosed("Window closed.")
         with self.assertRaisesRegex(HelperClosed, "Window closed"):
             pair("connected")
@@ -325,6 +326,29 @@ class ExposureEvidenceTest(unittest.TestCase):
                 model.observers["Windows"].join(1)
         self.assertFalse(model.exposure_notice)
 
+    def test_expired_wait_keeps_the_window_that_connected_during_the_check(self):
+        from hcm.vendor_model import WindowsHelper
+
+        helper = WindowsHelper()
+        helper.code = ("a" * 64, "b" * 43)
+        helper.expires = time.monotonic() - 1
+        current, window = socket.socketpair()
+        real_release = helper.release
+
+        def connected(wait):
+            with helper.lock:
+                helper.code = ("c" * 64, "d" * 43)
+                helper.expires = None
+                helper.idle.append(current)
+            real_release(wait)
+
+        with window, patch.object(helper, "release", side_effect=connected):
+            try:
+                self.assertEqual(helper.state(), "connected")
+                self.assertEqual(helper.idle, [current])
+            finally:
+                real_release()
+
     def test_progress_cannot_extend_the_helper_deadline(self):
         from hcm.vendor_model import WindowsHelper
         helper = WindowsHelper()
@@ -362,6 +386,7 @@ class ExposureEvidenceTest(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         following = service.RunningModel(self.model.guard)
         following.mode, following.helper = "nat", Mock()
+        following.helper.lock = threading.RLock()
         following.resume_helper()
         following.helper.hold.assert_called_once_with(CODE)
         following.mode = "mirrored"
@@ -382,7 +407,9 @@ class HelperControlTest(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(TemporaryDirectory())) / "helper.sock"
         self.helper = Mock()
-        self.helper.state.return_value = "connected"
+        self.helper.lock = threading.RLock()
+        self.helper.status.return_value = "connected", PAIRING
+        self.helper.hold.return_value = PAIRING
         self.saved, self.forgotten = Mock(), Mock()
         control = HelperControl(self.path, self.helper, self.saved, self.forgotten)
         self.addCleanup(control.close)
@@ -390,7 +417,8 @@ class HelperControlTest(unittest.TestCase):
 
     def test_terminal_operations_and_plain_refusals(self):
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(self.client.pair(CODE), "connected")
+        self.assertEqual(self.client.pair(CODE), PAIRING)
+        self.assertEqual(self.client.state(PAIRING), "connected")
         self.saved.assert_called_once()
         self.helper.report.return_value = {"servers": [], "bindings": {}}
         self.assertEqual(self.client.report(), {"servers": [], "bindings": {}})
@@ -398,8 +426,8 @@ class HelperControlTest(unittest.TestCase):
         self.assertTrue(self.client.link(SERVER, "a" * 64, time.monotonic() + 5))
         self.assertFalse(self.client.link(SERVER, "a" * 64, time.monotonic() - 1))
         self.helper.link.assert_called_once()
-        self.client.unpair()
-        self.forgotten.assert_called_once()
+        self.client.unpair(PAIRING)
+        self.forgotten.assert_called_once_with(PAIRING)
         self.helper.report.side_effect = HelperClosed("Window closed.")
         with self.assertRaisesRegex(HelperClosed, "Window closed"):
             self.client.report()
@@ -407,6 +435,42 @@ class HelperControlTest(unittest.TestCase):
         with self.assertRaises(ModelRefused) as refused:
             self.client.report()
         self.assertNotIn("private detail", str(refused.exception))
+
+    def test_pairing_and_disconnect_are_bound_to_the_same_window(self):
+        helper = WindowsHelper(port=0)
+        self.addCleanup(helper.release)
+        path = self.path.with_name("real-helper.sock")
+        control = HelperControl(path, helper, Mock(), lambda pairing: helper.release(pairing=pairing))
+        self.addCleanup(control.close)
+        client = HelperClient(path)
+        first = client.pair(CODE)
+        self.assertEqual(helper.status(), ("waiting", None))
+        with helper.lock:
+            helper.expires = time.monotonic() - 1
+        second = client.pair(CODE)
+        self.assertNotEqual(first, second)
+        self.assertNotIn(second, CODE)
+        mine, window = socket.socketpair()
+        self.addCleanup(window.close)
+        with helper.lock:
+            helper.idle.append(mine)
+            helper.expires = None
+        self.assertEqual(helper.status(), ("connected", second))
+        with self.assertRaises(PairingChanged):
+            client.unpair(first)
+        with self.assertRaises(PairingChanged):
+            client.pair(CODE, first)
+        with self.assertRaises(PairingChanged):
+            client.pair(CODE)
+        self.assertEqual(client.state(first), "closed")
+        self.assertEqual(client.state(second), "connected")
+        third = client.pair(CODE, second)
+        self.assertEqual(client.state(second), "closed")
+        self.assertEqual(client.state(third), "waiting")
+        with self.assertRaises(PairingChanged):
+            client.unpair(second)
+        self.assertEqual(client.unpair(third), "closed")
+        self.assertEqual(helper.status(), ("closed", None))
 
     def test_stalled_upload_is_reported_and_never_retried(self):
         from hcm.vendor_model import WindowsHelper, UploadStalled, HelperRequest

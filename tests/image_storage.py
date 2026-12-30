@@ -1,4 +1,4 @@
-"""Guard disposable Docker hosts before pulling the pinned, many-layer Hermes image."""
+"""Guard disposable Docker hosts before pulling the official Hermes Agent image."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,8 +18,8 @@ def check(driver, free, *, cached=False, local_copy=False):
         raise RuntimeError(f"Need at least {minimum} GiB free for this test. Use a larger disposable Docker host.")
 
 
-def preflight(*, local_copy=False):
-    from hcm.managed_runtime import IMAGE
+def preflight(*, local_copy=False, image=None):
+    from hcm import agent_release
 
     driver, root = subprocess.check_output(
         ["docker", "info", "--format", "{{.Driver}} {{.DockerRootDir}}"], text=True).strip().split(" ", 1)
@@ -32,9 +32,10 @@ def preflight(*, local_copy=False):
         mounts = [Path(line.split()[4]) for line in Path("/proc/self/mountinfo").read_text().splitlines()]
         free = shutil.disk_usage(max((path for path in mounts if Path(root).is_relative_to(path)),
                                      key=lambda path: len(path.parts))).free
-    cached = subprocess.run(["docker", "image", "inspect", IMAGE], stdout=subprocess.DEVNULL,
+    image = image or agent_release.discover()["image"]
+    cached = subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL).returncode == 0
-    print(f"Docker driver {driver}, {free / GIB:.1f} GiB free, pinned image present={cached}", flush=True)
+    print(f"Docker driver {driver}, {free / GIB:.1f} GiB free, reviewed image present={cached}", flush=True)
     check(driver, free, cached=cached, local_copy=local_copy)
 
 

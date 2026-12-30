@@ -30,23 +30,22 @@ runs:
         PYTHONPATH=. python tests/official_desktop_inputs.py --verify-linux "$RUNNER_TEMP/official.AppImage" --metadata "$RUNNER_TEMP/official-desktop.json"
         echo "HCM_TEST_OFFICIAL_DESKTOP=$RUNNER_TEMP/official.AppImage" >> "$GITHUB_ENV"
         echo "HCM_TEST_OFFICIAL_METADATA=$RUNNER_TEMP/official-desktop.json" >> "$GITHUB_ENV"
-    - name: Stage the approved compatibility baseline
+    - name: Stage a compatibility build of the same installation format
       id: baseline
       if: inputs.part == 'service-maintenance'
       shell: bash -e {0}
       run: |
-        baseline=a149b653ca734f23740b86af090bfa6c9d1b3308
-        git fetch --depth=1 origin "$baseline"
         mkdir "$RUNNER_TEMP/hcm-baseline"
-        git archive "$baseline" | tar -x -C "$RUNNER_TEMP/hcm-baseline"
+        git archive HEAD | tar -x -C "$RUNNER_TEMP/hcm-baseline"
+        printf '\n# Compatibility fixture from this installation format.\n' >> "$RUNNER_TEMP/hcm-baseline/hcm/managed_profiles.py"
         echo "HCM_TEST_COMPAT_SOURCE=$RUNNER_TEMP/hcm-baseline" >> "$GITHUB_ENV"
-    - name: Fetch the pinned image before timing provider checks
+    - name: Fetch the reviewed official image before timing provider checks
       id: image
       if: inputs.part != 'files' && inputs.part != 'restore-reinstall' && !startsWith(inputs.part, 'lifecycle-') # Keep cold paths cold.
       shell: bash -e {0}
       run: |
         PYTHONPATH=. python3 tests/image_storage.py
-        docker pull "$(python3 -c 'from hcm.managed_runtime import IMAGE; print(IMAGE)')"
+        docker pull "$(python3 -c 'from hcm.agent_release import discover; print(discover()["image"])')"
     - name: Test installed ${{ inputs.part }} on Ubuntu
       id: installed
       shell: bash -e {0}

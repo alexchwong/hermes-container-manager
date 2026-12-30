@@ -19,6 +19,8 @@ from hcm import managed_service, privilege, protected_engine, server
 REF = "a" * 64
 OTHER = "b" * 64
 NEW = "Newer version available"
+HCM_UPDATE_EFFECT = "Replace HCM, preserve the previous package, relaunch and rescan. Review service and Desktop separately."
+DESKTOP_EFFECT = "Verify and install the packaged Desktop. Keep the previous package and both Hermes environments."
 
 
 class Screen:
@@ -29,6 +31,7 @@ class Screen:
         self.errors = []
         self.page.on("pageerror", lambda e: self.errors.append(str(e)))
         self.calls = []
+        self.storage_review = {}
         self.rows = [
             dict(
                 environment=r,
@@ -43,9 +46,11 @@ class Screen:
         self.status = dict(
             checkedAt=1,
             reference=REF,
+            serviceUpdateReference=OTHER,
             environments=self.rows,
             capabilities=["keep-data-v1"],
             uninstall={"reference": OTHER},
+            backupStop={"binding": REF, "roles": [dict(role=role, running=False, paused=False) for role in ("cloud", "local")]},
         )
         self.overview = dict(
             managedServiceInstalled=True,
@@ -54,6 +59,7 @@ class Screen:
             managedDesktop=True,
             desktopPackageStatus="installed",
             desktopVersion="1",
+            desktopReview=REF,
             appVersion="0.1.0-dev",
             platform="Native Ubuntu",
             clientIsolation=True,
@@ -63,11 +69,13 @@ class Screen:
             "workflow/result": {"status": "idle"},
             "workflow/cancel": {"status": "cancelled"},
             "managed/result": {"status": "verified"},
-            "managed/apply": {"status": "pending"},
+            "managed/apply": {"status": "pending", "terminal": "launcher"},
             "desktop/apply": {"status": "pending"},
             "desktop/result": {"status": "verified"},
+            "backup/restore-review": {"reference": OTHER},
+            "backup/choose": {"source": "/home/owner/selected.zip"},
         }
-        self.direct_plans = {"inspect-recovery", "inspect-storage"}
+        self.direct_plans = {"inspect-recovery", "inspect-storage", "remove-managed"}
         self.feeds = {
             "hcm": {"status": "Unavailable", "latest": None},
             "desktop-linux": {"status": "Official Linux release metadata unavailable.", "latest": None},
@@ -90,7 +98,7 @@ class Screen:
         if path == "managed/plan" and not value:
             value = dict(kind="managed", code="synthetic", **body)
             op = body["operation"]
-            if op in self.direct_plans:
+            if op in self.direct_plans or op == "portable-restore":
                 value = {**self.plan_details(body), "code": "synthetic"}
             elif op == "portable-create-export":
                 value["stopImpact"] = []
@@ -99,20 +107,63 @@ class Screen:
     def plan_details(self, body):
         op = body["operation"]
         fields = {"reference": body.get("reference"), "backup": body.get("backup"), "choice": body.get("choice")}
-        if op == "portable-create-export":
+        if op == "dispatch":
+            fields.update(environment=body["environment"], profiles=body["profiles"])
+        if op in {"cloud-approve-servers", "cloud-withdraw-servers", "cloud-provider", "cloud-provider-online",
+                  "cloud-settings-recover", "recover-writer"}:
+            fields["environment"] = body["environment"]
+        if op == "assign-servers":
+            import io
+            from contextlib import nullcontext
+
+            response = io.StringIO(json.dumps(self.status))
+            response.status = 200
+            with (patch("hcm.managed_service.service_version", return_value="current"),
+                  patch("hcm.managed_files.FileClient.request", return_value=nullcontext(response))):
+                return privilege.server_assignment_plan(self.app.workspace.state, "fixture", fields["reference"],
+                                                        body["assignments"], None)
+        if op in {"portable-inspect", "portable-restore"}:
+            from test_privilege import CombinedBackupTest
+
+            item = self.storage_review.get(body.get("backup"))
+            about = item.get("summary", {**CombinedBackupTest.summary, "id": item["id"]}) if item else CombinedBackupTest.summary
+            if op == "portable-inspect":
+                effect = "Check the selected portable ZIP without replacing any data."
+                settings = ["Check contents with the destination Agent before restoring."]
+            else:
+                effect = ("Continue the interrupted restore using the same ZIP." if body.get("reference")
+                          else "Inspect a trusted portable ZIP before replacing both homes and stores.")
+                settings = ["Use the reviewed Agent release." if body.get("agent") else "Use the recorded Agent for this restore."]
+            return {"kind": "managed", **body, "effect": effect,
+                    "backupReview": {"digest": item["digest"] if item else REF, "summary": about},
+                    "settings": settings,
+                    "warnings": ["Encrypted backup. Review replacements and sign-in requirements."]}
+        if op in ("agent-upgrade", "agent-rollback"):
+            import io
+            from contextlib import nullcontext
+
+            response = io.StringIO(json.dumps(self.status))
+            response.status = 200
+            with (patch("hcm.managed_service.service_version", return_value="current"),
+                  patch("hcm.agent_release.identity", side_effect=lambda candidate: candidate),
+                  patch("hcm.managed_files.FileClient.request", return_value=nullcontext(response))):
+                return privilege.managed_plan(self.app.workspace.state, "fixture", op, fields["reference"],
+                                              agent=body.get("agent"))
+        if op in {"portable-create-export", "portable-create"}:
             import io
             from contextlib import nullcontext
 
             state = self.app.workspace.state
             response = io.StringIO(json.dumps(self.status))
             response.status = 200
+            installed = fields["reference"] == self.status.get("uninstall", {}).get("reference")
             with (patch("hcm.managed_service.service_version", return_value="current"),
                   patch("hcm.managed_service.UNIT_PATH", state / "missing.service"),
-                  patch("hcm.privilege.retained_status", return_value="retained"),
-                  patch("hcm.inventory.managed_installation", return_value="Installed" if fields["reference"] else "Missing"),
+                  patch("hcm.privilege.retained_status", return_value=None if installed else "retained"),
+                  patch("hcm.inventory.managed_installation", return_value="Installed" if installed else "Missing"),
                   patch("hcm.managed_files.FileClient.request", return_value=nullcontext(response))):
                 return privilege.managed_plan(state, "fixture", op, **fields)
-        return privilege.managed_plan(self.app.workspace.state, "fixture", op, **fields)
+        return privilege.managed_plan(self.app.workspace.state, "fixture", op, mode=body.get("removalMode"), **fields)
 
     def open(self):
         self.page.goto("about:blank")
@@ -145,12 +196,20 @@ class Screen:
 
     def click_direct(self, name, request, *, index=0):
         self.direct_plans.add(request["operation"])
+        self.page.get_by_role("button", name=name, exact=True, include_hidden=True).nth(index).wait_for(state="attached")
+        advanced = self.page.locator("#managed-advanced:not([open])")
+        if advanced.get_by_role("button", name=name, exact=True, include_hidden=True).count():
+            advanced.locator("summary").click()
         before = len(self.calls)
-        self.button(name).nth(index).click()
-        self.page.wait_for_timeout(130)
+        with self.page.expect_response(lambda response: urlsplit(response.url).path == "/api/managed/result"):
+            self.button(name).nth(index).click()
         expect(self.page.locator("dialog[open]")).to_have_count(0)
         assert [(path, body) for path, body in self.calls[before:] if path.startswith("managed/")] == [
             ("managed/plan", request), ("managed/apply", {"code": "synthetic"})]
+
+    def assign(self, changes):
+        self.click_direct("Save server assignments", dict(operation="assign-servers",
+                          reference=self.status["serverReview"], assignments=changes))
 
     def see(self, text):
         expect(self.page.locator("body")).to_contain_text(text)
@@ -230,6 +289,8 @@ def workflow_refusals(t):
 def A2(t):
     t.values["workflow/result"] = successor()
     t.open()
+    t.see("Fresh step")
+    expect(t.confirmation()).to_be_enabled()
     t.status["reference"] = OTHER
     t.approve()
     expect(t.confirmation()).to_be_disabled()
@@ -252,12 +313,7 @@ def agent_version_actions(t):
         t.page.set_viewport_size({"width": width, "height": 760})
         for label in ("Open Desktop", "Upgrade Agent to 1.3.0", "Roll back Agent to 1.1.0"):
             expect(t.button(label)).to_be_visible()
-    t.button("Upgrade Agent to 1.3.0").press("Enter")
-    expect(t.page.get_by_role("dialog")).to_be_visible()
-    planned = [body for path, body in t.calls if path == "managed/plan"]
-    assert planned[-1] == {"operation": "agent-upgrade", "reference": REF, "agent": candidate}, planned
-    t.click("Cancel")
-    assert not any(path == "managed/apply" for path, _ in t.calls)
+    t.click_direct("Upgrade Agent to 1.3.0", {"operation": "agent-upgrade", "reference": REF, "agent": candidate})
     t.status["agentSwitch"] = {"reference": REF, "version": "1.2.0", "previousVersion": "1.3.0", "previousRelation": "newer"}
     # Wait for each fresh response. Old Upgrade and Return buttons can remain visible mid-check.
     t.feeds["desktop-linux"] = {"status": "Desktop check complete"}
@@ -274,22 +330,98 @@ def agent_version_actions(t):
     expect(t.button("Return to saved Agent 1.3.0")).to_be_visible()
     expect(t.button("Upgrade Agent to 1.3.0")).to_be_visible()
     expect(t.button("Roll back Agent to 1.3.0")).to_have_count(0)
-    t.button("Return to saved Agent 1.3.0").press("Enter")
     t.see("Current data stays.")
-    assert [body for path, body in t.calls if path == "managed/plan"][-1]["operation"] == "agent-rollback"
-    t.click("Cancel")
+    t.click_direct("Return to saved Agent 1.3.0", {"operation": "agent-rollback", "reference": REF})
     t.overview["serviceVersion"] = "different"
     t.click("Check again")
     expect(t.button("Upgrade Agent to 1.3.0")).to_have_count(0)
     expect(t.button("Roll back Agent to 1.1.0")).to_have_count(0)
 
 
+def profile_maintenance(t):
+    cloud = t.rows[0]
+    cloud.update(profiles=["default", "research", "retained"], removable=[{"name": "research"}],
+                 credentials=[{"name": "default", "keys": ["KEEP", "REMOVE"], "reference": REF}])
+    t.rows[1].update(profiles=["default"], credentials=[])
+    t.values["managed/profile-removal"] = {"reference": REF, "serviceUpdateReference": OTHER}
+
+    def apply(route, body):
+        request = next(data for name, data in reversed(t.calls) if name == "managed/plan")
+        if request["operation"] == "remove-profile":
+            cloud.update(profiles=["default", "retained"], removable=[])
+        else:
+            cloud["credentials"][0]["keys"] = ["KEEP"]
+        route.fulfill(json={"status": "pending"})
+
+    t.values["managed/apply"] = apply
+    t.open()
+    t.page.locator("#managed-advanced > summary").click()
+    t.page.get_by_text("Profiles and saved keys", exact=True).click()
+    expect(t.button("Remove default")).to_have_count(0)
+    expect(t.button("Remove retained")).to_have_count(0)
+    t.click("Remove research")
+    expect(t.button("Permanently remove profile")).to_be_visible()
+    assert ("managed/profile-removal", {"environment": "cloud", "profile": "research"}) in t.calls
+    assert ("managed/plan", {"operation": "remove-profile", "environment": "cloud",
+                            "profile": "research", "reference": REF}) in t.calls, t.calls
+    assert not any(path == "managed/apply" for path, _ in t.calls)
+    t.status["serviceUpdateReference"] = REF
+    t.focus()
+    expect(t.button("Permanently remove profile")).to_be_disabled()
+    t.click("Cancel")
+    assert not any(path == "managed/apply" for path, _ in t.calls)
+    t.values["managed/profile-removal"]["serviceUpdateReference"] = REF
+    t.click("Remove research")
+    expect(t.confirmation()).to_have_text("Permanently remove profile")
+    t.page.keyboard.press("Escape")
+    expect(t.page.locator("dialog[open]")).to_have_count(0)
+    assert not any(path == "managed/apply" for path, _ in t.calls)
+    t.click("Remove research")
+    t.click("Permanently remove profile")
+    t.see("Profile removed.")
+    expect(t.button("Remove research")).to_have_count(0)
+    t.page.get_by_role("checkbox", name="REMOVE", exact=True).check()
+    for cancel in (lambda: t.click("Cancel"), lambda: t.page.keyboard.press("Escape")):
+        before = len(t.calls)
+        t.click("Review key removal")
+        expect(t.confirmation()).to_have_text("Remove selected keys")
+        assert [(path, body) for path, body in t.calls[before:] if path.startswith("managed/")] == [
+            ("managed/plan", {"operation": "credentials", "environment": "cloud", "profile": "default",
+                              "keys": ["REMOVE"], "reference": REF})]
+        cancel()
+        expect(t.page.locator("dialog[open]")).to_have_count(0)
+        expect(t.page.get_by_role("checkbox", name="REMOVE", exact=True)).to_be_visible()
+        assert not any(path == "managed/apply" for path, _ in t.calls[before:])
+    t.click("Review key removal")
+    t.click("Remove selected keys")
+    t.see("Saved keys removed.")
+    expect(t.page.get_by_role("checkbox", name="KEEP", exact=True)).to_be_visible()
+    expect(t.page.get_by_role("checkbox", name="REMOVE", exact=True)).to_have_count(0)
+
+
+def desktop_cleanup(t):
+    t.overview["desktopCache"] = dict(count=2, bytes=4096, unused=1, unusedBytes=1024, reference=REF)
+    t.values["desktop/cleanup/plan"] = {"code": "fixture", "count": 1, "bytes": 1024}
+    t.values["desktop/cleanup/apply"] = {"removed": ["old"], "kept": []}
+    t.open()
+    t.click("Storage & Backups")
+    t.see("1 unused Desktop package")
+    t.values["desktop/cleanup/plan"]["bytes"] = 2048
+    t.click("Remove unused Desktop packages")
+    t.see("Evidence changed or expired.")
+    assert not any(path == "desktop/cleanup/apply" for path, _ in t.calls)
+    t.values["desktop/cleanup/plan"]["bytes"] = 1024
+    t.click("Remove unused Desktop packages")
+    t.see("Removed 1 package.")
+    assert t.calls[-2:] == [("desktop/cleanup/plan", {"reference": REF}), ("desktop/cleanup/apply", {"code": "fixture"})]
+
+
 def main():
     groups = {
-        "foundation": ["A1", "A2", "deadlines", "loss", "workflow_refusals"],
-        "managed": ["partial_setup", "installed_failure", "A3", "first_install", "setup_guards", "setup_successor", "agent_version_actions", "A4", "A5", "phase3a", "A6", "offline_recovery", "A7", "permissions", "desktop", "desktop_refresh", "handoff", "private_servers", "offline_withdrawal", "assignment_results", "phase3b", "phase3c", "phase3d", "windows_helper"],
+        "foundation": ["A1", "A2", "deadlines", "loss", "workflow_refusals", "privileged_progress"],
+        "managed": ["partial_setup", "installed_failure", "A3", "first_install", "setup_guards", "setup_successor", "agent_version_actions", "A4", "A5", "phase3a", "A6", "interrupted_switches", "offline_recovery", "A7", "permissions", "desktop", "desktop_refresh", "handoff", "private_servers", "offline_withdrawal", "assignment_results", "ollama_assignment_gates", "phase3b", "phase3c", "phase3d", "profile_maintenance", "windows_helper"],
         "files": ["A8"],
-        "storage": ["keep_choices", "A9", "A10", "A11", "restore_reuse", "backup_actions"],
+        "storage": ["keep_choices", "A9", "A10", "A11", "restore_reuse", "restore_into_empty", "backup_actions", "backup_key_reminder", "desktop_cleanup"],
         "package": ["A12"],
     }
     names = [n for arg in sys.argv[1:] for n in groups.get(arg, [arg])] or sum(groups.values(), [])
@@ -309,6 +441,35 @@ def main():
         browser.close()
 
 
+def privileged_progress(t):
+    t.overview.update(managedInstallation="Incomplete", managedServiceInstalled=False, serviceVersion=None)
+    for width, terminal, message, status in (
+        (1340, "launcher", "Look in the terminal where you started HCM.", "verified"),
+        (420, "window", "Look in the new terminal window.", "interrupted"),
+    ):
+        display = dict(terminal=terminal, family="managed", operation="inspect-recovery")
+        t.page.set_viewport_size({"width": width, "height": 760})
+        t.values["managed/apply"] = dict(status="pending", **display)
+        t.values["managed/result"] = dict(status="pending")
+        t.open()
+        t.page.get_by_text("Recovery options", exact=True).click()
+        t.click("Review recovery")
+        dialog = t.page.get_by_role("dialog")
+        expect(dialog.get_by_text(message, exact=True)).to_be_visible()
+        expect(dialog.get_by_role("heading")).to_be_focused()
+        t.page.keyboard.press("Escape")
+        expect(dialog).to_be_visible()
+        t.overview["privilegedWork"] = display
+        t.page.reload()
+        expect(dialog.get_by_text(message, exact=True)).to_be_visible()
+        t.values["managed/result"] = dict(status=status, message="Terminal closed before verification.",
+                                          recovery=dict(state="absent"), detailState="absent")
+        expect(dialog).to_have_count(0)
+        t.overview.pop("privilegedWork")
+        if status == "interrupted":
+            t.see("Terminal closed before verification.")
+
+
 def partial_setup(t):
     t.values["managed/result"] = dict(status="verified", detailState="incomplete")
     t.overview.update(managedInstallation="Incomplete", managedServiceInstalled=False, serviceVersion=None)
@@ -320,17 +481,16 @@ def partial_setup(t):
         expect(t.button("Install Managed Hermes")).to_have_count(0)
         assert not any(path.startswith(("managed/", "workflow/")) for path, _ in t.calls)
         t.page.get_by_text("Recovery options", exact=True).click()
-        t.click("Review recovery")
-        assert t.calls[-2:] == [("managed/plan", {"operation": "inspect-recovery"}),
-                                ("managed/apply", {"code": "synthetic"})]
-        expect(t.page.get_by_role("dialog")).to_have_count(0)
+        t.click_direct("Review recovery", {"operation": "inspect-recovery"})
         t.calls.clear()
     t.open()
     t.calls.clear()
     t.values["managed/plan"] = dict(kind="managed", operation="install", code="unexpected")
     t.page.get_by_text("Recovery options", exact=True).click()
     t.click("Review recovery")
-    assert t.calls == [("managed/plan", {"operation": "inspect-recovery"})]
+    t.see("Evidence changed")
+    assert [item for item in t.calls if item[0].startswith("managed/")] == [
+        ("managed/plan", {"operation": "inspect-recovery"})]
     t.calls.clear()
     del t.values["managed/plan"]
     for reason, message in (("setup-owner", "original owner"), ("setup-missing", "Owner record missing"),
@@ -351,9 +511,7 @@ def partial_setup(t):
     expect(t.button("Rescan installation")).to_be_visible()
     expect(t.button("Resume installation")).to_have_count(0)
     t.page.get_by_text("Recovery options", exact=True).click()
-    t.click("Review recovery")
-    assert t.calls[-2:] == [("managed/plan", {"operation": "inspect-recovery"}),
-                            ("managed/apply", {"code": "synthetic"})]
+    t.click_direct("Review recovery", {"operation": "inspect-recovery"})
     t.overview.pop("desktopDisplay")
     t.calls.clear()
 
@@ -430,7 +588,7 @@ def A3(t):
     t.focus()
     t.values["workflow/plan"] = dict(operation="setup", stage="inspect", reason="Check Docker")
     t.click("Repair prerequisites")
-    t.see("Components → Docker")
+    t.see("Check Docker in Managed Hermes setup.")
     assert not any(p.endswith("/apply") for p, b in t.calls)
 
 
@@ -557,7 +715,7 @@ def first_install(t):
                 expect(dialog).to_have_count(0)
                 assert done == ["inspect-recovery"]
             elif download_fails:
-                t.see("Official Desktop download unavailable.")
+                expect(t.page.locator("#outcome")).to_contain_text("Official Desktop download unavailable.", timeout=12000)
                 assert done == ["inspect-recovery", "managed", "desktop"]
                 t.open()
                 t.see("Official Desktop download unavailable.")
@@ -788,8 +946,9 @@ def A4(t):
     t.values["managed/desktop/cloud"] = {"status": "connected"}
     t.values["managed/desktop/local"] = {"status": "closed"}
     t.open()
-    t.click("Start Cloud Hermes")
-    assert t.calls[-1] == ("managed/desktop", {"environment": "cloud", "actionReference": REF})
+    with t.page.expect_request(lambda request: urlsplit(request.url).path == "/api/managed/desktop") as launch:
+        t.click("Start Cloud Hermes")
+    assert launch.value.post_data_json == {"environment": "cloud", "actionReference": REF}
     cloud.update(running=True, stopReference=OTHER)
     local.update(switchFrom="cloud", switchReference=OTHER)
     t.status["publication"] = dict(status="stale", lastVerified=1700000000)
@@ -863,18 +1022,16 @@ def A4(t):
 
 
 def handoff(t):
-    t.feeds["hcm"] = dict(status="Update available", latest="2")
+    t.feeds["hcm"] = dict(status="Update available", latest="2", reference=REF)
     t.values["workflow/plan"] = dict(
         operation="upgrade",
         code="old",
         stage="review",
         components={"hcm": {"eligible": True}},
-        steps=[dict(kind="hcm", release={"version": "2"})],
+        steps=[dict(kind="hcm", release={"version": "2"}, releaseReference=REF, effect=HCM_UPDATE_EFFECT)],
     )
     t.values["workflow/apply"] = lambda route, body: route.abort()
     t.open()
-    t.click("Update HCM")
-    t.see("same distro")
     t.click("Update HCM")
     t.see("Unconfirmed result")
     expect(t.page.locator("#outcome")).to_contain_text("Start menu")
@@ -913,17 +1070,10 @@ def A5(t):
     t.overview["platform"] = "Ubuntu WSL2"
     t.open()
     t.click("Providers")
-    t.click("Fix Cloud settings offline")
-    assert t.calls[-1][1] == dict(operation="cloud-provider", environment="cloud", reference=REF)
-    t.click("Cancel")
-    t.click("Sign in first")
-    t.approve()
-    assert t.calls[-1][0] == "managed/plan"
-    t.page.get_by_role("checkbox").check()
-    t.approve()
-    assert t.calls[-1][1]["confirmation"] == "cloud-online"
-    t.click("Check providers")
-    t.approve()
+    t.see("Sign-in opens Cloud network access for the setup terminal.")
+    t.click_direct("Fix Cloud settings offline", dict(operation="cloud-provider", environment="cloud", reference=REF))
+    t.click_direct("Sign in first", dict(operation="cloud-provider-online", environment="cloud", reference=REF))
+    t.click_direct("Check providers", dict(operation="inspect-cloud"))
     t.see("No visible entries")
     t.click("Done")
     t.click("Configure model servers")
@@ -934,9 +1084,8 @@ def A5(t):
         t.see("-WhatIf")
     expect(t.page.locator("input")).to_have_count(0)
     t.click("Choose Local")
-    t.click("Review assignments")
-    assert t.calls[-1][1]["assignments"] == {key: "local"}
-    t.click("Cancel")
+    t.values["managed/result"] = {"status": "cancelled"}
+    t.assign({key: "local"})
 
 
 def phase3a(t):
@@ -954,6 +1103,7 @@ def phase3a(t):
         expect(t.button(f"Connect {vendor} llmster")).to_have_count(0)
         expect(t.button(f"Connect {vendor} LM Studio")).to_have_count(0)
     t.values["managed/plan"] = lambda route, body: route.continue_()
+    t.values["managed/result"] = {"status": "cancelled"}
     with (patch.object(server, "sudo_terminal", return_value="/usr/bin/xterm"),
           patch.object(t.app, "platform", "Ubuntu WSL2"),
           patch("hcm.managed_service.service_version", return_value="current"),
@@ -963,14 +1113,13 @@ def phase3a(t):
             response.status = 200
             request.return_value = response
             t.button("Choose Local").nth(index).click()
-            t.click("Review assignments")
+            t.click("Save server assignments")
             plan = t.app.plans["managed"][1]
             assert plan["operation"] == "assign-servers" and plan["assignments"] == {key: "local"}
             assert "--local-only" not in plan["actions"][0]
-            t.click("Cancel")
             t.click("Exit without saving")
             t.click("Configure model servers")
-    assert not any(path.endswith("/apply") for path, _ in t.calls)
+    assert len([path for path, _ in t.calls if path == "managed/apply"]) == len(keys)
 
 
 def refuse(route, body):
@@ -982,6 +1131,7 @@ def A6(t):
     t.values["workflow/plan"] = refuse
     for fault in (
         {"reference": OTHER},
+        {"serviceUpdateReference": REF},
         {"checkedAt": None},
         {"folderIssue": True},
         {"environments": []},
@@ -996,11 +1146,8 @@ def A6(t):
         t.see("Evidence changed")
         t.values.pop("safe")
     assert not any(p == "managed/plan" for p, b in t.calls)
-    t.click("Update managed service")
-    expect(t.confirmation().first).to_be_visible()
-    assert t.calls[-1] == ("managed/plan", dict(operation="update", reference=REF))
-    t.approve()
-    t.feeds["hcm"] = dict(status="Update available", latest="2")
+    t.click_direct("Update managed service", dict(operation="update", reference=OTHER))
+    t.feeds["hcm"] = dict(status="Update available", latest="2", reference=REF)
     t.click("Check again")
     t.click("Update HCM")
     t.see("chmod go-w")
@@ -1010,30 +1157,32 @@ def A6(t):
         code="first",
         stage="review",
         components={"hcm": {"eligible": True}},
-        steps=[{"kind": "hcm", "release": {"version": "2"}}],
+        steps=[{"kind": "hcm", "release": {"version": "2"}, "releaseReference": REF, "effect": HCM_UPDATE_EFFECT}],
     )
+    t.values["workflow/apply"] = {"status": "pending"}
+    t.values["workflow/result"] = {"status": "verified"}
     t.click("Update HCM")
     t.see("new address")
-    t.click("Cancel")
+    expect(t.confirmation()).to_have_count(0)
     for installation, compatibility in (("Installed", "incompatible"), ("Missing", None)):
         t.overview.update(managedInstallation=installation, serviceVersion=compatibility,
                           managedServiceInstalled=installation == "Installed")
         t.focus()
         t.click("Update HCM")
-        expect(t.page.locator("dialog [data-confirm]")).to_have_text("Update HCM")
-        t.click("Cancel")
+        t.see("new address")
+        expect(t.confirmation()).to_have_count(0)
     t.overview.update(managedInstallation="Installed", serviceVersion="different", managedServiceInstalled=True)
     t.feeds["hcm"] = {"status": "No update available", "latest": "1"}
     t.click("Check again")
-    t.values["workflow/plan"] = dict(
-        successor(), steps=[dict(kind="managed", operation="update")],
-        components={"service": {"installed": "different", "available": REF, "eligible": True},
-                    "agent": {"installed": "0.15.0", "available": "0.16.0", "eligible": False,
-                              "reason": "Pinned runtime is unchanged."}})
+    step = t.plan_details({"operation": "update", "reference": OTHER})
+    t.values["workflow/plan"] = dict(successor(), steps=[step],
+                                      components={"service": {"reference": OTHER, "eligible": True}})
+    t.values["workflow/apply"] = {"status": "pending"}
+    t.values["workflow/result"] = {"status": "verified", "next": {"stage": "complete", "operation": "upgrade"}}
     t.click("Update Managed Hermes")
-    t.see("0.15.0 · Pinned, unchanged · Upstream 0.16.0")
-    expect(t.page.get_by_role("dialog")).not_to_contain_text(REF)
-    t.click("Cancel")
+    expect(t.page.get_by_role("dialog")).to_have_count(0)
+    assert t.calls[-2:] == [("workflow/plan", {"operation": "upgrade"}), ("workflow/apply", {"code": "fresh"})]
+    t.values["workflow/result"] = {"status": "idle"}
     for message, destination in (
         ("Restart was not verified. Rescan Agents and review the current environment before retrying.", "Use Managed Hermes"),
         ("Official Desktop installed. Open Agents to connect it to a managed gateway.", "Use Managed Hermes"),
@@ -1052,19 +1201,11 @@ def A6(t):
         t.see(message + " " + destination if destination == "Use Managed Hermes" else destination)
     t.status.update(folderIssue=True, folderRecovery="The profile folder assignment is unresolved. Review the original profile assignment in Agents.")
     t.focus()
-    t.see("Agents → Manage → Profiles and access")
-    t.see("HCM_UI=preserved")
+    t.see("HCM kept the files and blocked the affected work.")
     t.status.update(incident=REF)
     t.focus()
     expect(t.button("Start Cloud Hermes")).to_have_count(0)
-    t.click("Review incident")
-    t.page.locator("dialog input").fill("MIGRATE")
-    t.focus()
-    t.approve()
-    expect(t.page.locator("dialog input")).to_have_value("MIGRATE")
-    t.page.locator("dialog input").fill("REVIEWED")
-    t.approve()
-    assert t.calls[-1][1]["confirmation"] == "REVIEWED"
+    t.click_direct("Confirm incident reviewed", {"operation": "recheck", "reference": REF})
 
 
 def inspect(t, state, **extra):
@@ -1075,25 +1216,45 @@ def inspect(t, state, **extra):
                    not t.page.locator('[data-key="inspect-recovery"]:visible').count())
     if storage_tab:
         t.click("Storage & Backups")
-    t.page.locator('[data-key="inspect-recovery"]').first.click()
-    t.page.locator("dialog[open], #guided-progress").first.wait_for(state="detached")
+    with t.page.expect_response(lambda response: urlsplit(response.url).path == "/api/managed/result"):
+        t.page.locator('[data-key="inspect-recovery"]').first.click()
+    t.page.locator("dialog[open]").first.wait_for(state="detached")
     if storage_tab:
         t.click("Managed Hermes")
+
+
+def update_recovery_outcomes(t):
+    t.open()
+    t.click("Managed Hermes")
+    for action, description in (
+        ("restart", "Restart the previous service with its current data."),
+        ("rollback", "Restore the previous service and replace both homes with the saved copies."),
+        ("finish", "Finish activating the new service with model access closed."),
+        ("cleanup", "Remove the temporary update copies."),
+    ):
+        inspect(t, "cleanup" if action == "cleanup" else "update", reference=REF, updateAction=action)
+        t.see(description)
+        t.values["managed/result"] = {"status": "verified"}
+        t.click_direct("Recover update", {"operation": "recover-update", "reference": REF, "choice": action})
+    inspect(t, "update", reference=REF, updateAction="rollback", restoreIssues=[
+        {"area": "local-home", "kind": "added or changed", "file": "new-note", "oldData": True}])
+    t.see("new-note")
+    expect(t.button("Recover update")).to_have_count(0)
 
 
 def offline_recovery(t):
     unavailable = {"error": "Protected status unavailable"}
     cases = (
-        ("update", {"reference": REF}, "Recover update", {"operation": "recover-update", "reference": REF}, "Recover update"),
-        ("maintenance", {}, "Review transaction recovery", {"operation": "recover-transaction"}, "Recover transaction"),
+        ("update", {"reference": REF, "updateAction": "restart"}, "Recover update",
+         {"operation": "recover-update", "reference": REF, "choice": "restart"}, None),
         ("maintenance", {"resume": "cloud-settings-recover", "reference": REF}, "Recover Cloud settings",
-         {"operation": "cloud-settings-recover", "environment": "cloud", "reference": REF}, "Recover Cloud settings"),
-        ("maintenance", {"resume": "portable-recover"}, "Recover portable operation",
-         {"operation": "portable-recover"}, "Recover portable operation"),
-        ("maintenance", {"resume": "delete-backups", "selection": None}, "Delete all backups",
-         {"operation": "delete-backups"}, "Review deletion in terminal"),
+         {"operation": "cloud-settings-recover", "environment": "cloud", "reference": REF}, None),
+        ("maintenance", {"resume": "portable-recover", "reference": REF}, "Recover portable operation",
+         {"operation": "portable-recover", "reference": REF}, None),
+        ("maintenance", {"resume": "delete-backups", "selection": None, "reference": REF}, "Delete all backups",
+         {"operation": "delete-backups", "reference": REF}, "Resume permanent deletion"),
         ("legacy-removing", {"mode": "keep", "reference": REF}, "Resume removal",
-         {"operation": "resume-removal", "reference": REF, "removalMode": "keep"}, "Resume removal"),
+         {"operation": "resume-removal", "reference": REF, "removalMode": "keep"}, None),
     )
     dialog = t.page.get_by_role("dialog")
     healthy = t.status
@@ -1110,21 +1271,24 @@ def offline_recovery(t):
         t.see(warning)
         t.status = unavailable
         t.focus()
-        for state, record, label, body, _ in cases + (
-            ("maintenance", {"resume": "portable-restore"}, "Restore from ZIP", {"operation": "portable-restore"}, None),
-            ("maintenance", {"resume": "delete-backup", "selection": SECOND}, "Delete",
-             {"operation": "delete-backup", "backup": SECOND}, None),
-            ("maintenance", {"resume": "delete-retained", "selection": None}, "Delete retained data",
-             {"operation": "delete-retained"}, None),
-            ("maintenance", {"resume": "delete-all", "selection": None}, "Delete all managed data",
-             {"operation": "delete-all"}, None),
+        for state, record, label, body, confirm in cases + (
+            ("maintenance", {"resume": "delete-backup", "selection": SECOND, "reference": REF}, "Delete",
+             {"operation": "delete-backup", "backup": SECOND, "reference": REF}, "review"),
+            ("maintenance", {"resume": "delete-retained", "selection": None, "reference": REF}, "Delete retained data",
+             {"operation": "delete-retained", "reference": REF}, "review"),
+            ("maintenance", {"resume": "delete-all", "selection": None, "reference": REF}, "Delete all managed data",
+             {"operation": "delete-all", "reference": REF}, "review"),
             ("installed", {}, "Repair Managed Hermes", {"operation": "repair-service"}, None),
         ):
             inspect(t, state, **record)
-            t.click(label)
-            expect(dialog).to_be_visible()
-            assert t.calls[-1] == ("managed/plan", body), t.calls[-1]
-            t.click("Cancel")
+            if confirm:
+                t.click(label)
+                expect(dialog).to_be_visible()
+                assert t.calls[-1] == ("managed/plan", body), t.calls[-1]
+                t.click("Cancel")
+            else:
+                t.values["managed/result"] = {"status": "cancelled"}
+                t.click_direct(label, body)
         t.status = original
         t.focus()
         t.see(warning)
@@ -1134,39 +1298,31 @@ def offline_recovery(t):
         t.open()
         if after_good_read:
             # An ordinary removal review cannot use the cached protected status.
-            t.click("Uninstall Managed Hermes")
             t.status = unavailable
             t.focus()
-            expect(dialog.get_by_role("button", name="Uninstall Managed Hermes", exact=True)).to_be_disabled()
-            t.click("Cancel")
+            expect(t.button("Uninstall Managed Hermes")).to_have_count(0)
         expect(t.button("Recover update")).to_have_count(0)
         expect(t.button("Repair Managed Hermes")).to_have_count(0)
         for state, record, label, body, confirm in cases:
             inspect(t, state, **record)
-            t.click(label)
-            expect(dialog).to_be_visible()
-            assert t.calls[-1] == ("managed/plan", body)
-            t.values["managed/result"] = {"status": "verified"}
-            dialog.get_by_role("button", name=confirm, exact=True).click()
-            expect(dialog).to_have_count(0)
-            assert t.calls[-1] == ("managed/apply", {"code": "synthetic"})
-            # The dialog closes on submission. Wait for the verified result
-            # to clear the previous recovery action before the next review.
+            if confirm:
+                t.click(label)
+                expect(dialog).to_be_visible()
+                assert t.calls[-1] == ("managed/plan", body)
+                t.values["managed/result"] = {"status": "verified"}
+                dialog.get_by_role("button", name=confirm, exact=True).click()
+                expect(dialog).to_have_count(0)
+                assert t.calls[-1] == ("managed/apply", {"code": "synthetic"})
+            else:
+                t.values["managed/result"] = {"status": "verified"}
+                t.click_direct(label, body)
             expect(t.button(label)).to_have_count(0)
             if body["operation"] == "delete-backups":
                 expect(t.button("Storage & Backups")).to_have_attribute("aria-current", "page")
                 t.click("Managed Hermes")
         inspect(t, "installed")
-        t.click("Repair Managed Hermes")
-        assert t.calls[-1] == ("managed/plan", {"operation": "repair-service"})
-        t.overview["appVersion"] += "-replacement"
-        t.focus()
-        expect(dialog.locator("[data-confirm]")).to_be_disabled()
-        t.click("Cancel")
-        inspect(t, "installed")
-        t.click("Repair Managed Hermes")
         t.values["managed/result"] = {"status": "verified"}
-        t.approve()
+        t.click_direct("Repair Managed Hermes", {"operation": "repair-service"})
         t.click("Storage & Backups")
         t.values["managed/result"] = {"status": "verified", "storage": inventory()}
         t.click("Check storage")
@@ -1175,23 +1331,29 @@ def offline_recovery(t):
         expect(t.button("Delete all backups")).to_have_count(0)
 
 
+def interrupted_switches(t):
+    label = "Recover Agent switch"
+    t.open()
+    expect(t.button(label)).to_have_count(0)
+    for operation, label in (("agent-recover", "Recover Agent switch"),
+                             ("recover-transaction", "Recover server assignments")):
+        inspect(t, "maintenance", resume=operation, reference=REF)
+        t.values["managed/result"] = {"status": "verified"}
+        t.click_direct(label, {"operation": operation, "reference": REF})
+
+
 def A7(t):
     t.open()
     expect(t.button("Uninstall Managed Hermes")).not_to_be_visible()
     expect(t.button("Review recovery")).to_have_count(0)
     t.focus()
     assert not any(path in ("managed/plan", "managed/apply") for path, _ in t.calls)
-    t.click("Uninstall Managed Hermes")
-    assert t.calls[-1] == (
-        "managed/plan",
-        dict(operation="remove-managed", removalMode="keep", reference=OTHER),
-    )
+    uninstall = dict(operation="remove-managed", removalMode="keep", reference=OTHER)
+    t.click_direct("Uninstall Managed Hermes", uninstall)
     t.see("Kanban dispatch")
-    expect(t.confirmation()).to_have_class("hc-btn hc-danger")
     t.status["capabilities"] = ["uninstall-v1"]
-    t.click("Uninstall Managed Hermes")
-    expect(t.confirmation()).to_be_disabled()
-    t.click("Cancel")
+    t.focus()
+    expect(t.button("Uninstall Managed Hermes")).to_have_count(0)
     t.overview.update(
         managedInstallation="Missing",
         managedServiceInstalled=False,
@@ -1201,19 +1363,13 @@ def A7(t):
     t.focus()
     inspect(t, "legacy-removed", mode="keep", reference=REF)
     t.see("Managed Hermes is uninstalled")
-    t.click("Reinstall Hermes")
-    expect(t.button("Check storage")).to_have_count(0)
-    expect(t.page.get_by_role("dialog")).to_be_visible()
-    assert t.calls[-1][1] == dict(operation="reinstall", choice="reuse", reference=REF)
-    t.click("Cancel")
+    t.values["managed/result"] = {"status": "cancelled"}
+    t.click_direct("Reinstall Hermes", dict(operation="reinstall", choice="reuse", reference=REF))
     inspect(t, "legacy-removed", mode="keep", phase="reinstalling", reference=OTHER)
-    t.click("Resume reinstallation")
-    expect(t.page.get_by_role("dialog")).to_be_visible()
-    assert t.calls[-1][1] == dict(operation="reinstall", choice="reuse", reference=OTHER)
+    t.values["managed/result"] = {"status": "cancelled"}
+    t.click_direct("Resume reinstallation", dict(operation="reinstall", choice="reuse", reference=OTHER))
     t.overview["desktopPackageStatus"] = "unverified"
     t.focus()
-    expect(t.confirmation()).to_be_disabled()
-    t.click("Cancel")
     t.overview["desktopPackageStatus"] = "absent"
     t.focus()
     inspect(t, "legacy-removed", mode="keep", phase="reinstalling", reference=OTHER)
@@ -1228,17 +1384,15 @@ def A7(t):
             inspect(t, state, mode=mode, reference=REF, **fields)
             expect(t.button("Create empty Hermes environments")).to_have_count(0)
         inspect(t, "removed", mode=mode, reference=OTHER, archives=[{"compatible": True}])
-        t.see("Compatible uninstall ZIPs")
-        t.click("Create empty Hermes environments")
-        assert t.calls[-1][1] == dict(operation="reinstall", choice="fresh", reference=OTHER)
-        t.click("Cancel")
+        t.see("Remove the older managed installation with the HCM version that made it")
+        expect(t.button("Create empty Hermes environments")).to_have_count(0)
     assert not any(p == "managed/confirm-delete" for p, b in t.calls)
 
 
 def A8(t):
     from contextlib import closing
 
-    import browser_files as files
+    import file_browser_cases as files
 
     message = "The protected file service is unavailable. Check service setup in Agents, then reopen the store."
     t.page.route("**/api/files/list?*", lambda route: route.fulfill(status=503, json={"error": message}))
@@ -1251,26 +1405,22 @@ def A8(t):
     t.click("File System")
     t.see(message + " Use Managed Hermes")
     browser = t.page.context.browser
-    files.files_label = "File System"
-    try:
-        for width in (1340, 420):
-            for case in (
-                files.exercise,
-                files.queue,
-                files.stale_upload,
-                files.folder_lifecycle,
-                files.direct_upload,
-                files.queued_download,
-                files.interrupted_move,
-                files.selection_actions,
+    for width in (1340, 420):
+        for case in (
+            files.exercise,
+            files.queue,
+            files.stale_upload,
+            files.folder_lifecycle,
+            files.direct_upload,
+            files.queued_download,
+            files.interrupted_move,
+            files.selection_actions,
+        ):
+            with (
+                tempfile.TemporaryDirectory() as directory,
+                closing(files.FilesFixture(Path(directory))) as fixture,
             ):
-                with (
-                    tempfile.TemporaryDirectory() as directory,
-                    closing(files.FilesFixture(Path(directory))) as fixture,
-                ):
-                    case(browser, fixture, width)
-    finally:
-        files.files_label = "File Browser"
+                case(browser, fixture, width)
 
 
 ID = "1" * 32
@@ -1278,6 +1428,8 @@ SECOND = "2" * 32
 
 
 def inventory(detail="installed"):
+    from test_privilege import CombinedBackupTest
+
     return dict(
         detailState=detail,
         logicalBytes=1234,
@@ -1289,7 +1441,8 @@ def inventory(detail="installed"):
         privateArchives={"safe": {"bytes": 21, "count": 1}},
         backupLocation="/protected/backups",
         backups=[
-            dict(id=i, kind="portable", created=1700000000, size=25, digest=REF, compatible=True)
+            dict(id=i, kind="portable", created=1700000000, size=25, digest=REF, compatible=True,
+                 summary={**CombinedBackupTest.summary, "id": i})
             for i in (ID, SECOND)
         ],
         actions=[
@@ -1301,18 +1454,27 @@ def inventory(detail="installed"):
             "delete-retained",
             "delete-all",
         ],
+        deletionReferences={"delete-backup": {ID: REF, SECOND: OTHER}, "delete-backups": REF,
+                            **({"delete-retained": REF, "delete-all": OTHER} if detail == "retained" else {})},
+        restoreDestination=OTHER if detail == "retained" else None,
     )
 
 
 def scan(t, s):
+    t.storage_review = {item["id"]: item for item in s["backups"]}
     t.values["managed/result"] = dict(status="verified", storage=s)
-    t.click("Check storage")
-    if "inspect-storage" not in t.direct_plans:
-        t.approve()
-    t.page.locator("dialog[open], #guided-progress").first.wait_for(state="detached")
+    with t.page.expect_response(lambda response: urlsplit(response.url).path == "/api/managed/result"):
+        t.click("Check storage")
+        if "inspect-storage" not in t.direct_plans:
+            t.approve()
+    t.page.locator("dialog[open]").first.wait_for(state="detached")
 
 
 def A9(t):
+    from test_privilege import CombinedBackupTest
+
+    privilege.remember_backup(t.app.workspace.state, {"id": SECOND, "digest": REF,
+                              "summary": {**CombinedBackupTest.summary, "id": SECOND}})
     t.open()
     t.click("Storage & Backups")
     assert not any(p.endswith("plan") for p, b in t.calls)
@@ -1320,30 +1482,41 @@ def A9(t):
     scan(t, s)
     t.see("1.2 KB")
     t.see("21 bytes")
-    t.click("Create backup")
-    t.see("This ZIP is unencrypted")
-    t.click("Cancel")
     for width in (1340, 420):
         t.page.set_viewport_size({"width": width, "height": 760})
         for copy in ("Verify ZIP integrity. No files are replaced.",
                      "Restore clears both Kanban dispatch lists.",
-                     "Choose the full ZIP or only inactive hooks and plugins in the terminal."):
+                     "Choose where to save the encrypted copy. The protected original stays."):
             shared = t.page.get_by_text(copy)
             expect(shared).to_have_count(1)
             expect(shared).to_be_visible()
     t.values["managed/result"] = dict(status="verified", portable=dict(id=ID, size=12, digest=REF))
-    t.click_direct("Create backup", {"operation": "portable-create"})
+    t.click_direct("Create backup", {"operation": "portable-create", "reference": OTHER})
     t.see("Portable ZIP verified")
     s["backups"].reverse()
     scan(t, s)
     t.values["managed/result"] = dict(status="verified", portable=dict(id=SECOND, size=12, digest=REF, exported=True))
-    t.click_direct("Export a copy", {"operation": "portable-export", "backup": SECOND})
+    t.click_direct("Export a copy", {"operation": "portable-export", "backup": SECOND, "reference": REF})
     t.see("Private copy verified")
-    for label, fields in (("Verify external ZIP", {}), ("Verify", {"backup": SECOND})):
+    for label, fields in (("Verify external ZIP", {"source": "/home/owner/selected.zip"}), ("Verify", {"backup": SECOND})):
         scan(t, s)
         t.values["managed/result"] = dict(status="verified", message="ZIP integrity verified.")
         t.click_direct(label, {"operation": "portable-inspect", **fields})
         t.see("ZIP integrity verified.")
+    scan(t, s)
+
+    def changed_zip(route, body):
+        plan = t.plan_details(body)
+        plan["backupReview"]["digest"] = OTHER
+        route.fulfill(json={**plan, "code": "synthetic"})
+
+    t.values["managed/plan"] = changed_zip
+    before = len(t.calls)
+    t.click("Verify")
+    t.see("Evidence changed")
+    assert [(path, body) for path, body in t.calls[before:] if path.startswith("managed/")] == [
+        ("managed/plan", {"operation": "portable-inspect", "backup": SECOND})]
+    del t.values["managed/plan"]
     scan(t, s)
 
     def changed_copy(route, body):
@@ -1353,15 +1526,9 @@ def A9(t):
     t.values["managed/plan"] = changed_copy
     before = len(t.calls)
     t.click("Export a copy")
-    expect(t.page.get_by_role("dialog")).to_be_visible()
-    assert t.calls[before:] == [("managed/plan", {"operation": "portable-export", "backup": SECOND})]
-    t.see("only inactive hooks and plugins")
-    assert t.calls[-1][1] == dict(operation="portable-export", backup=SECOND)
-    t.values["managed/result"] = dict(
-        status="verified", portable=dict(id=SECOND, size=12, digest=REF, exported=True)
-    )
-    t.approve()
-    t.see("Private copy verified")
+    expect(t.page.get_by_role("dialog")).to_have_count(0)
+    assert t.calls[before:] == [("managed/plan", {"operation": "portable-export", "backup": SECOND, "reference": REF})]
+    t.see("Evidence changed")
     t.values.pop("managed/plan")
     scan(t, dict(s, lowerBound=True, incomplete=["unknown"]))
     expect(t.button("Delete")).to_have_count(0)
@@ -1369,43 +1536,128 @@ def A9(t):
     t.see("Lower bound")
 
 
+def backup_key_reminder(t):
+    from test_privilege import CombinedBackupTest
+
+    with tempfile.TemporaryDirectory() as temporary:
+        home = Path(temporary)
+        with server.LocalServer(home, home / "state", "Ubuntu WSL2") as app:
+            threading.Thread(target=app.serve_forever, daemon=True).start()
+            screen = Screen(t.page.context.browser, app)
+            screen.overview["platform"] = "Ubuntu WSL2"
+
+            def overview(route, _):
+                response = route.fetch()
+                assert response.ok
+                data = response.json()
+                route.fulfill(json={**screen.overview, "backupKeyReminder": data["backupKeyReminder"],
+                                    "backupSummaries": data["backupSummaries"]})
+
+            screen.values["overview"] = overview
+            screen.values["backup/key-reminded"] = lambda route, _: route.continue_()
+            reminder = screen.page.get_by_role("status").filter(has_text="Losing this key makes the backups unrecoverable.")
+            try:
+                screen.open()
+                expect(reminder).to_have_count(0)
+                assert not (app.workspace.state / "backup-key-reminded.json").exists()
+
+                def publish(identifier):
+                    privilege.remember_backup(app.workspace.state, {"id": identifier, "digest": REF,
+                        "summary": {**CombinedBackupTest.summary, "id": identifier}})
+
+                publish(ID)
+                with screen.page.expect_response("**/api/backup/key-reminded") as acknowledgement:
+                    screen.focus()
+                assert acknowledgement.value.json() == {"shown": True}
+                expect(reminder).to_contain_text("You can keep the key copy in Windows.")
+                screen.click("Storage & Backups")
+                screen.see("Saved backup")
+                publish(SECOND)
+                screen.open()
+                screen.focus()
+                expect(reminder).to_have_count(0)
+                assert [path for path, _ in screen.calls].count("backup/key-reminded") == 1
+                screen.click("Storage & Backups")
+                expect(screen.page.get_by_role("heading", name="Saved backup", exact=True)).to_have_count(2)
+            finally:
+                screen.page.unroute_all(behavior="wait")
+                screen.page.close()
+                app.shutdown()
+
+
 def A10(t):
     t.open()
     t.click("Storage & Backups")
     scan(t, inventory())
+    t.rows[0].update(running=True, stopReference=REF, activeWorkers=0)
+    t.focus()
+    expect(t.button("Replace current data from backup")).to_have_count(0)
+    t.click("Review closing Hermes")
+    expect(t.confirmation()).to_have_text("Close Hermes")
+    t.click("Cancel")
+    assert not any(path == "managed/desktop/stop" for path, _ in t.calls)
+
+    def stopped(route, body):
+        assert body == {"environment": "cloud", "reference": REF}
+        t.rows[0]["running"] = False
+        route.fulfill(json={"status": "stopped"})
+
+    t.values["managed/desktop/stop"] = stopped
+    t.click("Review closing Hermes")
+    t.approve()
+    t.see("Cloud Hermes stopped.")
     t.see("Restore will not download an image")
+    before = len(t.calls)
     t.button("Replace current data from backup").nth(1).click()
     expect(t.page.get_by_role("dialog")).to_be_visible()
-    assert t.calls[-1][1] == dict(operation="portable-restore", backup=ID)
+    assert t.calls[-1][1] == dict(operation="portable-restore", backup=ID, destinationReference=OTHER)
     t.see("Cloud may need fresh sign-in")
     t.see("Kanban dispatch resets")
     t.page.keyboard.press("Escape")
+    expect(t.page.locator("dialog[open]")).to_have_count(0)
     t.click("Replace current data from backup")
-    assert t.calls[-1][1] == dict(operation="portable-restore")
+    expect(t.page.get_by_role("dialog")).to_be_visible()
+    assert next(body for path, body in reversed(t.calls) if path == "managed/plan") == dict(
+        operation="portable-restore", source="/home/owner/selected.zip", destinationReference=OTHER)
     expect(t.page.locator("dialog input")).to_have_count(0)
+    t.click("Cancel")
+    expect(t.page.locator("dialog[open]")).to_have_count(0)
+    assert not any(path == "managed/apply" for path, _ in t.calls[before:])
+    t.click("Replace current data from backup")
     t.values["managed/result"] = dict(status="verified")
     t.approve()
     t.see("Both gateways stopped")
     t.see("paused schedules")
-    for fields, index in (({"backup": ID}, 1), ({}, 0)):
+    for fields, index in (({"backup": ID}, 1), ({"source": "/home/owner/selected.zip"}, 0)):
         t.click("Storage & Backups")
         scan(t, inventory())
         t.values["managed/result"] = {"status": "verified"}
-        t.click_direct("Replace current data from backup", {"operation": "portable-restore", **fields}, index=index)
+        t.button("Replace current data from backup").nth(index).click()
+        expect(t.page.get_by_role("dialog")).to_be_visible()
+        assert next(body for path, body in reversed(t.calls) if path == "managed/plan") == dict(
+            operation="portable-restore", destinationReference=OTHER, **fields)
+        t.approve()
         t.see("Both gateways stopped")
     t.click("Managed Hermes")
     for op, phase, label in (
         ("portable-restore", "preparing", "Resume interrupted restore"),
         ("portable-restore", "prepared", "Resume interrupted restore"),
-        ("portable-recover", "preparing", "Recover portable operation"),
     ):
-        inspect(t, "maintenance", resume=op, phase=phase)
-        before = len(t.calls)
-        t.click(label)
+        inspect(t, "maintenance", resume=op, phase=phase, reference=OTHER)
         t.see("same ZIP")
-        assert t.calls[-1][1] == dict(operation=op)
-        t.click("Cancel")
-        assert not any(path == "managed/apply" for path, _ in t.calls[before:])
+        t.values["managed/result"] = {"status": "cancelled"}
+        t.click_direct(label, dict(operation=op, reference=OTHER, source="/home/owner/selected.zip"))
+    inspect(t, "maintenance", resume="portable-restore", phase="preparing", reference=REF, cancelRestore=True)
+    t.values["managed/result"] = {"status": "verified"}
+    t.click_direct("Cancel restore", {"operation": "portable-recover", "reference": REF})
+    for name, old_data, expected in (("missing.txt", True, "missing: missing.txt · Old data remains"),
+                                    (None, True, "1 missing · Old data remains"),
+                                    (None, False, "1 missing · No old data remains")):
+        inspect(t, "maintenance", resume="portable-recover", phase="committed", reference=OTHER, keepRestored=True,
+                restoreIssues=[dict(area="local-home", kind="missing", file=name, missing=1, oldData=old_data)])
+        t.see(expected)
+        t.values["managed/result"] = {"status": "verified"}
+        t.click_direct("Keep it as it is", {"operation": "portable-recover", "reference": OTHER, "choice": "keep"})
 
 
 def backup_actions(t):
@@ -1422,7 +1674,7 @@ def backup_actions(t):
     t.click("Storage & Backups")
     scan(t, inventory())
     t.see("0 active Kanban tasks")
-    t.see("A full unencrypted copy")
+    t.see("Choose where to save the encrypted copy")
     t.see("Local Hermes")
     expect(t.button(label)).to_be_visible()
 
@@ -1471,9 +1723,7 @@ def backup_actions(t):
     t.status.pop("backupStop")
     t.focus()
     expect(t.button(label)).to_have_count(0)
-    t.click("Create backup")
-    expect(t.confirmation()).to_have_text("Create backup")
-    t.click("Cancel")
+    expect(t.button("Create backup")).to_have_count(0)
     t.status["checkedAt"] = None
     t.focus()
     expect(t.button(label)).to_have_count(0)
@@ -1566,7 +1816,7 @@ def exercise_keep_choices(t, unit, package):
             privilege.recovery_hints(t.app.workspace.state, {"state": "review-required"})
             privilege.write_record(t.app.workspace.state / "managed-post-purge.json", {"reference": REF})
         write(result)
-        route.fulfill(json={"status": "pending"})
+        route.fulfill(json={"status": "pending", "terminal": "launcher"})
 
     t.values["managed/apply"] = apply
     installed = t.overview.copy()
@@ -1577,9 +1827,8 @@ def exercise_keep_choices(t, unit, package):
         t.overview.update(installed)
         write({})
         t.open()
-        t.click("Uninstall Managed Hermes")
         t.values["managed/result"] = dict(status="verified", detailState="removed", removalMode="keep")
-        t.click("Uninstall Managed Hermes")
+        t.click_direct("Uninstall Managed Hermes", dict(operation="remove-managed", removalMode="keep", reference=OTHER))
         expect(t.button("Reinstall Hermes")).to_be_visible()
         expect(t.button("Create and export backup")).to_be_visible()
         expect(t.button("Delete retained data")).to_be_visible()
@@ -1597,10 +1846,8 @@ def exercise_keep_choices(t, unit, package):
     expect(panel.get_by_role("button")).to_have_text(["Reinstall Hermes", "Create and export backup", "Delete retained data"])
     expect(t.button("Check installation status")).to_have_count(0)
     assert not any(path.startswith(("managed/", "workflow/")) for path, _ in t.calls)
-    t.click("Reinstall Hermes")
-    expect(t.page.get_by_role("dialog")).to_be_visible()
-    assert t.calls[-1] == ("managed/plan", dict(operation="reinstall", choice="reuse", reference=REF))
-    t.click("Cancel")
+    t.values["managed/result"] = {"status": "cancelled"}
+    t.click_direct("Reinstall Hermes", dict(operation="reinstall", choice="reuse", reference=REF))
     expect(panel.get_by_role("button")).to_have_count(3)
     receipt.unlink()
     t.app.popup = previous
@@ -1612,7 +1859,7 @@ def exercise_keep_choices(t, unit, package):
         t.values["managed/result"] = dict(status="pending", plan={"operation": "inspect-recovery"})
         t.button("Reinstall Hermes").press("Enter")
         expect(t.button("Check storage")).to_have_count(0)
-        t.page.locator("#guided-progress").wait_for()
+        expect(t.page.get_by_role("dialog").get_by_text("Look in the terminal where you started HCM.")).to_be_visible()
         if refresh:
             t.focus()
         t.see("Selected")
@@ -1633,15 +1880,14 @@ def exercise_keep_choices(t, unit, package):
                                    ("managed/apply", {"code": "synthetic"})], t.calls[before:]
         if not failed:
             assert t.page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-            t.click("Review reinstall")
-            expect(t.page.get_by_role("dialog")).to_be_visible()
-            assert t.calls[-1] == ("managed/plan", dict(operation="reinstall", choice="reuse", reference=REF))
-            t.page.keyboard.press("Escape")
-            expect(t.button("Review reinstall")).to_be_focused()
+            t.values["managed/result"] = {"status": "cancelled"}
+            t.click_direct("Review reinstall", dict(operation="reinstall", choice="reuse", reference=REF))
 
     remove_keep()
+    privilege.write_record(receipt, {"reference": REF})
+    t.focus()
     t.values["managed/result"] = dict(status="cancelled", message="Backup destination selection cancelled. Nothing was stopped or created.")
-    t.click_direct("Create and export backup", {"operation": "portable-create-export"})
+    t.click_direct("Create and export backup", {"operation": "portable-create-export", "reference": REF})
     t.see("Backup destination selection cancelled")
     expect(t.button("Create and export backup")).to_be_visible()
     expect(t.button("Reinstall Hermes")).to_be_visible()
@@ -1651,26 +1897,23 @@ def exercise_keep_choices(t, unit, package):
         expect(warning).to_have_count(1)
         expect(warning).to_be_visible()
     t.page.set_viewport_size({"width": 1340, "height": 760})
-    t.direct_plans.remove("portable-create-export")
     remove_keep()
-    for label, op in (("Create and export backup", "portable-create-export"), ("Delete retained data", "delete-retained")):
-        before = len(t.calls)
-        t.click(label)
-        expect(t.page.get_by_role("dialog")).to_be_visible()
-        assert [(path, body) for path, body in t.calls[before:] if path.startswith("managed/")] == [
-            ("managed/plan", {"operation": op})]
-        expect(t.button("Check storage")).to_have_count(0)
-        t.click("Cancel")
+    t.values["managed/result"] = dict(status="verified", storage=inventory("retained"))
+    before = len(t.calls)
+    with t.page.expect_response("**/api/managed/result"):
+        t.click("Delete retained data")
+    assert [(path, body) for path, body in t.calls[before:] if path.startswith("managed/")] == [
+        ("managed/plan", {"operation": "inspect-storage"}), ("managed/apply", {"code": "synthetic"})]
+    expect(t.page.get_by_role("heading", name="Storage & Backups")).to_be_visible()
+    with t.page.expect_request("**/api/managed/plan") as deletion:
+        t.click("Delete retained data")
+    assert deletion.value.post_data_json == {"operation": "delete-retained", "reference": REF}
     t.values["managed/result"] = dict(status="verified", purged=True, message="Deletion and setup readiness verified.")
-    t.click_direct("Delete retained data", {"operation": "delete-retained"})
+    t.click("Permanently delete")
     expect(t.button("Install Managed Hermes")).to_be_visible()
     t.app.popup = None
     t.open()
     expect(t.page.get_by_text("Recovery options", exact=True)).to_have_count(0)
-    t.click("Install Managed Hermes")
-    expect(t.page.get_by_role("dialog")).to_be_visible()
-    assert t.calls[-1] == ("managed/plan", dict(operation="reinstall", choice="fresh", reference=REF))
-    t.click("Cancel")
     t.values["managed/result"] = dict(status="verified", message="Fresh installation verified.")
     t.click_direct("Install Managed Hermes", dict(operation="reinstall", choice="fresh", reference=REF))
     t.see("Fresh installation verified.")
@@ -1681,9 +1924,10 @@ def exercise_keep_choices(t, unit, package):
     with patch("hcm.inventory.setup_evidence", return_value=evidence):
         t.open()
         expect(t.page.get_by_text("Recovery options", exact=True)).to_have_count(0)
-        t.click("Install Managed Hermes")
+        with t.page.expect_request("**/api/managed/plan") as setup:
+            t.click("Install Managed Hermes")
         expect(t.page.get_by_role("dialog")).to_be_visible()
-        assert t.calls[-1] == ("managed/plan", {"operation": "install-after-purge"})
+        assert setup.value.post_data_json == {"operation": "install-after-purge"}
         t.click("Cancel")
         t.values["managed/result"] = dict(status="verified", message="Setup after deletion verified.")
         t.click_direct("Install Managed Hermes", {"operation": "install-after-purge"})
@@ -1718,11 +1962,59 @@ def restore_reuse(t):
         before = len(t.calls)
         saved = status == "verified"
         t.button(label).nth(int(saved)).press("Enter")
+        t.approve()
         t.see("Restore cancelled.")
         expect(t.page.locator("dialog[open]")).to_have_count(0)
-        assert t.calls[before:before+2] == [("managed/plan", dict(operation="portable-restore", **({"backup": ID} if saved else {}))),
-                                           ("managed/apply", {"code": "synthetic"})]
+        assert [(path, body) for path, body in t.calls[before:] if path.startswith("managed/")][:2] == [
+            ("managed/plan", dict(operation="portable-restore", destinationReference=OTHER,
+                                  **({"backup": ID} if saved else {"source": "/home/owner/selected.zip"}))),
+            ("managed/apply", {"code": "synthetic"})]
         expect(t.button(label)).to_have_count(0)
+
+
+def restore_into_empty(t):
+    from test_guided_setup import agent_candidate
+
+    t.overview.update(managedInstallation="Missing", managedServiceInstalled=False, serviceVersion=None,
+                      desktopPackageStatus="absent", desktopVersion=None)
+    agent = agent_candidate()
+    t.values["backup/restore-agent"] = {"agent": agent}
+    t.open()
+    inspect(t, "absent", reference=REF)
+    t.click("Storage & Backups")
+    before = len(t.calls)
+    t.click("Choose ZIP to restore")
+    t.see("Agent to install")
+    t.see("Cloud profiles")
+    assert t.calls[before:] == [("backup/choose", {}), ("backup/restore-agent", {}),
+                               ("managed/plan", {"operation": "portable-restore", "agent": agent,
+                                                 "source": "/home/owner/selected.zip"})]
+    t.values["managed/result"] = {"status": "verified"}
+    with t.page.expect_request("**/api/managed/apply") as apply:
+        t.approve()
+    assert apply.value.post_data_json == {"code": "synthetic"}
+    t.see("Both gateways stopped")
+
+    inspect(t, "backups-only", reference=REF)
+    data = dict(inventory("backups-only"), restoreDestination=OTHER)
+    t.click("Storage & Backups")
+    scan(t, data)
+
+    def swapped(route, body):
+        plan = t.plan_details(body)
+        plan["backupReview"]["digest"] = OTHER
+        route.fulfill(json={**plan, "code": "synthetic"})
+
+    t.values["managed/plan"] = swapped
+    before = len(t.calls)
+    t.click("Restore")
+    t.see("Evidence changed")
+    assert [(path, body) for path, body in t.calls[before:] if path.startswith("managed/")] == [
+        ("managed/plan", {"operation": "portable-restore", "backup": ID, "destinationReference": OTHER})]
+    del t.values["managed/plan"]
+    t.values["managed/result"] = {"status": "verified"}
+    t.click_direct("Restore", {"operation": "portable-restore", "backup": ID, "destinationReference": OTHER})
+    t.see("Both gateways stopped")
 
 
 def A11(t):
@@ -1737,16 +2029,22 @@ def A11(t):
     t.click("Storage & Backups")
     s = inventory("retained")
     scan(t, s)
-    expect(t.button("Delete")).to_have_count(0)
+    expect(t.button("Delete")).to_have_count(2)
     inspect(t, "legacy-removed", mode="keep", reference=REF)
     expect(t.button("Delete")).to_have_count(2)
-    t.click("Delete")
-    assert t.calls[-1][1] == dict(operation="delete-backup", backup=ID)
+    with t.page.expect_request("**/api/managed/plan") as plan:
+        t.click("Delete")
+    assert plan.value.post_data_json == dict(operation="delete-backup", backup=ID, reference=REF)
+    expect(t.confirmation()).to_have_text("Permanently delete")
     t.see(SECOND[:8])
     t.page.keyboard.press("Escape")
+    expect(t.page.locator("dialog[open]")).to_have_count(0)
+    t.click("Delete")
+    t.click("Cancel")
+    expect(t.page.locator("dialog[open]")).to_have_count(0)
     expect(t.button("Delete all backups")).not_to_be_visible()
-    t.page.locator("summary").click()
-    expect(t.page.locator("details")).to_contain_text("Permanent loss")
+    t.page.locator("#storage-danger summary").click()
+    expect(t.page.locator("#storage-danger")).to_contain_text("Permanent loss")
     for width in (1340, 420):
         t.page.set_viewport_size({"width": width, "height": 760})
         warnings = t.page.get_by_text("Permanent deletion. No backup is made. External copies remain.")
@@ -1761,13 +2059,22 @@ def A11(t):
         ("Delete retained data", "delete-retained"),
         ("Delete all managed data", "delete-all"),
     ):
-        t.click(label)
-        assert t.calls[-1][1] == dict(operation=op)
+        before = len(t.calls)
+        with t.page.expect_request("**/api/managed/plan") as plan:
+            t.click(label)
+        assert plan.value.post_data_json == dict(operation=op, reference=s["deletionReferences"][op])
         expect(t.button("Cancel")).to_be_focused()
         expect(t.page.locator("dialog input")).to_have_count(0)
-        expect(t.page.locator("dialog").get_by_role("button", name="Review deletion in terminal", exact=True)).to_have_class("hc-btn hc-danger")
+        expect(t.confirmation()).to_have_text("Permanently delete")
+        expect(t.confirmation()).to_have_class("hc-btn hc-danger")
         t.see("External copies")
         t.click("Cancel")
+        expect(t.page.locator("dialog[open]")).to_have_count(0)
+        t.click(label)
+        expect(t.confirmation()).to_have_text("Permanently delete")
+        t.page.keyboard.press("Escape")
+        expect(t.page.locator("dialog[open]")).to_have_count(0)
+        assert not any(path == "managed/apply" for path, _ in t.calls[before:])
     for label, op, fields in (
         ("Delete", "delete-backup", {"backup": ID}),
         ("Delete all backups", "delete-backups", {}),
@@ -1780,12 +2087,30 @@ def A11(t):
         if label != "Delete" and not t.button(label).is_visible():
             t.page.get_by_text("Danger zone", exact=True).click()
         t.values["managed/result"] = dict(status="verified", message="Reviewed deletion verified.")
-        t.click_direct(label, {"operation": op, **fields})
+        before = len(t.calls)
+        t.click(label)
+        ref = s["deletionReferences"][op]
+        expect(t.confirmation()).to_have_text("Permanently delete")
+        calls = [(path, body) for path, body in t.calls[before:] if path.startswith("managed/")]
+        assert calls == [("managed/plan", {"operation": op, **fields,
+                                           "reference": ref[ID] if fields else ref})], calls
+        with t.page.expect_request("**/api/managed/apply") as apply:
+            t.click("Permanently delete")
+        assert apply.value.post_data_json == {"code": "synthetic"}
         t.see("Reviewed deletion verified.")
     t.click("Managed Hermes")
-    inspect(t, "maintenance", resume="delete-backup", selection=SECOND, completed=[])
-    t.click("Delete")
-    assert t.calls[-1][1] == dict(operation="delete-backup", backup=SECOND)
+    inspect(t, "maintenance", resume="delete-backup", selection=SECOND,
+            deletionIssue="The remaining data could not be verified.")
+    t.see("The remaining data could not be verified.")
+    expect(t.button("Delete")).to_have_count(0)
+    inspect(t, "maintenance", resume="delete-backup", selection=SECOND, completed=2, reference=REF,
+            deletionIntent="backup/" + SECOND, deletionRemaining=None)
+    with t.page.expect_request("**/api/managed/plan") as plan:
+        t.click("Delete")
+    assert plan.value.post_data_json == dict(operation="delete-backup", backup=SECOND, reference=REF)
+    t.see("Item already gone")
+    expect(t.button("Resume permanent deletion")).to_be_visible()
+    expect(t.page.locator("dialog input")).to_have_count(0)
     t.click("Cancel")
     t.direct_plans.discard("reinstall")
     t.overview.update(managedInstallation="Review required", managedRetained=None)
@@ -1805,62 +2130,15 @@ def A11(t):
 
 def A12(t):
     import urllib.request
-    from unittest.mock import patch
 
     root = Path(server.__file__).resolve().parent
-    assert root.parent == Path(os.environ["PYTHONPATH"].split(os.pathsep)[-1]).resolve()
-    for choice in ("manager", "preserved", "manager"):
-        with (
-            patch.dict(os.environ, HCM_UI=choice),
-            server.LocalServer(t.app.workspace.home, t.app.workspace.state, "Native Ubuntu") as app,
-        ):
-            threading.Thread(target=app.serve_forever, daemon=True).start()
-            try:
-                names = (
-                    ["manager.html", "manager.js", "manager.css", "assignments.js"]
-                    if choice == "manager"
-                    else ["index.html", "app.js", "assignments.js"]
-                )
-                for name in names + ["style.css"]:
-                    path = "" if name.endswith("html") else name
-                    with urllib.request.urlopen("http://" + app.authority + "/" + path) as response:
-                        assert response.read() == (root / name).read_bytes()
-                screen = Screen(t.page.context.browser, app)
-                for r in screen.rows:
-                    r.update(
-                        profiles=["default"],
-                        dispatch=["default"],
-                        dispatchReference=REF,
-                        assigned=["default"],
-                        modelReady=True,
-                        modelConfigured=True,
-                        modelSource="lmstudio",
-                        model="sample",
-                    )
-                if choice == "preserved":
-                    screen.page.unroute("**/api/**")
-                    screen.page.route(
-                        "**/api/files/status?*",
-                        lambda route, request, state=screen.status: route.fulfill(json=state),
-                    )
-                    screen.page.route(
-                        "**/api/overview", lambda route, request, state=screen.overview: route.fulfill(json=state)
-                    )
-                    screen.page.route("**/api/managed/**", screen.route)
-                    screen.page.route("**/api/versions/check", screen.route)
-                screen.open()
-                expect(screen.page.locator("nav button")).to_have_count(5 if choice == "preserved" else 3)
-                if choice == "preserved":
-                    screen.click("Agents")
-                    screen.click("Manage")
-                    screen.click("Profiles and access")
-                    screen.click("Review Cloud Hermes dispatch")
-                    assert screen.calls[-1][1]["profiles"] == ["default"]
-                    screen.click("Cancel")
-                    assert not any(p.endswith("apply") for p, b in screen.calls)
-                screen.page.close()
-            finally:
-                app.shutdown()
+    for name in ("manager.html", "manager.js", "manager.css", "manager_base.css", "manager_assignments.js"):
+        path = "" if name.endswith("html") else name
+        with urllib.request.urlopen(f"http://{t.app.authority}/{path}") as response:
+            assert response.read() == (root / name).read_bytes(), name
+    t.open()
+    expect(t.page.locator("nav button")).to_have_count(3)
+    expect(t.button("Managed Hermes")).to_be_visible()
 
 
 def deadlines(t):
@@ -1903,7 +2181,8 @@ def permissions(t):
 
     target = t.app.workspace.home / ".local/share/hermes-config-manager"
     target.mkdir(parents=True, exist_ok=True)
-    t.feeds["hcm"] = dict(status="Update available", latest="1.0.0")
+    package = {"version": "1.0.0", "url": "https://example.invalid"}
+    t.feeds["hcm"] = dict(status="Update available", latest="1.0.0", reference=privilege.code_for(package))
 
     def real(route, body):
         route.continue_()
@@ -1913,9 +2192,7 @@ def permissions(t):
     t.open()
     with (
         patch.object(application_update, "__file__", str(target / "hcm/application_update.py")),
-        patch.object(
-            application_update, "release", return_value={"version": "1.0.0", "url": "https://example.invalid"}
-        ),
+        patch.object(application_update, "release", return_value=package),
     ):
         for directory in (target, target.parent, target.parent.parent):
             directory.chmod(0o775)
@@ -1927,112 +2204,94 @@ def permissions(t):
             finally:
                 directory.chmod(0o700)
         t.click("Check again")
+        t.values["workflow/apply"] = {"status": "pending"}
+        t.values["workflow/result"] = {"status": "verified"}
         t.click("Update HCM")
-        t.see("1. Update HCM")
-        expect(t.page.get_by_role("dialog")).to_contain_text("Installed version unverified")
-        expect(t.page.get_by_role("dialog")).not_to_contain_text("Unknown · Pinned, unchanged")
+        t.see("new address")
+        expect(t.confirmation()).to_have_count(0)
         assert len(t.app.plans["workflow"][1]["steps"]) == 1
-        t.click("Cancel")
-        assert not t.app.plans
-        assert all(path in ("versions/check", "workflow/plan", "workflow/cancel") for path, _ in t.calls)
+        assert all(path in ("versions/check", "workflow/plan", "workflow/apply") for path, _ in t.calls)
 
 
 def desktop(t):
     status_text = "Official Linux package identified. Verify package bytes before installation."
-    t.feeds["desktop-linux"] = dict(latest="1", comparison="Up to date", status=status_text)
+    t.feeds["desktop-linux"] = dict(latest="1", comparison="Up to date", status=status_text, reference=OTHER)
+    changed = False
+
     def plan(route, body):
         operation = body["operation"]
         target = "1" if operation == "repair" else "2"
         route.fulfill(json=dict(code="local" if body.get("source") else "desktop", operation=operation,
             targetVersion=target, installedVersion="1", installedPackage=dict(status=t.overview["desktopPackageStatus"], version="1"),
             comparison="Up to date" if operation == "repair" else NEW, release=dict(version=target),
+            installedReference=OTHER if changed else REF, releaseReference=OTHER,
+            effect="Repair the same Desktop version (1). Keep the previous package and both Hermes environments."
+                if operation == "repair" else DESKTOP_EFFECT,
             source=body.get("source")))
 
     t.values["desktop/plan"] = plan
     t.open()
     expect(t.button("Repair Hermes Desktop")).not_to_be_visible()
-    t.click("Repair Hermes Desktop")
-    expect(t.confirmation()).to_have_text("Continue")
+    t.page.locator("#managed-advanced summary").click()
     expect(t.button("Select AppImage")).to_be_visible()
     t.values["desktop/choose"] = {"source": None}
     t.click("Select AppImage")
-    expect(t.confirmation()).to_be_enabled()
+    expect(t.confirmation()).to_have_count(0)
     assert not any(path == "desktop/apply" for path, _ in t.calls)
     t.values["desktop/choose"] = {"source": "/fixture/Hermes.AppImage"}
-    def changed_plan(route, body):
-        route.fulfill(json=dict(code="changed", operation="repair", targetVersion="1", installedVersion="1",
-            installedPackage=dict(status="installed", version="1"), comparison="Up to date", release=dict(version="1"),
-            source=body.get("source"), sha512="changed"))
-
-    t.values["desktop/plan"] = changed_plan
+    changed = True
     t.click("Select AppImage")
-    t.see("The Desktop review changed")
+    t.see("Evidence changed")
     assert not any(path == "desktop/apply" for path, _ in t.calls)
-    t.values["desktop/plan"] = plan
-    t.click("Repair Hermes Desktop")
+    changed = False
     t.values["desktop/apply"] = lambda route, body: route.fulfill(status=409, json={
         "error": "The installed Desktop changed after review. Check its version and review the package again."
     })
     t.click("Select AppImage")
-    t.see("Open a fresh review")
+    t.see("changed after review")
     expect(t.page.get_by_role("dialog")).to_have_count(0)
     assert ("desktop/apply", {"code": "local"}) in t.calls
     for state in ("damaged", "installed"):
         for width in (420, 1340):
             t.page.set_viewport_size({"width": width, "height": 760})
             t.overview["desktopPackageStatus"] = state
-            t.feeds["desktop-linux"] = dict(latest="1", comparison="Up to date", status=status_text)
+            t.feeds["desktop-linux"] = dict(latest="1", comparison="Up to date", status=status_text, reference=OTHER)
             t.click("Check again")
             expect(t.button("Repair Hermes Desktop")).to_be_visible()
             expect(t.button("Upgrade Hermes Desktop")).to_have_count(0)
-            t.feeds["desktop-linux"] = dict(latest="2", comparison=NEW, status=status_text)
+            t.feeds["desktop-linux"] = dict(latest="2", comparison=NEW, status=status_text, reference=OTHER)
             t.click("Check again")
             expect(t.button("Repair Hermes Desktop")).to_have_count(0)
-            t.button("Upgrade Hermes Desktop").press("Enter")
-            expect(t.confirmation()).to_have_text("Continue")
-            t.click("Cancel")
+            with t.page.expect_response(lambda response: urlsplit(response.url).path == "/api/desktop/apply"):
+                t.button("Upgrade Hermes Desktop").press("Enter")
+            expect(t.confirmation()).to_have_count(0)
+            assert t.calls[-2:] == [("desktop/plan", {"operation": "update"}), ("desktop/apply", {"code": "desktop"})]
     t.status["migrationImage"] = "image@sha256:" + REF
     t.rows[0]["launchReason"] = "migration"
     t.focus()
     expect(t.button("Replace containers")).to_have_count(0)
     t.rows[0]["launchReason"] = managed_service.OLD_CLOUD
     t.focus()
-    expect(t.button("Replace containers")).to_be_visible()
-    t.rows[0]["launchReason"] = (
-        "Review the compatible runtime migration in Agents to enable the gateway listener."
-    )
-    t.values["managed/plan"] = dict(
-        code="image",
-        kind="managed",
-        operation="migrate-image",
-        reference=REF,
-        settings=[t.status["migrationImage"]],
-    )
-    t.focus()
-    t.click("Replace containers")
-    t.page.locator("dialog input").fill("MIGRATE")
-    t.rows[0]["launchReason"] = None
-    t.approve()
-    expect(t.confirmation()).to_be_disabled()
-    t.click("Cancel")
+    expect(t.button("Replace containers")).to_have_count(0)
 
 
 def desktop_refresh(t):
     release = dict(latest="2", status="Official Linux package identified. Verify package bytes before installation.",
-                   comparison=NEW)
-    step = dict(kind="desktop", release={"version": "2"}, installedVersion="1", targetVersion="2")
+                   comparison=NEW, reference=OTHER)
+    step = dict(kind="desktop", release={"version": "2"}, installedVersion="1", targetVersion="2",
+                installedReference=REF, releaseReference=OTHER, effect=DESKTOP_EFFECT)
     for fail_feed in (False, True):
         t.overview["desktopVersion"] = "1"
         t.feeds["desktop-linux"] = release
         t.values["desktop/plan"] = dict(step, code="desktop", operation="update", comparison=NEW,
                                        installedPackage=dict(status="installed", version="1"))
         t.open()
-        t.click("Upgrade Hermes Desktop")
-        expect(t.page.get_by_role("dialog")).to_contain_text("Installed Desktop")
-        expect(t.page.get_by_role("dialog")).to_contain_text("Will install")
         t.values["desktop/result"] = {"status": "pending"}
         t.values["desktop/apply"] = {"status": "pending"}
-        t.approve()
+        t.page.get_by_role("button", name="Upgrade Hermes Desktop", exact=True, include_hidden=True).wait_for(state="attached")
+        t.click("Upgrade Hermes Desktop")
+        t.see("1 → 2")
+        expect(t.confirmation()).to_have_count(0)
         t.click("Storage & Backups")
         before = len(t.calls)
         t.overview["desktopVersion"] = "2"
@@ -2049,43 +2308,44 @@ def desktop_refresh(t):
 def phase3d(t):
     for row, names in zip(t.rows, (["default", "writer"], ["default", "reviewer"])):
         row.update(profiles=names, dispatch=[names[-1]], dispatchReference=REF, assigned=names)
+    t.direct_plans.add("dispatch")
     t.open()
     for width, role, name in [(420, "Cloud", "writer"), (1340, "Local", "reviewer")]:
         t.page.set_viewport_size({"width": width, "height": 760})
         t.click("Kanban dispatch")
         t.click(role)
         t.page.get_by_label(name, exact=True).uncheck()
-        t.click("Review " + role + " dispatch")
-        assert t.calls[-1] == ("managed/plan", dict(operation="dispatch", environment=role.lower(),
-                                                    reference=REF, profiles=[]))
         t.see("Gateways stay stopped")
-        t.see("Off")
         if role == "Cloud":
+            before = len(t.calls)
             t.rows[0]["dispatch"] = ["default"]
             t.focus()
-            expect(t.confirmation()).to_be_disabled()
-            t.click("Cancel")
+            t.click("Save Cloud dispatch")
+            t.see("Evidence changed")
+            assert t.calls[before:] == []
+            t.page.keyboard.press("Escape")
         else:
             def apply_dispatch(route, body):
                 t.rows[1].update(dispatch=[], dispatchReference=OTHER)
                 route.fulfill(json={"status": "pending"})
 
             t.values["managed/apply"] = apply_dispatch
-            t.approve()
-            assert ("managed/apply", {"code": "synthetic"}) in t.calls
+            t.rows[0]["activeWorkers"] = 2
+            t.focus()
+            before = len(t.calls)
+            t.click("Save Local dispatch")
+            assert t.calls[before:] == [
+                ("managed/plan", dict(operation="dispatch", environment="local", reference=REF, profiles=[])),
+                ("managed/apply", {"code": "synthetic"})]
+            t.see("Kanban dispatch verified")
+            t.see("Off")
             expect(t.button("Review recovery")).to_have_count(0)
     assert sum(path == "managed/apply" for path, _ in t.calls) == 1
     t.open()
-    t.click("Uninstall Managed Hermes")
     before = list(t.calls)
-    t.page.get_by_role("dialog").get_by_role("button", name="Cancel", exact=True).click()
-    t.see("Cancelled")
-    assert t.calls == before
-    t.click("Uninstall Managed Hermes")
-    before = list(t.calls)
-    t.click("Cancel and view Kanban dispatch")
+    t.click("Kanban dispatch")
     t.see("receive Kanban tasks automatically")
-    assert t.calls == before
+    assert [item for item in t.calls[len(before):] if item[0].startswith("managed/")] == []
     t.page.keyboard.press("Escape")
     expect(t.button("Kanban dispatch")).to_be_focused()
     t.rows[0].update(imports={"default": "verified", "writer": "missing"})
@@ -2201,29 +2461,42 @@ def phase3c(t):
         expect(t.button("How to enable startup")).to_be_focused()
     assert before == t.calls
     row = dict(server=key, product="Ollama", port=11434, role="neither", listening=True, active=False,
-               mode="serve", reference=OTHER, enabled=False)
+               mode="serve", reference=OTHER, enabled=False, program="/usr/bin/ollama")
+    t.values["maintenance/apply"] = {"status": "pending"}
+    t.values["maintenance/result"] = {"status": "verified", "message": "Startup verified."}
+
+    def plan_startup(route, request):
+        current = t.values["models/startup"]["rows"][0]
+        with (patch("hcm.privilege.system_startup_status", return_value=current),
+              patch("hcm.privilege.windows_startup_status", return_value=current)):
+            plan = privilege.provider_startup_plan(t.app.workspace.state, "fixture", request["reference"],
+                                                    request["assignments"], None, request["operation"])
+        route.fulfill(json={**plan, "code": "synthetic"})
+
+    t.values["managed/plan"] = plan_startup
     for host, unit in (("system", "ollama.service"), ("user", key+".service"), ("windows", None)):
         t.values["models/startup"] = dict(rows=[dict(row, host=host, unit=unit)])
         t.click("Check startup settings")
         t.see("Readiness unknown")
         if host == "user":
             request = dict(action="provider-startup", server=key, enable=True, reference=OTHER)
-            t.values["maintenance/plan"] = dict(code="test", **request)
+            t.values["maintenance/plan"] = dict(code="test", **request, effect=
+                "Enable ollama on port 11434 at user manager startup. This only changes future starts. "
+                "The server can run while HCM is closed. Running servers and assignments stay unchanged.")
+            t.click("Turn on startup · Ollama · 11434")
+            t.see("Startup verified.")
+            assert t.calls[-2:] == [("maintenance/plan", request), ("maintenance/apply", {"code": "test"})]
         else:
             request = dict(operation=host+"-startup", reference=OTHER,
                            assignments={(unit or key): True})
-        t.click("Turn on startup · Ollama · 11434")
-        assert t.calls[-1] == (("maintenance" if host == "user" else "managed") + "/plan", request)
-        t.click("Cancel")
+            t.click_direct("Turn on startup · Ollama · 11434", request)
     t.values["models/startup"] = dict(rows=[dict(row, host="windows", enabled=True, listening=False)])
     t.click("Check startup settings")
     t.see("On · Scheduled")
     t.see("No confirmed listener")
-    t.click("Turn off startup · Ollama · 11434")
-    assert t.calls[-1][1]["assignments"] == {key: False}
-    t.click("Cancel")
-    t.click("Close provider startup")
-    assert not any(path.endswith("/apply") for path, _ in t.calls)
+    t.click_direct("Turn off startup · Ollama · 11434", dict(operation="windows-startup", reference=OTHER,
+                                                            assignments={key: False}))
+    assert len([path for path, _ in t.calls if path.endswith("/apply")]) == 4
 
 
 def offline_withdrawal(t):
@@ -2251,8 +2524,10 @@ def offline_withdrawal(t):
             route.fulfill(json={"status": "pending"})
 
         t.values["managed/apply"] = complete
-        t.click("Review assignments")
-        t.approve()
+        changes = {offline["id"]: "neither"}
+        if mixed:
+            changes[online["id"]] = "cloud" if case == "missing-cloud" else "local"
+        t.assign(changes)
         if case in ("withdraw", "mixed"):
             t.see("Server assignments verified")
             expect(t.button("Configure model servers")).to_be_enabled()
@@ -2268,10 +2543,10 @@ def assignment_results(t):
     t.status.update(serverReview=REF, localServers=[row])
     t.open()
     t.click("Configure model servers")
-    expect(t.button("Review assignments")).to_be_disabled()
+    expect(t.button("Save server assignments")).to_be_disabled()
     t.click("Choose Cloud")
     t.click("Undo change")
-    expect(t.button("Review assignments")).to_be_disabled()
+    expect(t.button("Save server assignments")).to_be_disabled()
 
     def apply(role, pending):
         def complete(route, body):
@@ -2279,8 +2554,7 @@ def assignment_results(t):
             t.status["serverReview"] = OTHER if t.status["serverReview"] == REF else REF
             route.fulfill(json={"status": "pending"})
         t.values["managed/apply"] = complete
-        t.click("Review assignments")
-        t.approve()
+        t.assign({row["id"]: role})
 
     t.click("Choose Cloud")
     apply("cloud", True)
@@ -2296,15 +2570,39 @@ def assignment_results(t):
     apply("neither", False)
     t.click("Configure model servers")
     t.click("Choose Local")
+    t.see("approving Local disables it for all clients of this account")
     t.values["managed/apply"] = lambda route, _: route.abort()
-    t.click("Review assignments")
-    t.approve()
+    t.click("Save server assignments")
     t.see("Unconfirmed result")
     t.click("Exit without saving")
     t.see("cannot cancel submitted work")
     t.click("Configure model servers")
-    expect(t.button("Review assignments")).to_be_disabled()
+    expect(t.button("Save server assignments")).to_be_disabled()
     assert len([p for p, _ in t.calls if p == "managed/apply"]) == 4
+
+
+def ollama_assignment_gates(t):
+    key = "hcm-" + "d" * 16
+    for windows in (False, True):
+        row = dict(id=key, port=11434, product="Ollama", listening=True, role="neither", windows=windows)
+        t.status.update(serverReview=REF, localServers=[row])
+        t.overview["platform"] = "Ubuntu WSL2" if windows else "Native Ubuntu"
+        t.open()
+        t.click("Configure model servers")
+        t.click("Choose Local")
+        t.see("approving Local disables it for all clients of this account")
+        if windows:
+            t.see("Confirm any account change in the paired window")
+
+        def pending(route, body):
+            row.update(role="local", pending=True, active=False)
+            t.status["serverReview"] = OTHER
+            route.fulfill(json={"status": "pending"})
+
+        t.values["managed/apply"] = pending
+        t.values["managed/result"] = {"status": "verified"}
+        t.assign({key: "local"})
+        t.see("Access has not transferred")
 
 
 def phase3b(t):
@@ -2320,18 +2618,22 @@ def phase3b(t):
     t.focus()
     t.see("Applying changes stops Cloud Hermes, its sessions and 2 active Kanban tasks")
     t.click("Choose Cloud")
-    t.click("Review assignments")
-    t.status.update(serverReview=REF, serverStop={"role": "cloud", "workers": 3})
-    t.focus()
-    expect(t.page.locator("dialog [data-confirm]")).to_be_disabled()
-    t.click("Cancel")
+    before = len(t.calls)
+    def changed_stop(route, request):
+        plan = t.plan_details(request)
+        plan["settings"][-1] = plan["settings"][-1].replace("2 active", "3 active")
+        route.fulfill(json={**plan, "code": "changed"})
+    t.values["managed/plan"] = changed_stop
+    t.click("Save server assignments")
+    t.see("Evidence changed")
+    assert not any(path == "managed/apply" for path, _ in t.calls[before:])
+    del t.values["managed/plan"]
     cloud["running"] = False
     t.status.pop("serverStop")
     t.focus()
     expect(t.button("Undo change")).to_be_visible()
-    t.click("Review assignments")
-    assert t.calls[-1][1]["assignments"] == {key: "cloud"}
-    t.click("Cancel")
+    t.values["managed/result"] = {"status": "cancelled"}
+    t.assign({key: "cloud"})
     for role in ("cloud", "local"):
         row.update(role=role, windows=True, historyIncomplete=True, connectionIssue="check", active=False)
         t.focus()
@@ -2360,11 +2662,9 @@ def phase3b(t):
     t.status.update(serverReview=REF)
     t.focus()
     t.click("Finish review")
-    t.click("Review assignments")
-    assert t.calls[-1][1]["assignments"] == {key: "cloud"}
     reason = protected_engine.FAILURES["assignment-history"]
     t.values["managed/result"] = dict(status="refused", message=reason)
-    t.approve()
+    t.assign({key: "cloud"})
     t.see(reason)
     expect(t.page.locator("#outcome")).not_to_contain_text("Unconfirmed result")
 
@@ -2383,17 +2683,15 @@ def local_servers(t):
     t.see("num_ctx")
     t.see("http://127.0.0.1:1235/v1")
     expect(t.button("Copy address")).to_have_count(1)
-    expect(t.button("Review assignments")).to_be_disabled()
+    expect(t.button("Save server assignments")).to_be_disabled()
     t.click("Choose Local")
     t.click("Exit without saving")
     t.click("Configure model servers")
-    expect(t.button("Review assignments")).to_be_disabled()
+    expect(t.button("Save server assignments")).to_be_disabled()
     t.click("Choose Neither")
     t.click("Choose Local")
-    t.click("Review assignments")
-    assert t.calls[-1] == ("managed/plan", dict(operation="assign-servers", reference=REF,
-                                                assignments={first: "neither", second: "local"}))
-    t.click("Cancel")
+    t.values["managed/result"] = {"status": "cancelled"}
+    t.assign({first: "neither", second: "local"})
     t.status["serverReview"] = OTHER
     t.focus()
     expect(t.button("Undo change")).to_have_count(2)
@@ -2402,11 +2700,12 @@ def local_servers(t):
     t.focus()
     expect(t.button("Undo change")).to_have_count(1)
     t.see("Discarded changed or unavailable selections")
-    assert not any(path.endswith("/apply") for path, _ in t.calls)
+    assert len([path for path, _ in t.calls if path == "managed/apply"]) == 1
 
 
 def private_servers(t):
-    REVIEW = "Approve private servers"
+    approval = "Approve 192.168.1.40:11434"
+    withdrawal = "Withdraw 10.0.0.6:8080"
     cloud = next(row for row in t.rows if row["environment"] == "cloud")
     cloud.update(providerReference=REF, providerState="configured",
                  privateServers=dict(approved=0, needApproval=2, localNames=True, unread=True, closed={}))
@@ -2416,20 +2715,22 @@ def private_servers(t):
     t.see("2 private model servers in Cloud's settings are blocked")
     t.see("Enter its numeric address")
     t.see("could not read which model servers")
-    t.click(REVIEW)
-    assert t.calls[-1][1] == dict(operation="cloud-approve-servers", environment="cloud", reference=REF)
-    t.see("Active sessions stop")
-    t.click("Cancel")
-    cloud["privateServers"] = dict(approved=1, needApproval=0, localNames=False, unread=False, closed=dict(other=1, clash=1))
+    expect(t.button(approval)).to_have_count(0)
+    cloud["privateServers"].update(unread=False, entries=[
+        dict(address="192.168.1.40", port=11434, approved=False, configured=True, reference=OTHER),
+        dict(address="10.0.0.6", port=8080, approved=True, configured=False, reference=REF),
+    ])
     t.focus()
-    expect(t.button(REVIEW)).to_have_count(0)
+    t.see("lets every Cloud agent use it")
+    t.see("Approved · absent from settings")
+    t.click_direct(approval, dict(operation="cloud-approve-servers", environment="cloud", reference=OTHER))
+    cloud["privateServers"].update(needApproval=0, closed=dict(other=1, clash=1),
+                                   entries=cloud["privateServers"]["entries"][1:])
+    t.focus()
+    expect(t.button(approval)).to_have_count(0)
     t.see("did not answer as Ollama or llama.cpp")
     t.see("reserved for a server assigned to Local Hermes")
-    expect(t.button("Withdraw private servers")).to_be_hidden()
-    t.page.locator("details").filter(has_text="1 private model server is approved.").locator(":scope > summary").click()
-    t.click("Withdraw private servers")
-    assert t.calls[-1][1]["operation"] == "cloud-withdraw-servers"
-    t.click("Cancel")
+    t.click_direct(withdrawal, dict(operation="cloud-withdraw-servers", environment="cloud", reference=REF))
 
 
 def windows_helper(t):
@@ -2443,9 +2744,7 @@ def windows_helper(t):
     t.click("Open Windows helper")
     assert t.calls[-1] == ("windows-helper/open", {})
     t.see("then choose Pair Windows helper")
-    t.click("Pair Windows helper")
-    assert t.calls[-1][1] == {"operation": "helper-pair"}
-    t.click("Cancel")
+    t.click_direct("Pair Windows helper", {"operation": "helper-pair"})
     t.overview["windowsHelper"]["opens"] = False
     t.status["windowsHelper"].update(state="waiting", problem="port")
     t.focus()
@@ -2453,12 +2752,16 @@ def windows_helper(t):
     t.see("powershell -File x -ManagedModel")
     t.see("uses port 12431")
     local["launchReason"] = None
-    t.status["windowsHelper"] = dict(state="connected", problem=None, needed=True)
+    t.status["windowsHelper"] = dict(state="connected", problem=None, needed=True, reference=REF)
     cloud = next(row for row in t.rows if row["environment"] == "cloud")
     cloud["exposureNotice"] = managed_service.EXPOSURE_NOTICE
     t.focus()
     t.see("another Windows address is not tested")
     t.see("Windows helper connected")
+    t.page.get_by_text("Windows helper", exact=True).first.click()
+    t.click_direct("Disconnect Windows helper", {"operation": "helper-unpair", "reference": REF})
+    t.status["windowsHelper"]["reference"] = OTHER
+    t.focus()
     cloud.update(running=True, stopReference=REF)
     t.focus()
     for notice in ("HCM could not check Windows", "", "<b>Local server exposed</b>", "HCM could not check Windows", ""):
@@ -2494,9 +2797,8 @@ def windows_helper(t):
     t.see("LM Studio · Windows")
     expect(t.button("Choose Cloud")).to_have_count(0)
     t.click("Choose Local")
-    t.click("Review assignments")
-    assert t.calls[-1][1]["assignments"] == {key: "local"}
-    t.click("Cancel")
+    t.values["managed/result"] = {"status": "cancelled"}
+    t.assign({key: "local"})
 
 
 def loss(t):
@@ -2508,9 +2810,8 @@ def loss(t):
     t.see("Evidence changed")
     expect(t.confirmation()).to_have_count(0)
     t.values.pop("managed/plan")
-    t.click("Uninstall Managed Hermes")
     t.values["managed/apply"] = lambda route, body: route.abort()
-    t.confirmation().evaluate("b=>{b.click(); b.click()}")
+    t.button("Uninstall Managed Hermes").evaluate("b=>{b.click(); b.click()}")
     t.see("Unconfirmed result")
     t.focus()
     assert len([p for p, b in t.calls if p == "managed/apply"]) == 1

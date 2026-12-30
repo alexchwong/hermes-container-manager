@@ -229,7 +229,8 @@ class RecoveryParts(unittest.TestCase):
             stack.enter_context(patch.object(driver.pwd, "getpwnam"))
             stack.enter_context(patch.object(driver, "wait_for_profiles"))
             stack.enter_context(patch.object(driver.managed_guard, "private_record",
-                                             return_value={"roles": {"local": "one", "cloud": "two"}}))
+                                             return_value={"roles": {"local": "one", "cloud": "two"},
+                                                           "agent": {"image": "reviewed-image"}}))
             for name in writer + cloud + routing + moves + cloud_routing + cuts + ["studio_fixture"]:
                 target, method = (installed_boundary, "exercise") if name == "boundary" else (driver, name)
                 stack.enter_context(patch.object(target, method, side_effect=lambda *args, label=name, **kw: calls.append(label)))

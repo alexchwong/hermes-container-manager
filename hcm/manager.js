@@ -211,7 +211,8 @@
   ];
   const identity = () => [data.managedInstallation, data.managedRetained, ...installationContext()];
   let setupTimer;
-  let overviewStale = true, boundaryStale = true;
+  let overviewStale = true, boundaryStale = true, incidentRead;
+  let olderDesktopNotice = false, notingOlderDesktop = false;
   const statusStale = () => overviewStale || (installed() && boundaryStale);
   const staleMessage = "Status is stale. Installation or service status could not be verified. Check the connection and return to this window to refresh before continuing.";
   const freshForReview = ({ body, inspection }, hcmOnly) =>
@@ -240,6 +241,10 @@
         if (overviewStale) keepScreen = keepIntent = null;
         else {
           update(() => (data = v));
+          if (v.olderDesktopData && tab === 0 && !notingOlderDesktop) {
+            olderDesktopNotice = notingOlderDesktop = true;
+            api("desktop/older-data-noted", {}).catch(() => { notingOlderDesktop = false; });
+          }
           clearTimeout(setupTimer);
           if (data.setupExpires) setupTimer = setTimeout(() => {
             data.setupMode = "check";
@@ -250,7 +255,8 @@
       }),
       refreshSource(root("library"), (v) => {
         boundaryStale = !checked(v);
-        if (!boundaryStale || v?.incident) update(() => (boundary = v));
+        incidentRead = v?.incident;
+        if (!boundaryStale || v?.incident || v?.installationFormat === "older") update(() => (boundary = v));
       }),
     ]);
   }
@@ -290,9 +296,8 @@
   function matches(family, body, p) {
     if (!p?.code) return false;
     if (family === "maintenance")
-      return p.action === body.action && (body.action === "retire-model-units" ||
-        (body.action === "provider-startup" && p.server === body.server && p.enable === body.enable &&
-         p.reference === body.reference));
+      return p.action === "provider-startup" && p.action === body.action && p.server === body.server &&
+        p.enable === body.enable && p.reference === body.reference;
     if (family === "workflow") {
       const steps = p.steps?.map(workflowStep);
       if (p.operation !== body.operation || p.stage !== "review" || !steps?.length) return false;
@@ -324,9 +329,10 @@
         (p.source || null) === (body.source || null)
       );
     if (p.kind !== "managed") return false;
-    if (body.operation === "agent-upgrade" && !same(p.agent, body.agent)) return false;
+    if (["agent-upgrade", "portable-restore"].includes(body.operation) && !same(p.agent ?? null, body.agent ?? null)) return false;
     if (body.operation === "dispatch" && !same(p.profiles, body.profiles)) return false;
-    if (p.operation === "migrate-image" && !p.settings?.includes(boundary?.migrationImage)) return false;
+    if (["remove-profile", "credentials"].includes(body.operation) && p.profile !== body.profile) return false;
+    if (body.operation === "credentials" && !same(body.keys, p.keys)) return false;
     if (p.approval?.authentication === "disabled") return false;
     if (["assign-servers", "windows-startup", "system-startup"].includes(body.operation))
       return p.operation === body.operation && p.reference === body.reference && same(p.assignments, body.assignments);
@@ -335,6 +341,8 @@
       "environment",
       "reference",
       "backup",
+      "source",
+      "destinationReference",
       "removalMode",
       "choice",
       "modelVendor",
@@ -342,9 +350,10 @@
     ].every((k) => (p[k] ?? null) === (body[k] ?? null));
   }
   function describe(p) {
-    const raw = (p.settings || []).filter(value => /(?:sha256:|^[a-f0-9]{32,64}$)/.test(value));
-    return [p.effect, p.packageReuse, ...(p.settings || []).filter(value => !raw.includes(value)), ...(p.warnings || [])]
-      .filter(Boolean).map(desc).join("") + (raw.length ? "<details><summary>Technical details</summary>" + raw.map(desc).join("") + "</details>" : "");
+    return (p.backupReview?.summary ? readableBackup(p.backupReview.summary) : "") +
+      (p.operation === "portable-restore" && p.agent ? line("Agent to install", p.agent.version) : "") +
+      [p.effect, p.packageReuse, ...(p.settings || []), ...(p.warnings || [])]
+      .filter(value => value && !/(?:sha256:|\b[a-f0-9]{32,64}\b)/.test(value)).map(desc).join("");
   }
   const verbs = {
     "assign-servers": "Save server assignments", "cloud-settings-recover": "Recover Cloud settings",
@@ -359,7 +368,7 @@
     const { dialog, deadline, current } = review;
     const unavailable = !review.hasFreshEvidence();
     if ((deadline !== null && Date.now() >= deadline) || (!unavailable && !current())) review.stale = true;
-    for (const control of dialog.querySelectorAll("[data-confirm], [data-appimage]"))
+    for (const control of dialog.querySelectorAll("[data-confirm]"))
       control.disabled = !!review.checking || review.stale || unavailable;
     if (review.stale || unavailable || review.waitingForStatus)
       dialog.querySelector("[role=alert]").textContent = review.stale ? changed : unavailable ? staleMessage : "";
@@ -384,11 +393,6 @@
     const dialog = document.createElement("dialog");
     dialog.className = "manager-review";
     dialog.setAttribute("aria-labelledby", "review-title");
-    const phrase = { recheck: "REVIEWED", "migrate-image": "MIGRATE" }[plan.operation];
-    const consent =
-      plan.operation === "cloud-provider-online"
-        ? "cloud-online"
-        : "";
     const componentNames = { agent: "Hermes Agent", service: "Managed service", desktop: "Hermes Desktop", hcm: "HCM" };
     const versions = Object.entries(plan.components || {}).map(([name, version]) => {
       const reported = version.installed?.version || version.installed?.status ||
@@ -410,8 +414,7 @@
     }).join("");
     const hcmStep = plan.steps?.some((step) => step.kind === "hcm");
     const serviceStep = plan.operation === "update" && family === "managed" || plan.steps?.some(step => step.operation === "update");
-    const desktopPackage = family === "desktop" && body.operation !== "recover";
-    const desktopStep = desktopPackage ? plan : plan.steps?.find(step => step.kind === "desktop");
+    const desktopStep = plan.steps?.find(step => step.kind === "desktop");
     const updateEvidence = (serviceStep && data.serviceVersion === "different" ?
       line("Installed", "Differs from this HCM package") + line("Will install", "Service from HCM " + (data.appVersion || "Unknown")) : "") +
       (desktopStep ? line("Installed Desktop", desktopStep.installedVersion || "Not installed") +
@@ -428,11 +431,8 @@
     dialog.innerHTML = `<h2 id="review-title">${esc(title)}</h2>${note}${versions}${updateEvidence}${details}
       ${hcmStep ? desc(restart) : ""}
       ${started === null ? desc("The original review deadline is unavailable here. HCM checks it when you respond.") : ""}
-      ${phrase ? `<label>Type ${phrase} to confirm <input autocomplete="off"></label>` : ""}
-      ${consent ? `<label><input type="checkbox"> Allow Cloud network access during setup</label>` : ""}
       <p role="alert"></p><div class="hc-actions"><button class="hc-btn" autofocus>Cancel</button>
-      <button class="hc-btn ${spec.destructive ? "hc-danger" : "hc-primary"}" data-confirm>${esc(spec.confirm || (hcmStep ? "Update HCM" : verbs[body?.operation] || title))}</button>
-      ${desktopPackage ? '<button class="hc-btn" data-appimage>Select AppImage</button>' : ""}</div>`;
+      <button class="hc-btn ${spec.destructive ? "hc-danger" : "hc-primary"}" data-confirm>${esc(spec.confirm || (hcmStep ? "Update HCM" : verbs[body?.operation] || title))}</button></div>`;
     const entry = (review = {
       ...spec,
       plan,
@@ -447,7 +447,7 @@
     if (entry.deadline !== null)
       entry.timer = setTimeout(checkReview, Math.max(0, entry.deadline - Date.now()));
     box.append(dialog);
-    entry.focusKey = spec.focusKey || document.activeElement?.dataset.key;
+    entry.focusKey = document.activeElement?.dataset.key;
     dialog.showModal();
     checkReview();
     const refuse = (error) => {
@@ -494,14 +494,9 @@
       };
       dialog.append(link);
     }
-    const apply = (selectAppImage = false) =>
+    const apply = () =>
       foreground(async () => {
-        const input = dialog.querySelector("input");
-        if ((phrase && input.value !== phrase) || (consent && !input.checked)) {
-          dialog.querySelector("[role=alert]").textContent = "Complete this review before continuing.";
-          return;
-        }
-        if (family === "desktop" || (family === "workflow" && body.operation === "setup") || guidedAction(entry)) {
+        if ((family === "workflow" && body.operation === "setup") || guidedAction(entry)) {
           entry.checking = true;
           checkReview();
           dialog.querySelector("button").disabled = true;
@@ -513,31 +508,6 @@
         await core();
         checkReview();
         if (entry.stale || entry.waitingForStatus) return;
-        let approved = plan;
-        if (selectAppImage) {
-          let source;
-          choosingDesktopFile = true;
-          try {
-            ({ source } = await api("desktop/choose", {}));
-          } finally {
-            choosingDesktopFile = false;
-          }
-          if (!source) return;
-          try {
-            approved = await api("desktop/plan", { ...body, source });
-          } catch (error) {
-            closeReview();
-            throw error;
-          }
-          await core();
-          checkReview();
-          if (entry.stale || entry.waitingForStatus || !matches(family, { ...body, source }, approved) ||
-              !same({ ...approved, code: null, source: null, packageReuse: null },
-                    { ...plan, code: null, source: null, packageReuse: null })) {
-            closeReview();
-            return notice("The Desktop review changed. Open a fresh review to continue.");
-          }
-        }
         try {
           await spec.guard?.();
         } catch {
@@ -552,10 +522,10 @@
         entry.submitting = true;
         assignments.applied(plan);
         try {
-          const payload = { code: approved.code };
-          if (phrase || consent) payload.confirmation = phrase || consent;
+          const payload = { code: plan.code };
           const result = await api(family + "/apply", payload);
           requireMatch(result.status === "pending");
+          entry.terminal = result.terminal;
         } catch (error) {
           entry.submitting = false;
           return refuse(error);
@@ -564,9 +534,8 @@
           keepScreen.checking = true;
           if (entry.body.operation === "inspect-storage") recovery = storage = null;
         }
-        if (entry.checking && family === "workflow") showSetup("Starting the approved installation…");
         closeReview();
-        if (guidedAction(entry)) guidedProgress(entry.title + (data.launcherTerminal && ["remove-managed", "resume-removal", "reinstall", "inspect-recovery", "inspect-storage", "portable-create", "delete-retained"].includes(entry.body.operation) ? " · Check the Ubuntu terminal where you started HCM for prompts." : " · In progress…"));
+        if (entry.terminal || entry.checking && family === "workflow") showProgress(entry.title, "Starting the approved action…", entry);
         try {
           await monitor(entry);
         } catch {
@@ -574,28 +543,36 @@
         }
       });
     dialog.querySelector("[data-confirm]").onclick = () => apply();
-    if (desktopPackage) dialog.querySelector("[data-appimage]").onclick = () => apply(true);
   }
-  let setupDialog;
-  function showSetup(message, p = {}) {
-    if (!setupDialog) {
-      setupDialog = document.createElement("dialog");
-      setupDialog.className = "manager-review";
-      setupDialog.setAttribute("aria-labelledby", "install-title");
-      setupDialog.innerHTML = `<h2 id="install-title">Setting up Hermes</h2><div></div>
-        <p role="status"></p><progress aria-label="Installation progress"></progress><p></p>`;
-      setupDialog.oncancel = e => e.preventDefault();
-      box.append(setupDialog);
-      setupDialog.showModal();
+  let progressDialog;
+  function showProgress(title, message, p = {}) {
+    if (!progressDialog) {
+      progressDialog = document.createElement("dialog");
+      progressDialog.className = "manager-review";
+      progressDialog.setAttribute("aria-labelledby", "progress-title");
+      progressDialog.setAttribute("aria-describedby", "progress-terminal");
+      progressDialog.innerHTML = `<h2 id="progress-title" tabindex="-1"></h2><div></div>
+        <p id="progress-terminal" data-terminal></p><p data-message role="status"></p>
+        <progress aria-label="Operation progress"></progress><p></p>`;
+      progressDialog.oncancel = e => e.preventDefault();
+      box.append(progressDialog);
+      progressDialog.querySelector("h2").textContent = title;
+      progressDialog.showModal();
+      progressDialog.querySelector("h2").focus();
       paint();
     }
     const labels = {managed: "Managed Hermes", install: "Managed Hermes", desktop: "Hermes Desktop",
       "inspect-recovery": "Protected records checked", nftables: "Firewall prerequisites"};
     const done = p.completed || [];
-    setupDialog.querySelector("div").textContent = done.map(k => "✓ " + (labels[k] || k)).join(" · ");
+    progressDialog.querySelector("div").textContent = done.map(k => "✓ " + (labels[k] || k)).join(" · ");
     const current = p.current && p.current !== "checking" ? (labels[p.current] || p.current) + " · " : "";
-    setupDialog.querySelector("[role=status]").textContent = current + message;
-    const bar = setupDialog.querySelector("progress");
+    const terminal = p.terminal === "launcher" ? "Look in the terminal where you started HCM." :
+      p.terminal === "window" ? "Look in the new terminal window." : "";
+    const direction = progressDialog.querySelector("[data-terminal]");
+    if (direction.textContent !== terminal) direction.textContent = terminal;
+    const status = progressDialog.querySelector("[data-message]");
+    if (status.textContent !== current + message) status.textContent = current + message;
+    const bar = progressDialog.querySelector("progress");
     const size = n => (n / 1048576).toFixed(1) + " MiB";
     if (Number.isFinite(p.bytesDone) && p.bytesTotal > 0) {
       bar.max = p.bytesTotal;
@@ -606,11 +583,11 @@
       bar.nextElementSibling.textContent = "";
     }
   }
-  function endSetup() {
-    if (!setupDialog) return;
-    setupDialog.close();
-    setupDialog.remove();
-    setupDialog = null;
+  function endProgress() {
+    if (!progressDialog) return;
+    progressDialog.close();
+    progressDialog.remove();
+    progressDialog = null;
     paint();
   }
   async function foreground(work) {
@@ -623,28 +600,15 @@
       view.querySelector("#outcome")?.scrollIntoView({block: "nearest"});
     } finally {
       busy = false;
-      view.querySelector("#guided-progress")?.remove();
-      view.querySelector("#work").inert = false;
       if (review?.checking) {
         review.checking = false;
         review.dialog.querySelector("button").disabled = false;
         review.dialog.querySelector("[role=status]")?.remove();
         checkReview();
       }
-      endSetup();
+      endProgress();
       refresh();
     }
-  }
-  function guidedProgress(text) {
-    const progress = document.createElement("div");
-    progress.id = "guided-progress";
-    progress.className = "hc-info";
-    progress.setAttribute("role", "status");
-    progress.textContent = text;
-    const work = view.querySelector("#work");
-    work.before(progress);
-    work.inert = true;
-    progress.scrollIntoView({block: "nearest"});
   }
   function guidedAction({family, body}) {
     return family === "managed" && ["remove-managed", "resume-removal", "reinstall", "inspect-recovery",
@@ -653,48 +617,160 @@
   const combinedBackup = "portable-create-export";
   const inspectStatus = "Review recovery";
   const combinedLabel = "Create and export backup";
-  const combinedCopy = "A full unencrypted copy goes to a new owner file selected privately in the terminal.";
+  const combinedCopy = "An encrypted copy goes to a new file you choose in the terminal.";
   const protectedOriginal = "Back up both homes, Library and Safe. The protected backup stays.";
   const stopCopy = "Stop managed sessions and the Library copier. Both gateways stay stopped.";
-  const zipPlanWarning = "Unencrypted ZIP. Review private contents, replacements and sign-in requirements.";
+  const zipPlanWarning = "Encrypted backup. Review replacements and sign-in requirements.";
   const deleteWarning = "Permanent deletion. No backup is made. External copies remain.";
+  const uninstallStartup = "Provider startup entries and Ollama cloud settings stay in place. Servers may run while HCM is closed. " +
+    "To turn startup off first, open Local Hermes → Configure model servers → Provider startup.";
+  const unverifiedDesktop = "Preserve the unverified Desktop receipt and cached AppImages in the private package directory.";
   const emptyStores = "Verify prior deletion, then install with empty homes and stores. Existing backups stay.";
   const inspectEffects = {
+    "inspect-cloud": "Read selected Cloud providers and local sign-in evidence. No network or changes.",
     "inspect-recovery": "Read the protected recovery records. This changes nothing.",
     "inspect-storage": "Measure managed storage and verify backup contents. Running services stay active.",
+  };
+  const updateEffects = {
+    cleanup: "Remove the temporary update copies.",
+    restart: "Restart the previous service with its current data.",
+    finish: "Finish activating the new service with model access closed.",
+    rollback: "Restore the previous service and replace both homes with the saved copies.",
   };
   function directPlan(body, p) {
     const fields = (effect, settings = [], warnings = []) =>
       p.effect === effect && same(p.settings, settings) && same(p.warnings, warnings);
     const op = body.operation;
     if (Object.hasOwn(inspectEffects, op)) return fields(inspectEffects[op]);
-    if (op === combinedBackup) return fields(body.reference ? stopCopy : "Verify the retained data before creating a backup.",
-      [protectedOriginal], [combinedCopy]);
+    if (op === "assign-servers") {
+      const expected = assignments.review(boundary, body.assignments);
+      return expected && !expected.mixed && p.target === "Local Hermes" && p.awaitRestart === expected.awaitRestart &&
+        fields(expected.effect, expected.settings, expected.warnings);
+    }
+    if (op === "recover-update" && Object.hasOwn(updateEffects, body.choice)) return fields(updateEffects[body.choice], [],
+      body.choice === "cleanup" ? [] : ["Both environments stay stopped until the restored service verifies."]);
+    if (op === "dispatch" && roles.includes(body.environment)) {
+      const environment = body.environment === "cloud" ? "Cloud" : "Local";
+      return fields(`Back up both environments and set the ${environment} Kanban dispatch list.`,
+        body.profiles.length ? body.profiles : ["Disable all dispatch in this environment"],
+        ["File access and copying pause for backup. This does not start any agent."]);
+    }
+    if (op === "cloud-approve-servers" || op === "cloud-withdraw-servers")
+      return fields(op === "cloud-approve-servers" ? "Approve the reviewed private server for Cloud." :
+        "Withdraw the reviewed private server from Cloud.", [], ["Managed sessions will stop. Launch separately."]);
+    if (op === "cloud-provider-online" || op === "cloud-provider")
+      return fields("Open Hermes provider settings in the private Cloud home.", [],
+        ["The active managed environment will stop. Launch it explicitly after setup.",
+          op === "cloud-provider-online" ? "The setup terminal will have Cloud network access for provider sign-in." :
+            "The setup process has no network access."]);
+    if (op === "recheck") return fields(
+      "Recheck both stopped environments and archive this incident only if the original boundary is restored.",
+      ["Restore file access and copying. Agent execution stays blocked."],
+      ["Confirm only after reviewing exposed authorisations for both environments. Recovery cannot recall disclosures."]);
+    if (op === "recover-writer" && roles.includes(body.environment)) {
+      const local = body.environment === "local";
+      return fields(`Stop the reviewed paused writer for ${local ? "Local" : "Cloud"} Hermes.`,
+        ["Keep the files and completed transfers.", local ? "Review Local model access again before starting Hermes." :
+          "Review the configured Cloud provider before starting Hermes."],
+        ["Active sessions in the affected environment will end."]);
+    }
+    if (op === "agent-upgrade" || op === "agent-rollback") {
+      const current = boundary?.agentSwitch?.version;
+      const target = body.agent?.version || boundary?.agentSwitch?.previousVersion;
+      return current && target && p.target === "Agent " + target && fields(
+        "Stop both gateways and Library publication. Verify a recovery copy before switching Agent versions.",
+        ["Installed Agent " + current, "Reviewed Agent " + target, "Cloud and Local stay stopped."],
+        ["The selected Agent may be unable to open newer work. Save a backup before changing versions."]);
+    }
+    if (op === "agent-recover") return fields("Verify the completed switch or return to the recorded prior Agent.",
+      ["Both gateways stay stopped."]);
+    if (op === "recover-transaction") return fields("Recover the interrupted server assignment with Local approval closed.",
+      [], ["Approve the servers again after recovery."]);
+    if (op === "helper-pair") return fields("Pair the open Windows helper window with HCM.",
+      ["Paste the code from the helper window in the private terminal. It works only while that window is open.",
+        "Pairing gives no environment access. Assign each server separately.",
+        "HCM checks prior use of Windows ports when both environments are stopped."]);
+    if (op === "helper-unpair") return fields("Disconnect the Windows helper.",
+      ["Windows model servers become unavailable. Your server approvals stay."]);
+    if (op === "cloud-settings-recover") return p.effect === "Recover the interrupted settings change." &&
+      same(p.warnings, ["Managed sessions will stop. Launch separately. On cancellation, review whether any new remote grants need revocation."]);
+    if (["remove-managed", "resume-removal"].includes(op) && body.removalMode === "keep") {
+      const malformed = p.desktopTarget != null && p.desktopTarget[2]?.at(-1) === null;
+      return malformed === (data.desktopPackageStatus === "unverified") && fields(
+        "Stop managed work and remove managed runtimes, service and Desktop. Keep all five volumes.",
+        ["Preserve assignments, private folder archives and existing backups. No new backup."],
+        ["Managed sessions will close. Local approval and dispatch will be reset.", uninstallStartup,
+          ...(malformed ? [unverifiedDesktop] : [])]);
+    }
+    if (op === "repair-service") return p.sourceDigests && /^Package [a-f0-9]{64}$/.test(p.settings?.[0] || "") &&
+      fields("Verify and repair the protected service using the reviewed package.",
+        [p.settings[0], "Preserve all homes, stores and backups."], ["Stop both environments before repair."]);
+    if (op === "update") return p.sourceDigests && /^Package [a-f0-9]{64}$/.test(p.settings?.[0] || "") &&
+      fields("Stop both environments, replace the protected service, then restore both homes automatically on the new version.",
+        [p.settings[0], "Preserve the installed image, dispatch and five volumes",
+          "Withdraw single-model access and keep a private recovery copy. Note any previous tuning shown in the private terminal.",
+          "Apply folder guidance for each role, taking precedence over personal environment hints."],
+        ["This replaces the installed service with this ZIP’s code. Confirm you have the intended build.",
+          "Upgrading from the old folder layout removes exact copies of HCM’s original README.md in verified Cloud agent folders, including retained folders. Edited guides are kept.",
+          "HCM saves a temporary private ZIP of both homes, including credentials. It is deleted after the update verifies.",
+          "Allow free space of about three times the combined size of both homes for the backup, update and rollback. HCM checks before stopping work.",
+          "After model migration, recovery finishes the update with old access closed. Earlier failures can return to the previous package."]);
+    if (op === combinedBackup || op === "portable-create")
+      return fields(p.retained ? "Verify the retained data before creating a backup." : stopCopy,
+        [protectedOriginal], [op === combinedBackup ? combinedCopy : "Encrypted backup. Keep the backup key file separate from your backups."]);
     if (op === "install-after-purge") return fields(emptyStores, [], ["Setup stops if protected records do not verify completed deletion."]);
-    if (op.startsWith("delete-")) return fields("Check the complete inventory and confirm deletion privately.",
-      body.backup ? [body.backup] : [], [deleteWarning]);
     if (op === "reinstall" && body.choice === "fresh") return fields(
       "Reinstall Hermes with two new, empty homes.", ["Use the recorded Agent version.", "Existing Library and Safe stay unchanged. Backups-only setup creates empty stores."],
       ["Ubuntu contacts the approved registry only if the recorded image needs downloading."]);
+    if (op === "reinstall" && body.choice === "reuse") return fields(
+      "Reinstall the protected service using the retained homes, stores and assignments.",
+      ["Use the recorded Agent version.", "Gateways stay stopped. Review new Local access before launch."],
+      ["Ubuntu contacts the approved registry only if the recorded image needs downloading."]);
     if (op === "portable-restore" || op === "portable-inspect") return fields(
-      op === "portable-restore" ? "Inspect a trusted portable ZIP before replacing both homes and stores." :
+      op === "portable-restore" ? body.reference ? "Continue the interrupted restore using the same ZIP." :
+        "Inspect a trusted portable ZIP before replacing both homes and stores." :
         "Check the selected portable ZIP without replacing any data.",
-      [op === "portable-restore" ? "Use the recorded Agent, or review the official Agent in the terminal for a clean destination." :
-        "Check contents with the destination Agent before restoring.", body.backup || "Private terminal"], [zipPlanWarning]);
-    if (op === "portable-create" || op === "portable-export") return fields(
-      op === "portable-create" ? "Stop managed sessions and the Library copier to back up both homes, Library and Safe. Gateways stay stopped." :
-        "Copy the reviewed ZIP to a new owner file selected privately in the terminal.",
+      [op === "portable-restore" ? body.agent ? "Use the reviewed Agent release." : "Use the recorded Agent for this restore." :
+        "Check contents with the destination Agent before restoring."], [zipPlanWarning]);
+    if (op === "portable-recover" && body.reference) return fields(
+      body.choice === "keep" ? "Keep the restored files as shown and finish cleanup." : "Recover the reviewed interrupted restore.",
+      ["Resume with the Agent recorded for this restore."], [zipPlanWarning]);
+    if (op === "portable-export") return fields(
+      "Copy the reviewed ZIP to a new owner file selected privately in the terminal.",
       ["Verify the portable backup with the recorded Agent."],
-      ["Unencrypted ZIP. Files and chats may contain secrets. Review privately before continuing."]);
+      ["Encrypted backup. Keep the backup key file separate from your backups."]);
     return false;
   }
   async function request(spec) {
-    if (guidedAction(spec)) {
-      spec.focusKey = document.activeElement?.dataset.key;
-      guidedProgress(spec.title + " · Preparing review…");
-    }
     const { family, body, current, guard } = spec;
-    if (family === "workflow" && body.operation === "setup") showSetup("Checking installation requirements…");
+    if (spec.chooseDesktop) {
+      choosingDesktopFile = true;
+      try {
+        const {source} = await api("desktop/choose", {});
+        if (!source) return;
+        body.source = source;
+      } finally {
+        choosingDesktopFile = false;
+      }
+    }
+    if (spec.chooseBackup) {
+      const { source } = await api("backup/choose", {});
+      if (!source) return;
+      body.source = source;
+    }
+    if (spec.reviewDestination === "installed") {
+      const { reference } = await api("backup/restore-review", {});
+      requireMatch(valid(reference));
+      body.destinationReference = reference;
+    } else if (spec.reviewDestination === "retained") {
+      requireMatch(valid(storage?.restoreDestination));
+      body.destinationReference = storage.restoreDestination;
+    } else if (spec.reviewDestination === "clean") {
+      const { agent } = await api("backup/restore-agent", {});
+      requireMatch(agent?.version);
+      body.agent = agent;
+    }
+    if (family === "workflow" && body.operation === "setup") showProgress("Setting up Hermes", "Checking installation requirements…");
     const before = identity();
     await core();
     requireMatch(same(before, identity()) && (!current || current()));
@@ -714,17 +790,46 @@
       if (body.operation === "upgrade" && hcmUpdate() && plan.stage === "review")
         requireMatch(plan.components?.hcm?.eligible && plan.steps?.[0]?.release?.version === releases.hcm.latest);
       if (spec.firstInstall) return firstInstall(plan, started);
+      if ((spec.serviceUpdate || spec.hcmRelease) && plan.stage === "review") {
+        const step = plan.steps?.[0];
+        requireMatch(matches(family, body, plan) && (spec.hcmRelease ?
+          plan.components?.hcm?.eligible && step.releaseReference === spec.hcmRelease.reference &&
+            step.release?.version === spec.hcmRelease.latest &&
+            step.effect === "Replace HCM, preserve the previous package, relaunch and rescan. Review service and Desktop separately." :
+          !plan.components?.hcm?.eligible && step.reference === spec.serviceUpdate &&
+            plan.components?.service?.reference === step.reference && directPlan({operation: "update"}, step)));
+        const entry = {...spec, plan};
+        try {
+          const reply = await api("workflow/apply", {code: plan.code});
+          requireMatch(reply.status === "pending");
+          showProgress(spec.title, "Starting the approved update…", entry);
+          await monitor(entry);
+        } catch (error) {
+          if (error.beforeLaunch) throw error;
+          lost(entry);
+        }
+        return;
+      }
       return stage(plan, started, body.operation);
     }
-    if (body.operation === combinedBackup) requireMatch(same(plan.stopImpact, spec.stopImpact));
-    if (family === "managed" && (spec.direct || spec.verifySetup) && directPlan(body, plan)) {
+    if ([combinedBackup, "portable-create"].includes(body.operation)) requireMatch(same(plan.stopImpact, spec.stopImpact));
+    if (spec.savedZip) {
+      const summary = plan.backupReview?.summary;
+      requireMatch(valid(spec.savedZip.digest) && plan.backupReview?.digest === spec.savedZip.digest &&
+        summary?.id === body.backup && readableBackup(summary) === readableBackup(spec.savedZip.summary));
+    }
+    const direct = spec.verify ? spec.verify(plan) :
+      family === "managed" && (spec.direct || spec.verifySetup || spec.requireDirect) && directPlan(body, plan);
+    if (spec.requireDirect) requireMatch(direct);
+    if (direct) {
       requireMatch(matches(family, body, plan));
       const entry = { ...spec, plan };
-      const progress = view.querySelector("#guided-progress");
-      if (progress) progress.textContent = "Check the Ubuntu terminal where you started HCM for authentication and private prompts.";
+      assignments.applied(plan);
       try {
-        const reply = await api("managed/apply", { code: plan.code });
+        const reply = await api(family + "/apply", { code: plan.code });
         requireMatch(reply.status === "pending");
+        entry.terminal = reply.terminal;
+        if (entry.terminal) showProgress(entry.title, "Starting the approved action…", entry);
         if (keepScreen && Object.hasOwn(inspectEffects, body.operation)) {
           keepScreen.checking = true;
           if (body.operation === "inspect-storage") recovery = storage = null;
@@ -782,7 +887,7 @@
       }
       const title = "Setting up Hermes · " + names.join(", ");
       const reuse = steps[0]?.packageReuse;
-      showSetup(reuse ? title + ". " + reuse : title);
+      showProgress("Setting up Hermes", reuse ? title + ". " + reuse : title);
       const entry = { family: "workflow", body, plan, title, firstInstall: true };
       let result;
       try {
@@ -837,7 +942,7 @@
     );
   }
   function stage(p, started, operation = p.operation) {
-    endSetup();
+    endProgress();
     failedGroup = null;
     if (operation === "setup" && p.steps?.some(step => workflowStep(step) === "install")) {
       if (overviewStale || (data.managedInstallation === "Incomplete" ? !canResume() :
@@ -872,7 +977,6 @@
       if (entry.family === "workflow" && p.operation === "setup") entry.body.operation = "setup";
       const setup = entry.family === "workflow" && entry.body.operation === "setup";
       if (p.status !== "pending") {
-        if (setup && p.next) showSetup(p.next.stage === "complete" ? "Finalising installation…" : "Checking the next installation step…", p);
         if (entry.firstInstall) return p;
         if (setup && p.status === "interrupted") {
           await refresh();
@@ -882,6 +986,11 @@
           return setupStopped(p);
         }
         if (entry.plan?.steps?.some((s) => s.kind === "hcm") && p.status === "verified") return notice(restart);
+        if (p.status === "interrupted") {
+          if (entry.body.operation === combinedBackup || !p.message) return lost(entry);
+          uncertain = entry.family;
+          return notice(p.message);
+        }
         if (!["verified", "paused", "failed", "cancelled", "refused"].includes(p.status)) return lost(entry);
         if (guidedAction(entry)) notice(entry.title + " · Checking the result…");
         const savedInventory = storage;
@@ -926,10 +1035,12 @@
         }
         return;
       }
-      if (setup) {
+      if (setup || p.terminal || entry.terminal) {
         const reuse = entry.firstInstall && entry.plan.steps[0]?.packageReuse;
-        const progress = p.message || "Checking installation status…";
-        showSetup(reuse ? progress + " " + reuse : progress, p);
+        const progress = p.message || "Checking operation status…";
+        const counts = p.completedCount == null ? "" : ` · ${p.completedCount} done · ${p.remainingCount} remaining`;
+        showProgress(setup ? "Setting up Hermes" : entry.title, progress + (reuse ? " " + reuse : "") + counts,
+          { ...p, terminal: p.terminal || entry.terminal });
       } else notice(
         [
           p.current || entry.title,
@@ -953,9 +1064,12 @@
     sweep();
     await ready;
     starting = false;
-    if (pending?.stage || pending?.next) stage(pending.next || pending, null);
-    else if (pending?.status === "pending")
+    if (pending?.status === "pending")
       foreground(() => monitor({ family: "workflow", title: "Workflow", body: {} }));
+    else if (data.privilegedWork) {
+      const { family, operation, terminal } = data.privilegedWork;
+      foreground(() => monitor({ family, title: "Administrator action in progress", body: { operation }, terminal }));
+    } else if (pending?.stage || pending?.next) stage(pending.next || pending, null);
     else if (pending?.status === "interrupted" && pending.operation === "setup" && desktopSetupStopped(pending))
       setupStopped(pending);
     else if (!pending || pending.status === "interrupted")
@@ -1031,7 +1145,7 @@
           return title.focus();
         }
       }
-      (focus("inspect-recovery") || focus("Review incident") || focus("refresh-status"))?.focus();
+      (focus("inspect-recovery") || focus("Confirm incident reviewed") || focus("refresh-status"))?.focus();
     });
   }
   async function download() {
@@ -1055,10 +1169,9 @@
     panel = "",
     bindings,
     dangerOpen = false;
-  const preserved =
-    "Finish or cancel work and transfers, wait for the terminal, then close HCM including its launcher. In the installed Ubuntu directory run HCM_UI=preserved ./hermes-config-manager (also on WSL2). Close that session and run env -u HCM_UI ./hermes-config-manager to return.";
   const dispatch = "Kanban dispatch resets for both environments on managed removal or portable restore. After installation, choose profiles again in Managed Hermes → Advanced → Kanban dispatch. Nothing is re-enabled automatically.";
-  const legacy = "Use Checks → Recovery → Check recovery records in the preserved UI. " + preserved;
+  const recoveryHint = "Open Storage & Backups and choose Review recovery.";
+  const olderRemoval = "Remove the older managed installation with the HCM version that made it, then set up again.";
   function guide(text) {
     if (text === "Install nftables before launching Cloud Hermes. Use Resume installation in Managed Hermes, or run sudo apt install nftables in Ubuntu. Local Hermes works without it.")
       return "Use Repair prerequisites in Managed Hermes to install nftables before launching Cloud Hermes. Local Hermes works without it.";
@@ -1066,7 +1179,7 @@
       [/Refresh Agents and review the current session|Rescan Agents before confirming Stop/i,
         "Use Managed Hermes → Check again and review the running gateway."],
       [/provider in Agents|Cloud provider configuration in Agents/i, "Use Managed Hermes → Cloud Hermes → Providers."],
-      [/(?:security|protection) incident in Agents/i, "Use Managed Hermes → Review incident."],
+      [/(?:security|protection) incident in Agents/i, "Review the incident in Managed Hermes."],
       [/(?:recovery records|service recovery|pending recovery|interrupted (?:change|folder maintenance)|paused writer recovery) in (?:Agents|Checks)/i,
         "See System status in Managed Hermes."],
       [/pre-change backup in Agents/i, "Review any recovery options in Managed Hermes and keep the verified backup."],
@@ -1074,21 +1187,20 @@
       [/(?:service setup|review its status) in Agents/i, "See System status in Managed Hermes, then reopen File System."],
       [/Launch each gateway from Agents/i, "Use the gateway launch controls in Managed Hermes."],
       [/Review the environment in Checks|Check the protected environment in Agents|Review the affected writer in Agents/i,
-        "See System status in Managed Hermes. For detailed Checks or Agents controls, use the preserved interface. " + preserved],
+        "See System status in Managed Hermes."],
       [
         /X11|Xephyr/i,
         "Managed Hermes → Repair prerequisites for display prerequisites. Check your graphical session.",
       ],
       [/Models|model read/i, "Local Hermes → Configure model servers to check the connection and retry."],
       [/incompatible|matching HCM/i, "Check System status and obtain a compatible HCM package."],
-      [/Docker/i, "Check Docker in setup. For details use Components → Docker. " + preserved],
+      [/Docker/i, "Check Docker in Managed Hermes setup."],
       [
         /Activity|terminal closed/i,
         "Check Managed Hermes → Advanced → Activity and diagnostics.",
       ],
       [/\b(?:Agents|Checks)\b/, "Use Managed Hermes to check status and recovery."],
     ].find(([pattern]) => pattern.test(text));
-    if (migrations.has(text)) return migrations.get(text);
     return text + (extra ? " " + extra[1] : "");
   }
   function notice(text) {
@@ -1180,7 +1292,7 @@
     paint();
   }
   function returnTo(i) {
-    if (tab === i || [...document.querySelectorAll("dialog[open]")].some(dialog => dialog !== setupDialog) || choosingDesktopFile || filePicker ||
+    if (tab === i || [...document.querySelectorAll("dialog[open]")].some(dialog => dialog !== progressDialog) || choosingDesktopFile || filePicker ||
         transfers.length || acquiring || fileOperation?.stage === "review" || assignments.hasDraft() ||
         tab === filesTab && fileStores.get(currentStore)?.selected.size) return;
     navigate(i);
@@ -1192,6 +1304,7 @@
       .querySelectorAll("[data-tab]")
       .forEach((b, i) => (i === tab ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
     const work = view.querySelector("#work");
+    showBackupKeyReminder();
     view.querySelector("#stale-status").hidden = !statusStale() || !!boundary?.incident;
     view.querySelector("#files").hidden = tab !== filesTab;
     work.hidden = tab === filesTab;
@@ -1261,7 +1374,7 @@
   const profileList = names => Array.isArray(names) && names.every(validProfile) && new Set(names).size === names.length;
   const dispatchState = () => roles.map(role => {
     const row = rowFor(role);
-    return [row?.dispatchReference, row?.profiles, row?.dispatch, sessionKey(row)];
+    return [row?.dispatchReference, row?.profiles, row?.dispatch];
   });
   const dispatchButton = () => button("Kanban dispatch", openDispatch, "people");
   function openDispatch(source) {
@@ -1289,7 +1402,8 @@
       form.innerHTML = line(title + " now", row.dispatch.join(", ") || "Off") +
         row.profiles.map(name => '<p><label><input type="checkbox" ' +
           (row.dispatch.includes(name) ? "checked" : "") + '> ' + esc(name) + '</label></p>').join("") +
-        '<button class="hc-btn hc-primary">Review ' + title + ' dispatch</button>';
+        desc("Both environments are backed up. Active work can be interrupted. File access and publication pause. Gateways stay stopped.") +
+        '<button class="hc-btn hc-primary">Save ' + title + ' dispatch</button>';
       form.onsubmit = e => {
         e.preventDefault();
         const profiles = row.profiles.filter((_, i) => form.elements[i].checked);
@@ -1297,12 +1411,9 @@
         if (!current()) return status.textContent = changed;
         if (same(profiles, row.dispatch)) return status.textContent = "No changes selected.";
         dialog.close();
-        foreground(() => request({title: "Review " + title + " dispatch", family: "managed", current,
-          body: {operation: "dispatch", environment: role, reference: row.dispatchReference, profiles},
-          note: line(title + " after approval", profiles.join(", ") || "Off") +
-            roles.map(r => line(r === "cloud" ? "Cloud" : "Local",
-              (rowFor(r).running ? "Stops" : "Stopped") + " · " + workers(rowFor(r)))).join("") +
-            desc("Both environments are backed up. Active workers can be interrupted. File access and publication pause. Gateways stay stopped. Only the selected dispatch list changes.")}));
+        foreground(() => request({title: "Save " + title + " dispatch", family: "managed", current,
+          direct: true, requireDirect: true,
+          body: {operation: "dispatch", environment: role, reference: row.dispatchReference, profiles}}));
       };
     };
     render("cloud");
@@ -1328,6 +1439,7 @@
         "<h3>Versions</h3>" +
         line("Hermes Agent", boundary?.agentVersion, "gateway") +
         line("Hermes Desktop", release(data.desktopVersion, "desktop-linux"), "monitor") +
+        (olderDesktopNotice ? small("Earlier managed Desktop files can be removed with the HCM version that made them.") : "") +
         line("HCM", release(data.appVersion, "hcm"), "box") +
         line("Service compatibility", data.serviceVersion) +
         actions(
@@ -1353,35 +1465,32 @@
             ),
           )
           .join("") || desc("Engine evidence unavailable. Check again.")) +
-        (inventory?.parts?.units?.paths?.length
-          ? desc("Retired user startup files remain. Review them before disabling HCM automation. Leave independent servers alone.") +
-            inventory.parts.units.paths.map(path => line("User unit", path)).join("") +
-            button("Retire model automation", () => request({title: "Retire model automation",
-              family: "maintenance", body: {action: "retire-model-units"}}))
-          : "") +
         (inventory ? "" : desc("Host inventory unavailable. Check again.")),
     );
   }
   function recoveryPanel() {
     const r = recovery;
-    if (boundary?.incident || r?.state === "incident")
+    if (boundary?.incident || r?.state === "incident") {
+      const reference = boundary?.incident;
       return card(
-        msg("Possible exposure. Revoke exposed access and review both environments before rechecking.", "note") +
+        msg("Possible exposure. Revoke exposed access and review both environments before rechecking. HCM restores file access only if the original boundary verifies. Both agents stay stopped.", "note") +
           actions(
             button("Download report", download),
-            valid(boundary?.incident)
-              ? managed("Review incident", "recheck", { reference: boundary.incident })
+            valid(reference)
+              ? managed("Confirm incident reviewed", "recheck", {reference}, {direct: true, requireDirect: true,
+                  current: () => !overviewStale && incidentRead === reference && boundary?.incident === reference})
               : inspect(),
           ),
       );
+    }
     const offlineRecord = boundaryStale && !overviewStale && !uncertain && !data.hcmRestartRequired &&
       (["installed", "maintenance", "update", "cleanup"].includes(r?.state) ||
         (r?.mode === "keep" && (r.state === "legacy-removing" || r.clientPending)));
     if (!offlineRecord && boundary?.folderIssue)
       return card(
-        desc(boundary.folderRecovery || "Review folder assignments.") +
-          desc("Use the preserved interface under Agents → Manage → Profiles and access. " + preserved) +
-          inspect(),
+        desc("Review folder assignments. A profile folder could not be matched to its recorded assignment. HCM kept the files and blocked the affected work.") +
+          desc("Check the original profile in Hermes and its folder in Library or Safe. If the folder is retained, review it in File System before reassigning it.") +
+          actions(check(), inspect()),
       );
     const paused = boundary?.environments?.filter((row) => row.paused);
     if (!offlineRecord && paused?.length)
@@ -1389,12 +1498,13 @@
         paused
           .map(
             (row) =>
-              desc(row.environment + " writer paused. Recovery interrupts work but keeps completed transfers.") +
+              desc(row.environment + " writer paused. Recovery stops its sessions and keeps files and completed transfers. Review model access before restarting Hermes.") +
               (valid(row.pausedWriterReference)
                 ? managed("Recover " + row.environment + " writer", "recover-writer", {
                     environment: row.environment,
                     reference: row.pausedWriterReference,
-                  })
+                  }, {direct: true, requireDirect: true, current: () => !statusStale() && rowFor(row.environment)?.paused &&
+                    rowFor(row.environment).pausedWriterReference === row.pausedWriterReference})
                 : inspect()),
           )
           .join(""),
@@ -1402,23 +1512,28 @@
     if (["update", "cleanup"].includes(r?.state))
       return card(
         line("Update recovery", r.state) +
-          desc(
+          desc(updateEffects[r.updateAction] || (
             r.saved
               ? "Previous service and data saved."
-              : "Verify saved data and outstanding cleanup in the terminal.",
-          ) +
-          (valid(r.reference)
-            ? managed("Recover update", "recover-update", { reference: r.reference }, inspected(r))
+              : "Verify saved data and outstanding cleanup in the terminal.")) +
+          recoveryIssues(r) + (valid(r.reference) && Object.hasOwn(updateEffects, r.updateAction) && !r.restoreIssues?.length
+            ? managed("Recover update", "recover-update", {reference: r.reference, choice: r.updateAction},
+                {...inspected(r), direct: true, requireDirect: true})
             : inspect()),
       );
     if (r?.state === "maintenance") {
-      let action = desc("Unrecognised interruption. Do not start new work. " + legacy);
+      let action = desc("Unrecognised interruption. Keep the records. " + recoveryHint);
       if (r.resume === "cloud-settings-recover" && valid(r.reference))
-        action = managed("Recover Cloud settings", r.resume, { environment: "cloud", reference: r.reference }, inspected(r));
+        action = desc("Recover the recorded Cloud settings. Managed sessions stop. Check remote grants before launching again.") +
+          managed("Recover Cloud settings", r.resume, {environment: "cloud", reference: r.reference},
+            {...inspected(r), direct: true, requireDirect: true});
       else if (r.resume === "agent-recover" && valid(r.reference))
-        action = managed("Review Agent recovery", r.resume, { reference: r.reference }, inspected(r));
-      else if (!r.resume && installed() && compatible())
-        action = managed("Review transaction recovery", "recover-transaction", {}, inspected(r, () => installed() && compatible()));
+        action = desc("Verify the completed Agent switch or return to the previous version. Both gateways stay stopped.") +
+          managed("Recover Agent switch", r.resume, {reference: r.reference}, {...inspected(r), direct: true, requireDirect: true});
+      else if (r.resume === "recover-transaction" && valid(r.reference))
+        action = desc("Local model approvals stay closed during assignment recovery. Approve the servers again afterward.") +
+          managed("Recover server assignments", r.resume, {reference: r.reference},
+            {...inspected(r), direct: true, requireDirect: true});
       else if (r.resume) action = resumeStorage(r) || action;
       return card(line("Interrupted maintenance", r.phase || r.resume) + action + inspect());
     }
@@ -1455,16 +1570,26 @@
     const record = recovery;
     const next = keepIntent === "reuse" && checkedKeep
       ? managed("Review reinstall", "reinstall", { choice: "reuse", reference: record.reference },
-        inspected(record, () => publicKeep() && retainedKeep())) : "";
+        {...inspected(record, () => publicKeep() && retainedKeep()), direct: true, requireDirect: true}) : "";
     return card('<h2 id="retained-heading">Managed Hermes is uninstalled</h2>' +
       desc("Your agents, conversations, settings and files remain on this computer. No new backup was created.") +
       choices.map(([op, label, detail, style]) => "<div>" +
         button(label, () => {
-          if (op !== "reuse") {
-            return request({ title: label, family: "managed", body: {operation: op},
-              direct: true, stopImpact: [], destructive: op === "delete-retained", current: showKeep,
-              confirm: op === "delete-retained" ? "Review deletion in terminal" : undefined,
-              note: desc(detail) + desc("Use the Ubuntu terminal where you started HCM for authentication and private review.") });
+          if (op === "delete-retained") {
+            returnTo(2);
+            dangerOpen = true;
+            return request({title: "Check storage", family: "managed", body: {operation: "inspect-storage"}, direct: true});
+          }
+          if (op === combinedBackup) {
+            const reference = checkedKeep ? record.reference : data.reuseReference;
+            if (valid(reference)) {
+              return request({ title: label, family: "managed", body: {operation: op, reference},
+                direct: true, requireDirect: true, stopImpact: [], current: () => showKeep() &&
+                  (checkedKeep ? recovery === record : data.reuseReference === reference) });
+            }
+            keepScreen ||= {};
+            keepScreen.checking = true;
+            return request({title: inspectStatus, family: "managed", body: {operation: "inspect-recovery"}, direct: true});
           }
           keepScreen ||= {};
           keepIntent = op;
@@ -1474,6 +1599,7 @@
               keepIntent = null;
               return request({ title: "Reinstall Hermes", family: "managed",
                 body: { operation: "reinstall", choice: "reuse", reference },
+                direct: true, requireDirect: true,
                 current: () => showKeep() && (checkedKeep ? retainedKeep() && recovery === record :
                   !recovery && data.reuseReference === reference) });
             }
@@ -1512,12 +1638,14 @@
       if (state === "legacy-removing" || r.clientPending)
         return card(
           desc("Removal unfinished · " + (r.remaining || []).join(", ") + ". Check Desktop cleanup.") +
+            desc("Remove managed software and retain both homes, all stores, assignments, private archives and backups. " + uninstallStartup) +
+            (data.desktopPackageStatus === "unverified" ? desc(unverifiedDesktop) : "") +
             (valid(r.reference)
               ? managed(
                   "Resume removal",
                   "resume-removal",
                   { reference: r.reference, removalMode: "keep" },
-                  { ...inspected(r), note: desc(dispatch) },
+                  {...inspected(r), direct: true, requireDirect: true},
                 )
               : inspect()),
         );
@@ -1529,44 +1657,19 @@
               managed("Resume reinstallation", "reinstall", {
                 choice: "reuse",
                 reference: r.reference,
-              }, { current: () => recovery === r && retainedKeep() }),
+              }, {direct: true, requireDirect: true, current: () => recovery === r && retainedKeep()}),
               storageLink,
             ),
         );
     }
     if (["delete", "backup"].includes(r?.mode)) {
-      const locked = r.reinstallChoice && r.reinstallChoice !== "fresh";
-      return card(
-        desc(
-          locked
-            ? "Finish the selected ZIP."
-            : state === "unstarted"
-              ? "Withdraw the unstarted uninstall or continue its recorded mode."
-              : state !== "removed" || r.clientPending
-                ? "Finish removal and Desktop cleanup, then reinspect."
-                : r.reinstallChoice === "fresh"
-                  ? "Fresh setup already selected."
-                  : r.archives?.some((a) => a.compatible)
-                    ? "Compatible uninstall ZIPs can restore both homes, chats and credentials only during reinstall in the preserved UI."
-                    : "No compatible uninstall ZIP confirmed.",
-        ) +
-          desc(legacy) +
-          (state === "removed" &&
-          data.managedRetained === "retained" &&
-          data.desktopPackageStatus === "absent" &&
-          !r.clientPending &&
-          !locked
-            ? desc("Create empty Cloud and Local homes. Library, Safe and backups stay. " + retainedAgentReuse()) +
-              fresh() +
-              storageLink
-            : ""),
-      );
+      return card(desc(olderRemoval));
     }
     if (state === "backups-only")
       return card(
         desc("Create empty Cloud and Local homes and stores. Existing backups stay. " + retainedAgentReuse()) +
           actions(
-            !r.choice || r.choice === "fresh" ? fresh() : desc("Finish the recorded choice. " + legacy),
+            !r.choice || r.choice === "fresh" ? fresh() : desc(olderRemoval),
             restoreButton(),
             storageLink,
           ),
@@ -1575,7 +1678,7 @@
       data.managedRetained ||
       (r && !["absent", "incomplete"].includes(state))
     )
-      return card(desc("Check protected records before setup or reuse. " + (r ? legacy : "")) + storageLink);
+      return card(desc("Check protected records before setup or reuse. " + (r ? recoveryHint : "")) + storageLink);
     return card(
       "<h2>Local and Cloud Hermes</h2>" +
         desc(
@@ -1652,10 +1755,18 @@
     );
   }
   function grouped(title, operation) {
-    return button(title, () => request({ family: "workflow", body: { operation } }), "box", "hc-primary");
+    const hcmRelease = operation === "upgrade" && hcmUpdate() ? releases.hcm : null;
+    return (hcmRelease ? line("HCM version", `${data.appVersion} → ${hcmRelease.latest}`) +
+      desc("HCM keeps the previous package. Relaunch HCM after the update. Review service and Desktop separately.") : "") + button(title, () => {
+      const serviceUpdate = operation === "upgrade" && !hcmRelease ? boundary?.serviceUpdateReference : null;
+      if (operation === "upgrade") requireMatch(valid(hcmRelease?.reference ?? serviceUpdate));
+      const current = serviceUpdate ? () => !hcmUpdate() && available() &&
+        boundary.serviceUpdateReference === serviceUpdate : hcmRelease ? () => same(releases.hcm, hcmRelease) : null;
+      return request({family: "workflow", body: {operation}, title, hcmRelease, serviceUpdate, current});
+    }, "box", "hc-primary");
   }
   function mainPanel() {
-    if (setupDialog) return desc("Installation in progress.");
+    if (boundary?.installationFormat === "older") return card(msg(boundary.error, "note"));
     const blocked = recoveryPanel();
     const desktopRecovery = desktopReceiptRecovery() ?
       card("<h2>Desktop receipt needs recovery</h2>" + desktopAction("recover")) : "";
@@ -1698,6 +1809,19 @@
       returnTo(0);
       return notice("Kanban dispatch verified. " + roles.map(role =>
         (role === "cloud" ? "Cloud" : "Local") + " · " + (rowFor(role).dispatch?.join(", ") || "Off")).join(" · "));
+    }
+    if (["remove-profile", "credentials"].includes(op)) {
+      const {environment, profile, keys} = entry.body;
+      const row = rowFor(environment);
+      storage = null;
+      if (!available() || !profileList(row?.profiles)) return lost(entry);
+      if (op === "remove-profile" && row.profiles.includes(profile)) return lost(entry);
+      if (op === "credentials") {
+        const entry = row.credentials?.find(item => item.name === profile);
+        if (!row.profiles.includes(profile) || !Array.isArray(row.credentials) ||
+            (entry && (!Array.isArray(entry.keys) || keys.some(key => entry.keys.includes(key))))) return lost(entry);
+      }
+      return notice(p.message || (op === "credentials" ? "Saved keys removed." : "Profile removed."));
     }
     if (op === "inspect-recovery") {
       const record = p.backupSetup || p.recovery;
@@ -1764,7 +1888,7 @@
     if (
       !available() ||
       !failedGroup ||
-      !valid(boundary.reference) ||
+      !valid(boundary.serviceUpdateReference) ||
       !same(failedGroup, [identity(), releases.hcm, offer()])
     )
       return;
@@ -1796,43 +1920,36 @@
     await core();
     requireMatch(fallback() === kind);
     const safe = await api(root("safe"));
-    requireMatch(clean(safe) && safe.reference === boundary.reference && fallback() === kind);
-  }
-  const migrations = new Map([
-    [
-      "Review the compatible runtime migration in Agents to enable the gateway listener.",
-      "Use Managed Hermes → Replace containers to enable the gateway listener.",
-    ],
-    [
-      "Replace the older Cloud container before launching. Its name lookups can depend on this network.",
-      "Use Managed Hermes → Replace containers, then launch Cloud. The older Cloud container can depend on this network for name lookups. Your data stays.",
-    ],
-  ]);
-  function replacement() {
-    return (
-      available() &&
-      valid(boundary.reference) &&
-      /@sha256:[a-f0-9]{64}$/.test(boundary.migrationImage) &&
-      boundary.environments.some(
-        (r) =>
-          migrations.has(r.launchReason),
-      )
-    );
+    requireMatch(clean(safe) && safe.reference === boundary.reference &&
+      safe.serviceUpdateReference === boundary.serviceUpdateReference && fallback() === kind);
   }
   function desktopAction(operation, label) {
+    const reference = data.desktopReview;
+    if (!valid(reference)) return "";
     const title = operation === "recover" ? "Recover Desktop receipt" :
       {install: "Install", repair: "Repair", update: "Upgrade"}[operation] + " Hermes Desktop";
     const release = offer();
-    return button(label || title, () => {
+    const version = operation === "repair" ? data.desktopVersion : release?.latest;
+    const effect = operation === "recover" ?
+      "Preserve the unverified Desktop receipt in the private package directory and remove its launch entries. Keep the AppImages and both Hermes environments. Review installation separately." :
+      (operation === "repair" ? `Repair the same Desktop version (${version}).` : "Verify and install the packaged Desktop.") +
+        " Keep the previous package and both Hermes environments.";
+    const start = chooseDesktop => {
       if (["install", "update"].includes(operation) && !official()) return notice("Hermes Desktop release unverified. Use Check again in System status.");
       if (operation === "repair" && !["installed", "damaged"].includes(data.desktopPackageStatus))
         return notice("The installed Desktop version could not be verified, so same-version repair is unavailable.");
       return request({
-        family: "desktop", title, confirm: operation === "recover" ? "Set aside receipt" : "Continue", body: { operation },
-        current: () => operation === "recover" ? desktopReceiptRecovery() :
-          available() && (operation === "repair" ? !desktopUpdate() : same(offer(), release)),
+        family: "desktop", title, body: {operation}, chooseDesktop, requireDirect: true,
+        verify: plan => plan.installedReference === reference && plan.effect === effect &&
+          (!["install", "update"].includes(operation) || valid(release?.reference) && plan.releaseReference === release.reference),
+        current: () => data.desktopReview === reference && (operation === "recover" ? desktopReceiptRecovery() :
+          available() && (operation === "repair" ? !desktopUpdate() && data.desktopVersion === version : same(offer(), release))),
       });
-    }, "", "", title, title);
+    };
+    return (operation === "update" ? line("Desktop version", `${data.desktopVersion} → ${version}`) :
+      operation === "install" && version ? line("Desktop version", version) : "") + desc(effect) +
+      actions(button(label || title, () => start(false), "", "", title, title),
+        operation === "recover" ? "" : button("Select AppImage", () => start(true)));
   }
   const desktopReceiptRecovery = () => data.desktopPackageStatus === "unverified" &&
     !data.hcmRestartRequired && !data.managedUpdatePending && data.managedRetained !== "removing" &&
@@ -1848,15 +1965,16 @@
     const label = direction === "newer" ? "Return to saved Agent " :
       direction === "older" ? "Roll back Agent to " : "Switch to saved Agent ";
     const running = roles.map(role => rowFor(role)).find(row => row?.running && !row.desktopConnected && ready(row));
+    const upgrade = release?.upgradeReference === reference && release.candidate;
     return [
       running ? button("Open Desktop", () => session(running, "open"), "play") : "",
-      release?.upgradeReference === reference && release.candidate ?
+      upgrade || predecessor ? desc("Both gateways and Library publication stop. Current data stays. Another Agent version may be unable to open newer work. Save a backup before switching.") : "",
+      upgrade ?
         managed("Upgrade Agent to " + release.latest, "agent-upgrade", { reference, agent: release.candidate },
-          { current: () => current() && same(releases["managed-agent"]?.candidate, release.candidate) }) : "",
+          {direct: true, requireDirect: true, current: () => current() && same(releases["managed-agent"]?.candidate, release.candidate)}) : "",
       predecessor ?
         managed(label + predecessor, "agent-rollback", { reference },
-          { note: desc("Current data stays. A separate restore review is required to replace it."),
-            current: () => current() && boundary.agentSwitch.previousVersion === predecessor }) : "",
+          {direct: true, requireDirect: true, current: () => current() && boundary.agentSwitch.previousVersion === predecessor}) : "",
     ];
   }
   function advancedMaintenance(uninstall, repair) {
@@ -1867,7 +1985,45 @@
       (["installed", "damaged"].includes(data.desktopPackageStatus) && !desktopUpdate() ?
         desktopAction("repair", "Repair") : "") + '</div><div>' +
       (desktopUpdate() ? desktopAction("update", "Upgrade") : "") + '</div></div>' +
-      actions(dispatchButton(), button("Activity and diagnostics", openActivity, "clock")) + '</details>';
+      actions(dispatchButton(), button("Activity and diagnostics", openActivity, "clock")) +
+      profileMaintenance() + '</details>';
+  }
+  function profileMaintenance() {
+    const runReview = boundary?.serviceUpdateReference;
+    if (!valid(runReview)) return "";
+    const rows = roles.map(role => {
+      const row = rowFor(role);
+      const tag = role === "cloud" ? "Cloud Hermes" : "Local Hermes";
+      const current = () => available() && boundary.serviceUpdateReference === runReview;
+      const profiles = (row.removable || []).filter(entry => validProfile(entry.name));
+      const removable = profiles.map(({ name }) => button("Remove " + name, async () => {
+        const stillRemovable = () => current() && rowFor(role).removable?.some(entry => entry.name === name);
+        requireMatch(stillRemovable());
+        const evidence = await api("managed/profile-removal", {environment: role, profile: name});
+        requireMatch(stillRemovable() && valid(evidence.reference) && evidence.serviceUpdateReference === runReview);
+        return request({family: "managed", title: "Remove " + tag + " profile " + name,
+          destructive: true, confirm: "Permanently remove profile", current: stillRemovable,
+          body: {operation: "remove-profile", environment: role, profile: name, reference: evidence.reference}});
+      }, "", "", "remove-profile-" + role + "-" + name));
+      const saved = (row.credentials || []).filter(entry => validProfile(entry.name) && valid(entry.reference) &&
+        Array.isArray(entry.keys) && entry.keys.length && entry.keys.every(key => /^[a-zA-Z_][a-zA-Z_0-9]{0,127}$/.test(key)));
+      const keys = saved.map(entry => '<fieldset><legend>Saved keys for ' + esc(entry.name) + '</legend>' +
+        entry.keys.map(key => '<p><label><input type="checkbox" value="' + esc(key) + '"> ' + esc(key) + '</label></p>').join("") +
+        button("Review key removal", source => {
+          const selected = [...source.closest("fieldset").querySelectorAll("input:checked")].map(input => input.value);
+          if (!selected.length) return notice("Choose at least one saved key to remove.");
+          const keysCurrent = () => current() && rowFor(role).credentials?.some(item =>
+            item.name === entry.name && item.reference === entry.reference && same(item.keys, entry.keys));
+          return request({family: "managed", title: "Remove saved keys from " + tag + " / " + entry.name,
+            destructive: true, confirm: "Remove selected keys", current: keysCurrent,
+            body: {operation: "credentials", environment: role, profile: entry.name, keys: selected,
+              reference: entry.reference}});
+        }, "", "", "remove-keys-" + role + "-" + entry.name) + '</fieldset>');
+      return removable.length || keys.length ? '<h3>' + tag + '</h3>' + actions(...removable) + keys.join("") : "";
+    }).join("");
+    if (!rows) return "";
+    return `<details id="managed-profiles" ${view.querySelector("#managed-profiles")?.open ? "open" : ""}>` +
+      '<summary>Profiles and saved keys</summary>' + rows + '</details>';
   }
   function maintenance() {
     if (!compatible()) return msg("Check System status. Obtain a matching HCM package before proceeding.", "note");
@@ -1875,22 +2031,19 @@
       return (
         desc("Status unavailable. Use Check again in System status before repair.") +
         (installed() && !overviewStale && boundaryStale && recovery?.state === "installed"
-          ? managed(
+          ? desc("Stop both environments before repair. Homes, stores and backups stay.") + managed(
               "Repair Managed Hermes",
               "repair-service",
               {},
               {
-                note: desc(
-                  "Mismatched files can replace the service. Confirm REPAIR privately and recheck both gateways.",
-                ),
+                direct: true, requireDirect: true,
                 ...inspected(recovery, () => installed() && compatible() && boundaryStale),
               },
             )
           : "")
       );
     const direct = fallback();
-    const image = boundary.migrationImage,
-      ref = boundary.reference;
+    const updateReference = boundary.serviceUpdateReference;
     const removal = boundary.uninstall?.reference;
     const keep = () =>
       available() &&
@@ -1903,35 +2056,23 @@
       desc(
         "Stop managed work and remove both runtimes, service and Desktop. HCM and independent software stay. Keep both homes including Imports, Library, Safe, assignments, private archives and backups. No new permanent ZIP. Local approval resets.",
       ) +
-      desc(dispatch);
+      desc(dispatch) + desc(uninstallStartup) + (data.desktopPackageStatus === "unverified" ? desc(unverifiedDesktop) : "");
     const upgrade = hcmUpdate() || data.serviceVersion === "different";
     return (
-      (upgrade || replacement()
+      (upgrade
         ? card(
             (hcmUpdate() ? "<h2>Manager update</h2>" : "<h2>Update Managed Hermes</h2>") +
               (data.serviceVersion === "different" ? desc("Review the service update before changing assignments, using installed storage controls or managing affected automatic startup settings. The update stops both environments and temporarily saves both homes including credentials in a private ZIP. Allow about three times their combined size in free space.") : "") +
               actions(
                 upgrade ? grouped(hcmUpdate() ? "Update HCM" : "Update Managed Hermes", "upgrade") : "",
-                replacement()
-                  ? managed(
-                      "Replace containers",
-                      "migrate-image",
-                      { reference: ref },
-                      {
-                        note: desc(
-                          "Same Agent version. Both stop. Keep policies, volumes and a private backup.",
-                        ) + "<details><summary>Technical details</summary>" + desc(image) + "</details>",
-                        current: () => replacement() && image === boundary.migrationImage,
-                      },
-                    )
-                  : "",
                 direct
                   ? button("Update managed service", () =>
                       request({
                         family: "managed",
-                        body: { operation: "update", reference: ref },
+                        body: { operation: "update", reference: updateReference },
                         title: "Update managed service",
-                        current: () => fallback() === direct,
+                        direct: true, requireDirect: true,
+                        current: () => fallback() === direct && boundary.serviceUpdateReference === updateReference,
                         guard: () => directGuard(direct),
                       }),
                     )
@@ -1953,9 +2094,11 @@
       (data.desktopPackageStatus === "absent"
         ? card("<h2>Finish Managed Hermes setup</h2>" + desktopAction("install")) : "") +
       advancedMaintenance(
-        keep() ? managed("Uninstall Managed Hermes", "remove-managed", { reference: removal, removalMode: "keep" },
-          { label: "Uninstall", note: removeNote, current: keep }, "hc-danger") : "",
-        managed("Repair Managed Hermes", "repair-service", {}, {label: "Repair", current: () => available()}),
+        keep() ? removeNote + managed("Uninstall Managed Hermes", "remove-managed", { reference: removal, removalMode: "keep" },
+          {label: "Uninstall", direct: true, requireDirect: true, current: keep}, "hc-danger") : "",
+        desc("Stop both environments before repair. Homes, stores and backups stay.") +
+          managed("Repair Managed Hermes", "repair-service", {},
+            {label: "Repair", direct: true, requireDirect: true, current: () => available()}),
       )
     );
   }
@@ -2040,7 +2183,7 @@
     }
     throw Error("Connection timed out. Check both gateways before retrying.");
   }
-  async function session(r, action) {
+  async function session(r, action, { forRestore = false } = {}) {
     const role = r.environment,
       prior = rowFor(r.switchFrom),
       open = action === "open";
@@ -2051,12 +2194,13 @@
     await core();
     requireMatch(current());
     if (open && !prior) return launch(r);
-    const title = open ? "Switch from " + r.switchFrom + " to " + role : action + " " + role + " Hermes";
+    const title = forRestore ? "Close Hermes before restoring" :
+      open ? "Switch from " + r.switchFrom + " to " + role : action + " " + role + " Hermes";
     present(
       {
         title,
         current,
-        confirm: open ? "Switch" : action,
+        confirm: forRestore ? "Close Hermes" : open ? "Switch" : action,
         note:
           desc(workers(prior || r) + ". Active work and Desktop sessions will be interrupted.") +
           (open && role === "local" ? desc(publication(boundary.publication)) : ""),
@@ -2073,7 +2217,7 @@
           await core();
           const stopped = result.status === "stopped" && !overviewStale && !boundaryStale &&
             checked(boundary) && rowFor(role)?.running === false;
-          if (stopped) returnTo(0);
+          if (stopped && !forRestore) returnTo(0);
           notice(stopped
             ? (role === "cloud" ? "Cloud" : "Local") + " Hermes stopped."
             : "Stopping could not be confirmed. Check the refreshed gateway status.");
@@ -2170,11 +2314,16 @@
   function helperControls() {
     const found = boundary?.windowsHelper;
     if (!found) return "";
-    if (found.state === "connected")
+    const current = () => boundary?.windowsHelper?.reference === found.reference;
+    if (found.state === "connected") {
+      const fields = { reference: found.reference };
       return (
         desc("Windows helper connected. Keep its window open.") +
-        `<details><summary>Windows helper</summary>${actions(managed("Disconnect Windows helper", "helper-unpair"))}</details>`
+        (valid(fields.reference) ? `<details><summary>Windows helper</summary>${desc("Disconnecting makes Windows model servers unavailable. Pairing checks prior use when both environments are stopped.")}${actions(
+          managed("Disconnect Windows helper", "helper-unpair", fields, {direct: true, requireDirect: true, current}),
+          managed("Pair another Windows helper", "helper-pair", fields, {direct: true, requireDirect: true, current}))}</details>` : "")
       );
+    }
     const command = data.windowsHelper?.command;
     return (
       desc(
@@ -2184,6 +2333,7 @@
             ? "HCM is waiting for the paired Windows helper window. If you closed it, open it and pair it again."
             : "Model servers on Windows connect through the HCM helper window.",
       ) +
+      desc("Enter the code in the private terminal. Pairing checks prior use when both environments are stopped and grants no model access.") +
       actions(
         data.windowsHelper?.opens
           ? button("Open Windows helper", async () => {
@@ -2191,7 +2341,7 @@
               notice("The helper opened in Windows. Confirm the listed programs there, then choose Pair Windows helper.");
             }, "monitor")
           : "",
-        available() ? managed("Pair Windows helper", "helper-pair") : "",
+        available() ? managed("Pair Windows helper", "helper-pair", {}, {direct: true, requireDirect: true, current}) : "",
       ) +
       (command && !data.windowsHelper.opens
         ? desc("Ubuntu cannot start Windows programs here, for example because of HCM's WSL hardening. Paste this into Windows PowerShell instead:") +
@@ -2199,9 +2349,8 @@
         : "")
     );
   }
-  function privateServers(r, fields, note, current) {
+  function privateServers(r) {
     const found = r.privateServers;
-    const usable = valid(fields.reference) && available();
     let html = desc(
       "Cloud agents cannot reach private network addresses, including a NAS, printer or router. An Ollama or llama.cpp server at a private address, on this PC or another computer, needs your approval once.",
     );
@@ -2212,7 +2361,7 @@
           found.needApproval === 1
             ? "1 private model server in Cloud's settings is blocked until you approve it."
             : found.needApproval + " private model servers in Cloud's settings are blocked until you approve them.",
-        ) + (usable ? actions(managed("Approve private servers", "cloud-approve-servers", fields, { note, current })) : "");
+        );
     if (found.unread)
       html += desc("HCM could not read which model servers Cloud's settings use, so private servers stay blocked. Check the provider in Hermes, then check again.");
     const closed = {
@@ -2224,10 +2373,19 @@
     for (const reason in closed) if (found.closed?.[reason]) html += desc(closed[reason]);
     if (found.localNames)
       html += desc("Cloud's settings use a local computer name. Enter its numeric address in Hermes, because names of private computers stay blocked.");
-    if (found.approved)
-      html += `<details><summary>Advanced</summary>${desc(
-        found.approved + (found.approved === 1 ? " private model server is approved." : " private model servers are approved."),
-      )}${usable ? actions(managed("Withdraw private servers", "cloud-withdraw-servers", fields, { note, current })) : ""}</details>`;
+    if (found.entries?.length) {
+      html += desc("Approving an address and port lets every Cloud agent use it. HCM checks whether it answers as Ollama or llama.cpp. Managed sessions stop when you change access.");
+      html += found.entries.map(entry => {
+        const {address, port, approved, configured, reference} = entry;
+        const title = (approved ? "Withdraw " : "Approve ") + address + ":" + port;
+        const operation = approved ? "cloud-withdraw-servers" : "cloud-approve-servers";
+        const current = () => available() && rowFor("cloud")?.privateServers?.entries?.some(item =>
+          item.reference === reference && item.approved === approved && item.address === address && item.port === port);
+        return line(`${address}:${port}`, approved ? configured ? "Approved" : "Approved · absent from settings" : "Blocked") +
+          (valid(reference) && available() ? actions(managed(title, operation, {environment: "cloud", reference},
+                                                         {current, direct: true, requireDirect: true})) : "");
+      }).join("");
+    }
     return html;
   }
   const assignments = createAssignmentEditor();
@@ -2251,27 +2409,18 @@
   function localServers() {
     return assignments.render({data, boundary, available, exit: exitEditor, footer: editorFooter, currentReview: () => boundary?.serverReview,
       desc, line, button, copy, esc, paint, actions, managed, refresh, api,
-      userStartup: (title, body, current) => button(title, () => request({title, body, current, family: "maintenance"}))});
+      changeStartup: (title, body, current, verify, family) =>
+        button(title, () => request({title, body, current, verify, family, requireDirect: true}))});
   }
   function providerPanel(r) {
     const cloud = rowFor("cloud"),
       wsl = data.platform?.includes("WSL2");
     if (r.environment === "cloud") {
       const ref = r.providerReference;
-      const impact = roles.map((role) => sessionKey(rowFor(role)));
       const current = () =>
         available() &&
-        rowFor("cloud").providerReference === ref &&
-        same(
-          impact,
-          roles.map((role) => sessionKey(rowFor(role))),
-        );
+        rowFor("cloud").providerReference === ref;
       const fields = { environment: "cloud", reference: ref };
-      const note = desc(
-        "Active sessions stop. " +
-          workers(cloud.running ? cloud : rowFor("local")) +
-          ". Keep credentials and device codes in the private flow. Launch separately.",
-      );
       return (
         line("Provider", providerStateLabel(r.providerState)) +
         line("Model", r.model || "Check in Hermes Desktop") +
@@ -2283,25 +2432,26 @@
           ? providers.map((p) => line(p.profile, p.raw + " → " + p.selected + " · " + providerStateLabel(p.state))).join("") ||
             desc("No visible entries. Provider state remains unknown.")
           : "") +
-        privateServers(r, fields, note, current) +
-        actions(
-          managed("Check providers", "inspect-cloud"),
-          valid(ref) && available()
-            ? (r.onlineProviderSetup
-                ? managed("Sign in first", "cloud-provider-online", fields, {
-                    note,
+        privateServers(r) +
+        actions(managed("Check providers", "inspect-cloud", {}, {direct: true, requireDirect: true})) +
+        (valid(ref) && available()
+            ? desc("Active managed sessions stop. Enter credentials and device codes in the private terminal. Launch separately.") +
+              (r.onlineProviderSetup
+                ? desc("Sign-in opens Cloud network access for the setup terminal.") +
+                  managed("Sign in first", "cloud-provider-online", fields, {
+                    direct: true, requireDirect: true,
                     current: () => current() && rowFor("cloud").onlineProviderSetup,
                   })
-                : "") + managed("Fix Cloud settings offline", "cloud-provider", fields, { note, current })
-            : "",
-        )
+                : "") + desc("Fixing settings offline keeps the setup terminal off the network.") +
+              managed("Fix Cloud settings offline", "cloud-provider", fields, {direct: true, requireDirect: true, current})
+            : "")
       );
     }
     const help = wsl ? helperControls() + windowsHelp() : "";
     if (!serverListVerified()) {
       assignments.reset();
       return help + desc("Server information could not be verified. Check the protected service and rescan before assigning servers.") +
-        button("Rescan servers", refresh) + editorFooter('<button class="hc-btn hc-primary" disabled>Review assignments</button>');
+        button("Rescan servers", refresh) + editorFooter('<button class="hc-btn hc-primary" disabled>Save server assignments</button>');
     }
     return line("Model", r.model || "Choose in Hermes Desktop") + help + localServers();
   }
@@ -3753,7 +3903,7 @@
     const title = row ? `Retained folder · ${row.name}` : "Protected folder archives";
     const options = active.map((item) => `<option>${esc(item.name)}</option>`).join("");
     const menu = row
-      ? desc("This folder has no current agent. Choose an action to review.") +
+      ? desc("This folder has no current agent. Archiving saves and verifies a private ZIP before removing the folder.") +
         actions(
           button("Download ZIP", "download"),
           button("Archive and remove folder", "archive"),
@@ -3761,6 +3911,7 @@
         ) +
         (options
           ? `<label>Destination agent <select>${options}</select></label>` +
+            desc("Reassignment moves this folder under the selected agent. Existing folders stay separate.") +
             actions(button("Reassign to agent", "reassign"))
           : "")
       : desc(
@@ -3785,10 +3936,36 @@
         '<p role="alert"></p>' +
         actions(button("Cancel", "cancel", "autofocus"));
     };
-    let pending,
-      busy = false;
+    let pending, busy = false;
+    const prepared = new Map();
+    const examine = (name, action, target) => fileApi("folder", store, name, {body: JSON.stringify({action, target})});
+    const prepare = (action, target) => {
+      prepared.set(action, {target, review: examine(row.name, action, target).catch(error => ({error}))});
+    };
+    async function commit(name, request) {
+      await fileApi("folder", store, name, {body: JSON.stringify(request)});
+      dialog.close();
+      state.folders.clear();
+      state.expanded = new Set([""]);
+      state.active = "";
+      state.selected.clear();
+      state.retainedOnly = false;
+      filePreview = null;
+      void refreshFileStatus();
+      await loadFolder(store, "");
+      showFileNotice("Folder action completed." + (store === "library" ? " Local sees changes after publication." : ""));
+    }
     display(menu);
     explorer.append(dialog);
+    if (row) {
+      prepare("archive", "");
+      const destination = dialog.querySelector("select");
+      if (destination) {
+        const reviewDestination = () => prepare("reassign", destination.value);
+        reviewDestination();
+        destination.onchange = reviewDestination;
+      }
+    }
     dialog.addEventListener("close", () => dialog.remove());
     dialog.addEventListener("cancel", (event) => {
       if (busy) event.preventDefault();
@@ -3815,46 +3992,25 @@
           link.click();
           setTimeout(() => URL.revokeObjectURL(url), 10000);
         } else if (action === "confirm") {
-          if (pending.request.action === "delete" && dialog.querySelector("input").value !== pending.name)
-            throw Error("Type the folder name exactly to confirm deletion.");
-          await fileApi("folder", store, pending.name, { body: JSON.stringify(pending.request) });
-          dialog.close();
-          state.folders.clear();
-          state.expanded = new Set([""]);
-          state.active = "";
-          state.selected.clear();
-          state.retainedOnly = false;
-          filePreview = null;
-          void refreshFileStatus();
-          await loadFolder(store, "");
-          showFileNotice(
-            "Folder action completed." + (store === "library" ? " Local sees changes after publication." : ""),
-          );
+          await commit(pending.name, pending.request);
         } else {
           const name = row?.name || archive.name;
           const target = action === "reassign" ? dialog.querySelector("select").value : archive?.id || "";
-          const review = await fileApi("folder", store, name, { body: JSON.stringify({ action, target }) });
-          pending = { name, request: { action, target, approval: review.approval } };
-          const effect = {
-            reassign: `Move ${name} into ${target}/${name}/ without merging.`,
-            delete: `Permanently delete ${name} and all its contents. This cannot be undone.`,
-            restore: `Restore ${name}/ to its original store. Keep the archived ZIP.`,
-            archive: `Save and verify a private ZIP of ${name}, then remove the original folder from this store.`,
-          }[action];
+          const started = prepared.get(action);
+          if (action === "archive" || action === "reassign") requireMatch(started?.target === target);
+          const review = await (started?.review || examine(name, action, target));
+          if (review.error) throw review.error;
+          requireMatch(dialog.open && filesCurrent() && currentStore === store);
+          const request = {action, target, approval: review.approval};
+          if (action !== "delete") return await commit(name, request);
+          pending = {name, request};
           display(
-            desc(effect) +
-              desc(
-                (review.files === null ? "Archive: " : `${review.files} files · `) +
-                  review.bytes.toLocaleString() +
-                  " bytes",
-              ) +
+            desc(`Permanently delete ${name} and all its contents. This cannot be undone.`) +
+              desc(`${review.files} files · ${review.bytes.toLocaleString()} bytes`) +
               (store === "library" ? desc("The Local copy changes after publication.") : "") +
-              (action === "delete"
-                ? `<label>Type ${esc(name)} to confirm <input autocomplete="off"></label>`
-                : "") +
-              actions(button("Confirm " + (action === "reassign" ? "reassignment" : action), "confirm")),
+              actions(button("Confirm delete", "confirm")),
           );
-          dialog.querySelector("input, [data-folder=cancel]").focus();
+          dialog.querySelector("[data-folder=cancel]").focus();
         }
       } catch (error) {
         dialog.querySelector('[role="alert"]').textContent = guide(error.message);
@@ -4541,13 +4697,29 @@
       " " + ({ 1: "bytes", 1000: "KB", 1000000: "MB", 1000000000: "GB" })[scale];
   };
   const fullID = (id) => typeof id === "string" && /^[a-f0-9]{32}$/.test(id);
-  const zipWarning =
-    "This ZIP is unencrypted. Known credentials are excluded, but files and chats can still contain secrets.";
+  let recordingBackupReminder = false;
+  function showBackupKeyReminder() {
+    if (recordingBackupReminder || !data.backupKeyReminder || busy || document.hidden) return;
+    recordingBackupReminder = true;
+    if (!view.querySelector("#backup-key-reminder")) {
+      const reminder = document.createElement("p");
+      reminder.id = "backup-key-reminder";
+      reminder.className = "hc-info";
+      reminder.setAttribute("role", "status");
+      reminder.textContent = "Keep a copy of ~/.config/hermes-config-manager/backup-key.json separate from your backups. " +
+        "Losing this key makes the backups unrecoverable." + (data.platform?.includes("WSL2") ? " You can keep the key copy in Windows." : "");
+      view.querySelector("#outcome").after(reminder);
+    }
+    api("backup/key-reminded", {}).then(result => {
+      if (result.shown) data.backupKeyReminder = false;
+    }).catch(() => {}).finally(() => { recordingBackupReminder = false; });
+  }
+  const zipWarning = "This backup is encrypted. Keep the key file separate and use it to restore.";
   const restoreWarning =
     "Both homes, Cloud Library and Local Safe restore together, replacing any newer data there. The source ZIP and existing backups remain. Both gateways will stay stopped. Cloud may need fresh sign-in. An unverified provider choice can block launch.";
   const restoreDisclosure = restoreWarning + " Restore clears both Kanban dispatch lists. Review paused schedules before enabling them.";
   const verifyDisclosure = "Verify ZIP integrity. No files are replaced.";
-  const exportDisclosure = "Choose the full ZIP or only inactive hooks and plugins in the terminal. The protected original stays.";
+  const exportDisclosure = "Choose where to save the encrypted copy. The protected original stays.";
   const deletionDisclosure = deleteWarning + " Review secure-erasure needs and revoke credentials separately.";
   const scopes = {
     "delete-backup": [
@@ -4578,6 +4750,7 @@
     records: "Backup records",
     portable: "Portable backups",
     snapshot: "Snapshots",
+    maintenanceCopies: "Temporary maintenance copies",
     uninstall: "Uninstall archives",
     unknown: "Unrecognised files",
   };
@@ -4585,6 +4758,16 @@
     temporary: "Temporary copy" };
   const summary = (item) =>
     [backupKinds[item.kind] || "Backup", item.id?.slice(0, 8), when(item.created), bytes(item.size)].filter(Boolean).join(" · ");
+  function readableBackup(about) {
+    const detail = Object.entries(about.areas).map(([area, size]) => line(labels[area] || area, bytes(size))).join("");
+    return line("Created", when(about.created)) + line("Agent version", about.versions.agent || "Unknown") +
+      line("Desktop version", about.versions.desktop || "Unknown") +
+      roles.map(role => line(role === "cloud" ? "Cloud profiles" : "Local profiles", about.profiles[role].join(", "))).join("") +
+      detail + (about.signIns.length ? line("Sign in again", about.signIns.join(", ")) : "") +
+      "<details><summary>Details</summary>" + line("Linux owner", about.owner) + line("HCM version", about.versions.hcm || "Unknown") +
+      line("Excluded items", about.excluded) + line("Removed settings", about.dropped) +
+      line("On restore", about.returns.join(", ")) + "</details>";
+  }
   let scannedAt;
   function complete(s) {
     return (
@@ -4621,6 +4804,8 @@
     if (installed()) return available() && data.serviceVersion === "current";
     return removed() || recovery?.state === "absent" || (recovery?.state === "backups-only" && !recovery.choice);
   }
+  const deletionReady = () => storageReady() ||
+    storage?.detailState === "retained" && !recovery && (publicKeep() || keepContext() && data.retainedKeepHint);
 
   function backupEvidence() {
     if (boundary?.incident || statusStale() || !checked(boundary)) return null;
@@ -4643,50 +4828,59 @@
     if (local && !evidence) return desc(
       "Running state could not be verified. Use Check again in System status before backing up.");
     const impact = evidence?.impact || [];
-    const context = () => local ? same(evidence, backupEvidence()) : removed();
+    const reference = local ? evidence?.reference : recovery?.reference;
+    const context = () => local ? same(evidence, backupEvidence()) : removed() && recovery?.reference === reference;
+    const reviewed = valid(reference) && (!local || evidence.reviewed && completeImpact);
     const disclose = impact.map(row => line(row.role === "cloud" ? "Cloud Hermes" : "Local Hermes",
       row.paused ? "Paused" : !row.running ? "Stopped" : row.workers === null ? "Running · active workers unknown" :
         "Running · " + row.workers + " active Kanban tasks")).join("");
     return disclose + desc(protectedOriginal) + (local ? desc(stopCopy) : "") + desc(combinedCopy) +
-      actions((!local || valid(evidence.reference) && evidence.reviewed && completeImpact) ? managed(combinedLabel, combinedBackup,
-        local ? {reference: evidence.reference} : {}, {direct: true, stopImpact: impact, current: context,
-          note: disclose + desc(protectedOriginal) + desc(combinedCopy)}) : "",
-      managed("Create backup", "portable-create", {}, {
-        direct: !local || completeImpact, current: context,
-        note: disclose + desc(protectedOriginal) + (local ? desc(stopCopy) : "") + desc(zipWarning),
-      })) + (local && (!evidence.reviewed || !completeImpact)
-        ? desc("Check current worker activity or stop the running environment first to create and export a backup.") : "");
+      (reviewed ? actions(managed(combinedLabel, combinedBackup, {reference}, {direct: true, requireDirect: true, stopImpact: impact, current: context}),
+        managed("Create backup", "portable-create", {reference}, {direct: true, requireDirect: true, stopImpact: impact, current: context})) :
+        desc(local ? "Check current worker activity or stop the running environment before backing up." : "Open Review recovery before backing up kept data."));
   }
-  function copyAction(operation, item, resuming = false) {
+  function copyAction(operation, item, resuming = false, terminal = false) {
+    const freshRestore = operation === "portable-restore" && !resuming;
+    if (freshRestore && installed() && roles.some(role => rowFor(role)?.running)) return "";
     const id = item?.id,
       fields = id ? { backup: id } : {};
-    const source = item ? desc(summary(item)) + desc(storage?.backupLocation || "Protected backup") +
-      "<details><summary>Technical details</summary>" + line("Backup ID", item.id) +
-      (item.digest ? line("SHA-256", item.digest) : "") + "</details>" : "";
+    if (resuming) fields.reference = recovery?.reference;
+    const source = item ? desc(summary(item)) : "";
     const selected = storage,
       record = recovery;
-    const current = () => selected === storage && recovery === record && (resuming || storageReady());
+    const deleting = Object.hasOwn(scopes, operation);
+    const current = () => selected === storage && recovery === record && (resuming || (deleting ? deletionReady() : storageReady()));
     let title,
       note = source + desc(zipWarning),
       reuse = "",
       style = "";
-    if (Object.hasOwn(scopes, operation)) {
+    if (deleting) {
       const [label, loss] = scopes[operation];
+      if (!resuming) {
+        const references = selected?.deletionReferences?.[operation];
+        fields.reference = id ? references?.[id] : references;
+        if (!valid(fields.reference)) return "";
+      }
       title = label;
       style = "hc-danger";
       note =
         source +
         msg(loss, "note") +
-        desc(
-          "No automatic undo. External copies and independent software remain. This does not guarantee secure erasure or revoke credentials. Cancel and verify an independent export first if needed. Review exact losses and survivors in the terminal and select the named deletion action.",
-        );
+        (resuming ? line("Already deleted", record.completed) + (record.deletionIntent
+          ? line("Interrupted item", record.deletionIntent) +
+            line("Remaining", record.deletionRemaining === null ? "Item already gone" : bytes(record.deletionRemaining)) : "") :
+          (["delete-all", "delete-backups"].includes(operation) ? selected.backups.map(backup => line("Delete backup", summary(backup))).join("") : "") +
+          (["delete-all", "delete-retained"].includes(operation) && Object.keys(selected.privateArchives || {}).length
+            ? desc("Private folder archives may be your only copies.") : ""));
     } else if (operation === "portable-export") {
+      fields.reference = item?.digest;
+      if (!valid(fields.reference)) return "";
       title = "Export a copy";
       note += desc(
-        "Choose a new absolute destination privately. Existing files cannot be overwritten. In the terminal, choose the full portable ZIP or only inactive hooks and plugins for private examination outside Hermes. The original stays.",
+        "Choose a new destination in the terminal. Existing files cannot be overwritten. The protected original stays.",
       );
     } else if (operation === "portable-inspect") {
-      title = id ? "Verify" : "Verify external ZIP";
+      title = id ? "Verify" : terminal ? "Check a ZIP in the terminal" : "Verify external ZIP";
       note += desc("Check integrity only. This does not approve restore or test providers.");
     } else {
       const replace = !resuming && operation === "portable-restore" && (installed() || removed());
@@ -4694,32 +4888,64 @@
         operation === "portable-recover" ? "Recover portable operation" :
         replace ? "Replace current data from backup" : id ? "Restore" : "Restore from ZIP";
       if (replace && !id) note = desc("Source: external ZIP") + note;
-      reuse = desc(record?.state === "absent" ? "Review the official Agent and its local image in the terminal." :
+      reuse = desc(record?.state === "absent" ? "HCM checks the official Agent release before showing this review." :
         installed() ? "The installed Agent image must be available locally. Restore will not download an image." :
         retainedAgentReuse());
       note +=
         desc(restoreWarning) +
         reuse +
         desc(dispatch) +
-        desc("Choose an external path only in the private terminal. Review trust and replacement there.");
+        desc("Review the backup summary before restoring.");
       if (resuming)
         note += desc(
           "Preparation may need the same ZIP. Only cancel unswitched preparation where the private recovery permits.",
         );
     }
-    if (resuming)
+    if (resuming && !deleting)
       note += line("Completed", Array.isArray(record.completed) ? record.completed.join(", ") : record.phase);
-    const disclosure = resuming ? "" : Object.hasOwn(scopes, operation) ? desc(scopes[operation][1]) :
-      operation === "portable-restore" ? (id ? "" : desc("Choose the external ZIP privately in the terminal.")) + reuse : "";
-    return disclosure + managed(title, operation, fields, {
+    const temporary = ["delete-retained", "delete-all"].includes(operation) && storage?.temporaryCopies;
+    const resumeNote = resuming && operation === "portable-restore" ?
+      desc("Continue the interrupted restore using the same ZIP.") : resuming && operation === "portable-recover" ?
+        desc(["committed", "activating"].includes(record.phase) ? "Finish the recorded restore and verify the service." :
+          "Return to the previous data and verify the service.") : "";
+    const disclosure = resuming ? resumeNote : deleting ? desc(scopes[operation][1]) +
+      (temporary ? desc("Temporary maintenance copies will also be deleted.") : "") :
+      operation === "portable-restore" ? reuse : "";
+    const chooseBackup = !terminal && !id && ["portable-inspect", "portable-restore"].includes(operation);
+    const restoreIntoEmpty = freshRestore && !installed() && !removed();
+    const direct = !deleting && (operation !== "portable-restore" || resuming || restoreIntoEmpty && !chooseBackup);
+    const label = restoreIntoEmpty && chooseBackup ? "Choose ZIP to restore" : title;
+    return disclosure + managed(label, operation, fields, {
+      title,
       ...(resuming ? inspected(record, current) : { current }),
-      direct: !resuming, note,
-      confirm: Object.hasOwn(scopes, operation) ? "Review deletion in terminal" : undefined,
+      direct, requireDirect: direct,
+      savedZip: id && (freshRestore || operation === "portable-inspect") ? item : undefined,
+      chooseBackup, note, reviewDestination: freshRestore &&
+        (installed() ? "installed" : removed() || recovery?.state === "backups-only" ? "retained" : "clean"),
+      confirm: deleting ? resuming ? "Resume permanent deletion" : "Permanently delete" : undefined,
     }, style);
   }
+  function recoveryIssues(r) {
+    return (r.restoreIssues || []).map(issue => line(labels[issue.area] || issue.area,
+      (issue.file ? `${issue.kind}: ${issue.file}` : issue.missing ? `${issue.missing} missing` : "An item was added or changed") +
+      (issue.oldData ? " · Old data remains" : " · No old data remains"))).join("");
+  }
   function resumeStorage(r) {
-    if (["portable-restore", "portable-recover"].includes(r.resume)) return copyAction(r.resume, null, true);
+    if (["portable-restore", "portable-recover"].includes(r.resume)) {
+      if (!valid(r.reference)) return inspect();
+      const item = r.backup ? { id: r.backup, kind: "portable" } : null;
+      const cancel = r.cancelRestore ? desc("Cancel restore to restart the previous installation with its data.") +
+        managed("Cancel restore", "portable-recover", {reference: r.reference},
+          {...inspected(r), direct: true, requireDirect: true}) : "";
+      const issues = recoveryIssues(r);
+      const keep = r.keepRestored ? desc("Keep the restored files as shown and finish cleanup.") +
+        managed("Keep it as it is", "portable-recover", {reference: r.reference, choice: "keep"},
+          {...inspected(r), direct: true, requireDirect: true}) : "";
+      return issues + (issues ? keep + inspect() : copyAction(r.resume, item, true) + cancel);
+    }
     if (!Object.hasOwn(scopes, r.resume)) return "";
+    if (r.deletionIssue) return desc(r.deletionIssue);
+    if (!valid(r.reference)) return desc("Open Review recovery to verify the remaining data.");
     if (r.resume === "delete-backup")
       return fullID(r.selection) ? copyAction(r.resume, { id: r.selection }, true) : "";
     return r.selection === null ? copyAction(r.resume, null, true) : "";
@@ -4735,22 +4961,24 @@
       ["snapshot", "uninstall", "portable"].includes(item.kind);
     const verified = !overviewStale && !uncertain && fullID(item.id) &&
       (item.kind === "snapshot" || valid(item.digest));
-    const portable = eligible && verified && item.kind === "portable" && item.compatible;
+    const portable = eligible && verified && item.kind === "portable" && item.summary?.id === item.id;
+    const canUnlock = portable && (item.compatible || item.verification === "unchecked-key");
     const deletable =
-      eligible &&
-      s.actions.includes("delete-backup") &&
+      complete(s) && deletionReady() && s.actions.includes("delete-backup") && valid(s.deletionReferences?.["delete-backup"]?.[item.id]) &&
       item.id !== recovery?.archive &&
-      (s.detailState !== "retained" || removed());
-    const exportable = portable && s.actions.includes("portable-export");
+      fullID(item.id);
+    const exportable = portable && item.compatible && s.actions.includes("portable-export");
     const html =
       `<article><h3>${esc(summary(item))}</h3>` +
+      (item.summary ? readableBackup(item.summary) : item.kind === "portable" ? desc("Summary unavailable. Check storage before restoring.") : "") +
       line(
         "Compatibility",
         item.compatible === true ? "Compatible" : item.compatible === false ? "Incompatible" : "Unknown",
       ) +
       line(
         "Integrity",
-        item.verification === "unchecked" ? "Contents unchecked. Restore the recorded Agent image in Docker, then check storage again." :
+        item.verification === "unchecked-key" ? "Contents unchecked. The backup key is unavailable." :
+          item.verification === "unchecked" ? "Contents unchecked. Restore the recorded Agent image in Docker, then check storage again." :
           verified ? (scannedAt ? "Verified by storage check at " + scannedAt : "Contents verified by the storage check.") :
           "Verification unavailable. Check storage.",
       ) +
@@ -4759,9 +4987,9 @@
         return line("Private snapshot · " + role + " dispatch", profileList(names) ? names.join(", ") || "Off" : "Unverified");
       }).join("") : "") +
       actions(
-        portable && s.actions.includes("portable-inspect") ? copyAction("portable-inspect", item) : "",
+        canUnlock && s.actions.includes("portable-inspect") ? copyAction("portable-inspect", item) : "",
         exportable ? copyAction("portable-export", item) : "",
-        portable ? copyAction("portable-restore", item) : "",
+        canUnlock ? copyAction("portable-restore", item) : "",
         deletable ? copyAction("delete-backup", item) : "",
       ) +
       "</article>";
@@ -4804,6 +5032,8 @@
               line(labels[key] || key, bytes(value)) + (s.locations?.[key] ? small(s.locations[key]) : ""),
           )
           .join("") +
+        (s.temporaryCopies ? line("Temporary maintenance copies", s.temporaryCopies) : "") +
+        (s.unrecognizedCopies ? desc("Unrecognised maintenance copies kept · " + s.unrecognizedCopies) : "") +
         line("Shared · counted once", bytes(s.sharedBytes)) +
         Object.entries(s.privateArchives || {})
           .map(
@@ -4823,23 +5053,26 @@
             ))
       : desc("No current estimate. Check storage to measure data and verify saved copies.");
     const allowed = complete(s) && storageReady();
-    const bulk = allowed
+    const bulk = complete(s) && deletionReady()
       ? ["delete-backups", "delete-retained", "delete-all"]
-          .filter(
-            (op) =>
-              s.actions.includes(op) && (op === "delete-backups" || (s.detailState === "retained" && removed())),
-          )
+          .filter(op => s.actions.includes(op) && valid(s.deletionReferences?.[op]))
           .map((op) => "<div>" + copyAction(op) + "</div>")
           .join("")
       : "";
     const rows = s?.backups?.map(item => backupRow(item, s)) || [];
+    const running = installed() && roles.map(role => rowFor(role)).find(row => row?.running);
+    const closeForRestore = running ? desc("Close Hermes before replacing its data.") +
+      (canStop(running) ? button("Review closing Hermes", () => session(running, "Stop", { forRestore: true }), "stop") : "") : "";
+    const readable = (data.backupSummaries || []).filter(about => !s?.backups?.some(item => item.id === about.id)).map(about =>
+      "<article><h3>Saved backup</h3>" + readableBackup(about) + "</article>").join("");
     const cache = data.desktopCache;
     const images = (s?.agentImages || []).map(image => line("Docker image · " + image.use,
       image.status === "verified" ? bytes(image.logicalBytes) + " logical · reclaimable unknown" : image.status)).join("");
     const packages = images + (cache ? line("Stored Desktop packages", cache.count == null ? "Unverified" :
       cache.count + " · " + bytes(cache.bytes)) : "") +
-      (cache?.unused && !data.managedUpdatePending && (!recovery || recovery.state !== "maintenance") ?
-        button("Review unused Desktop packages", reviewDesktopCleanup, "remove") : "");
+      (cache?.unused && valid(cache.reference) && !data.managedUpdatePending && (!recovery || recovery.state !== "maintenance") ?
+        desc(cache.unused + " unused Desktop " + (cache.unused === 1 ? "package" : "packages") + " · " + bytes(cache.unusedBytes)) +
+        button("Remove unused Desktop packages", () => removeDesktopPackages(cache), "remove") : "");
     return (
       '<h1 class="storage-title">Storage &amp; Backups</h1>' +
       card('<div class="usage"><h2>Storage usage</h2>' + usage + controls + "</div>") +
@@ -4853,15 +5086,16 @@
             : "") +
           (storageReady()
             ? (allowed && s.actions.includes("portable-create") ? backupActions() : "") +
-              desc(verifyDisclosure) + desc(restoreDisclosure) +
+              desc(verifyDisclosure) + desc(restoreDisclosure) + closeForRestore +
               (rows.some(row => row.exportable) ? desc(exportDisclosure) : "") +
-              actions(copyAction("portable-inspect"), copyAction("portable-restore"))
+              actions(copyAction("portable-inspect"), copyAction("portable-restore")) +
+              `<details><summary>File chooser unavailable</summary>${copyAction("portable-inspect", null, false, true)}</details>`
             : desc(
                 boundary?.incident ? "Use Managed Hermes → Review incident before backing up." :
                   "Finish cleanup or review service compatibility under Managed Hermes.",
               )) +
           (rows.some(row => row.deletable) ? desc(deletionDisclosure) : "") +
-          (rows.map(row => row.html).join("") ||
+          (rows.map(row => row.html).join("") + readable ||
             desc(allowed ? "No saved copies found." : "Inventory unverified.")),
       ) +
       (bulk
@@ -4869,13 +5103,15 @@
         : "")
     );
   }
-  async function reviewDesktopCleanup() {
-    const plan = await api("desktop/cleanup/plan", {});
-    const files = plan.entries.map(item => item.digest.slice(0, 16) + " · " + bytes(item.bytes)).join("\n");
-    if (!window.confirm("Remove these unused managed Desktop packages?\n\n" + files)) return;
+  async function removeDesktopPackages(cache) {
+    const plan = await api("desktop/cleanup/plan", {reference: cache.reference});
+    requireMatch(plan.code && plan.count === cache.unused && plan.bytes === cache.unusedBytes &&
+      data.desktopCache?.reference === cache.reference);
     const outcome = await api("desktop/cleanup/apply", { code: plan.code });
     await core();
-    notice("Removed " + outcome.removed.length + " package(s). " + outcome.kept.length + " kept. Review again before retrying.");
+    const removed = outcome.removed.length;
+    notice("Removed " + removed + (removed === 1 ? " package." : " packages.") +
+      (outcome.kept.length ? " Kept " + outcome.kept.length + ". Review the unused packages again before retrying." : ""));
   }
   function storageResult(entry, p) {
     const op = entry.body.operation,

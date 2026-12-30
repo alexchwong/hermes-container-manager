@@ -12,11 +12,14 @@ import time
 from hcm import privilege
 
 
+EFFECT = "Check administrator access for the reviewed action."
+
+
 def examine(binary, expect):
     privilege.SUDO = f"/usr/bin/{binary}"
     id_command = ["/usr/bin/id", "-u"]
     try:
-        privilege.verify_policy({"actions": [id_command, ["/usr/bin/true"]]})
+        privilege.verify_policy({"actions": [id_command, ["/usr/bin/true"]], "effect": EFFECT})
         assert expect == "password", "An unqualified fixture policy passed."
         result = privilege.invoke([privilege.SUDO, "-n", "--", *id_command], capture=True)
         assert (result.returncode, result.stdout.strip()) == (0, "0")
@@ -30,8 +33,8 @@ def examine(binary, expect):
             "passwordless": "Passwordless or unknown",
             "mixed": "for a planned command",
             "denied": "outside the supported password-required policy",
-            "unknown": ("Passwordless or unknown" if binary == "sudo-rs"
-                        else "outside the supported password-required policy"),
+            "unknown": "outside the supported password-required policy",
+            "unsupported": "This sudo version is unsupported",
         }
         assert expect in messages and messages[expect] in str(error), str(error)
     finally:
@@ -65,10 +68,15 @@ def main():
             if not data:
                 break
             transcript.extend(data)
-            count = len(re.findall(rb"Password:|password for [a-z_][a-z0-9_-]*:", transcript))
+            found = list(re.finditer(rb"Password:|password for [a-z_][a-z0-9_-]*:", transcript))
+            count = len(found)
             if count > prompts:
+                previous = transcript[:found[-1].start()]
+                assert previous.endswith((EFFECT.encode() + b"\r\n[sudo] ", EFFECT.encode() + b"] ")), (
+                    "The sudo prompt did not identify the reviewed action.")
                 prompts = count
-                os.write(terminal, password + b"\n")
+                entered = b"incorrect fixture password" if expect == "password" and prompts == 1 else password
+                os.write(terminal, entered + b"\n")
         else:
             os.kill(pid, signal.SIGKILL)
             detail = transcript.replace(password, b"[redacted]").decode(errors="replace")
@@ -77,7 +85,7 @@ def main():
         os.close(terminal)
         _, status = os.waitpid(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 0, transcript.replace(password, b"[redacted]").decode(errors="replace")
-    expected_prompts = int(expect in {"password", "denied"} or (expect == "unknown" and binary == "sudo"))
+    expected_prompts = 2 if expect == "password" else int(expect == "denied" or (expect == "unknown" and binary == "sudo"))
     assert prompts == expected_prompts, f"Unexpected prompts for {expect}: {prompts}."
     print(f"PASS: real {binary} {expect} fixture")
 

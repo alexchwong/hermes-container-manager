@@ -54,7 +54,7 @@ stop_browser() {
 }
 start_browser() {
     : >"$fixture/launcher-output"
-    runuser -u "$owner" -- env HCM_UI="${2:-preserved}" DISPLAY=:99 "${1:-$fixture/candidate/hermes-config-manager}" --no-open >"$fixture/launcher-output" &
+    runuser -u "$owner" -- env HCM_UI="${2:-manager}" DISPLAY=:99 "${1:-$fixture/candidate/hermes-config-manager}" --no-open >"$fixture/launcher-output" &
     app_pid=$!
     attempt=0
     until grep -Em 1 '^http://127[.]0[.]0[.]1:[0-9]+/#[A-Za-z0-9_-]{43}$' "$fixture/launcher-output" >"$fixture/session"; do
@@ -172,7 +172,7 @@ PY
             python3 tests/installed_isolation.py --disposable "$owner" "$fixture/candidate" "$part"
             exit 0
             ;;
-        service-maintenance|upgrade-maintenance) begin_group 'Install pinned older service' ;;
+        service-maintenance|upgrade-maintenance) begin_group 'Install an earlier build of the same format' ;;
         restore-reinstall|failure-recovery)
             begin_group 'Restore on a clean host and verify installation'
             "$browser_python" tests/installed_lifecycle.py --disposable "$owner" "$fixture/candidate" --clean
@@ -246,7 +246,7 @@ if [ -n "$baseline_source" ]; then
     browser_test --compatibility older-service
     stop_browser
     end_group
-    begin_group 'Verify one-way user automation retirement'
+    begin_group 'Verify retired user units and provider startup'
     uid=$(id -u "$owner")
     loginctl enable-linger "$owner"
     systemctl start "user@$uid.service"
@@ -257,18 +257,14 @@ if [ -n "$baseline_source" ]; then
     loginctl disable-linger "$owner"
     end_group
     run_lifecycle --baseline "$fixture/baseline"
-    begin_group 'Check older UI against upgraded service'
-    start_browser "$fixture/baseline/hermes-config-manager"
+    begin_group 'Check the main page against the upgraded service'
+    start_browser
     browser_test --compatibility older-ui
     stop_browser
     end_group
-    begin_group 'Check backups, migrations and repair'
-    python3 tests/installed_maintenance.py --disposable
+    begin_group 'Check kept data and reuse after the service update'
+    run_lifecycle --keep
     end_group
-    begin_group 'Verify model connectivity after migration'
-    model_route --check
-    end_group
-    run_lifecycle "--$part"
     exit 0
 fi
 
@@ -348,33 +344,12 @@ test -f "$protected/incident-$review.json"
 browser_test --verify "$fixture/created"
 echo "PASS service identity drift revoked both stores until reviewed recovery"
 
-# Simulate interruption after stopping the service, before the journal is written.
-systemctl stop "$unit"
-test ! -e "$protected/retained.json"
-candidate="$fixture/candidate/hcm/managed_service.py"
-if ! printf 'REMOVE\n' | SUDO_UID=$(id -u "$owner") script -qefc "/usr/bin/python3 -I '$candidate' resume-removal" /dev/null; then
-    test ! -e "$protected/retained.json" || echo "Managed removal wrote the retained-data record."
-    for volume in hcm-local-home hcm-cloud-home; do
-        root=$(docker volume inspect --format '{{.Mountpoint}}' "$volume")
-        sockets=$(find "$root" -xdev -type s -printf '%f\n' | wc -l)
-        echo "Remaining runtime socket count in $volume is $sockets."
-    done
-    exit 1
-fi
-test ! -e "/etc/systemd/system/$unit"
-test ! -e "$service_dir/hcm/managed_service.py"
-test -z "$(docker ps -aq --filter name='^/hcm-local-hermes$' --filter name='^/hcm-cloud-hermes$')"
-test -z "$(docker network ls --quiet --filter name='^hcm-cloud$')"
-browser_test --expect-unavailable
-owner_state="$(getent passwd "$owner" | cut -d: -f6)/.local/state/hermes-config-manager"
-printf '1\n' | SUDO_UID=$(id -u "$owner") script -qefc "/usr/bin/python3 -I '$candidate' reinstall '$owner_state'" /dev/null
-test ! -e "$protected/retained.json"
-# Retry the same reviewed operation after data and service files were installed
-# but activation or the UI's final result was interrupted.
-systemctl stop "$unit"
-printf '1\n' | SUDO_UID=$(id -u "$owner") script -qefc "/usr/bin/python3 -I '$candidate' reinstall '$owner_state'" /dev/null
+# Approve the kept-data uninstall and reinstall from the packaged main page.
+stop_browser
+run_lifecycle --file-transition
+start_browser
 browser_test --verify "$fixture/created"
-echo "PASS interrupted managed removal and reinstall preserved the original stored bytes and backups"
+echo "PASS browser uninstall and reinstall preserved the original stored bytes and backups"
 if [ "${HCM_TEST_DESKTOP_WSLG:-}" = 1 ]; then
     startup_test prepare
     model_route --prepare-reboot

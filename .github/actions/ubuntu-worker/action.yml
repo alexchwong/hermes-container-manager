@@ -6,9 +6,6 @@ runs:
     - id: trace
       shell: bash -e {0}
       run: ./tests/qualify-vendor-installer.sh
-    - id: mounts
-      shell: bash -e {0}
-      run: PYTHONPATH=. python3 tests/workspace_mounts.py
     - id: worker
       shell: bash -e {0}
       run: ./tests/run-contained-kanban.sh
@@ -18,6 +15,5 @@ runs:
       env:
         RESULTS: >-
           {"trace":"${{ steps.trace.conclusion }}",
-          "mounts":"${{ steps.mounts.conclusion }}",
           "worker":"${{ steps.worker.conclusion }}"}
       run: printf 'HCM_INNER_STEPS=%s\n' "$RESULTS" >> "$GITHUB_ENV"

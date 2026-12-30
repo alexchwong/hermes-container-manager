@@ -16,7 +16,8 @@ CONFIGS = ("application/vnd.oci.image.config.v1+json", "application/vnd.docker.c
 LIMIT = 1024 * 1024
 UNAVAILABLE = "The official stable Hermes Agent image could not be verified. Check registry and release access, then try again."
 CHANGED = "The official Agent release changed. Check releases and review the current candidate again."
-VERSION = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}")
+SUPPORTED_VERSION = re.compile(r"[1-9][0-9]{0,8}\.[0-9]{1,9}\.[0-9]{1,9}")
+VERSION_REQUIRED = "Managed Hermes requires an official release at version 1.0.0 or later."
 
 
 class ReleaseUnavailable(ValueError):
@@ -30,7 +31,7 @@ class ReleaseChanged(ValueError):
 def identity(value):
     if (not isinstance(value, dict) or set(value) != {"version", "commit", "releaseId", "tagObject", "tag",
                                                        "platform", "indexDigest", "image", "configDigest"}
-            or not isinstance(value["version"], str) or not VERSION.fullmatch(value["version"])
+            or not isinstance(value["version"], str) or not SUPPORTED_VERSION.fullmatch(value["version"])
             or not git_sha(value["commit"]) or not git_sha(value["tagObject"])
             or type(value["releaseId"]) is not int or value["releaseId"] <= 0
             or not isinstance(value["tag"], str)
@@ -120,7 +121,7 @@ def _discover():
     release = github("/releases/latest")
     tag_name = release.get("tag_name")
     version = tag_name[1:] if isinstance(tag_name, str) and tag_name.startswith("v") else ""
-    if (not platform_name or not VERSION.fullmatch(version) or release.get("draft") is not False
+    if (not platform_name or not SUPPORTED_VERSION.fullmatch(version) or release.get("draft") is not False
             or release.get("prerelease") is not False or type(release.get("id")) is not int):
         raise ValueError(UNAVAILABLE)
     arch = platform_name.split("/")[1]

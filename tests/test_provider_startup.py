@@ -329,13 +329,13 @@ class SystemStartup(unittest.TestCase):
         from hcm import privilege
         name = "llama-server.service"
         row = dict(unit=name, program="/usr/bin/llama-server", enabled=False, reference="b"*64,
-                   mode="single", port=8080)
+                   mode="single", port=8080, product="llama.cpp")
         with patch.object(privilege, "system_startup_status", return_value=row):
             plan = privilege.managed_plan(self.root, "nonce", "system-startup", row["reference"],
                                           assignments={name: True})
             self.assertEqual(plan, privilege.current_plan(self.root, plan))
             self.assertIn("occupies memory", plan["warnings"][-1])
-            self.assertIn(name, plan["target"])
+            self.assertEqual(plan["target"], "Ubuntu llama.cpp on port 8080")
             row["reference"] = "c"*64
             with self.assertRaises(ValueError):
                 privilege.current_plan(self.root, plan)

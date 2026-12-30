@@ -61,6 +61,9 @@ class AgentReleaseTest(unittest.TestCase):
                 image="docker.io/nousresearch/hermes-agent@" + self.child_digest, configDigest=self.config))
 
     def test_invalid_release_or_receipt_never_reaches_registry(self):
+        with patch.dict(self.release, tag_name="v0.9.99"), self.assertRaises(agent.ReleaseUnavailable):
+            agent.discover()
+        self.request.assert_not_called()
         for changes in (dict(releaseId=41), dict(commit="f" * 40), dict(claimTag="latest")):
             with self.subTest(changes=changes), patch.dict(self.receipt, changes), self.assertRaisesRegex(ValueError, "could not be verified"):
                 agent.discover()

@@ -53,30 +53,25 @@ def check_unavailable(address, status=503):
 
 def exercise_compatibility(page, address, *, older_service):
     page.goto(address)
-    page.get_by_role("button", name="File Browser", exact=True).click()
+    page.get_by_role("button", name="File System", exact=True).click()
     for label, store in (("Local Safe", "safe"),):
         page.get_by_role("button", name=label, exact=True).click()
         original = f"hcm-mixed-{store}.md"
         content = f"# Original {label} bytes\n"
-        name = original if older_service else f"hcm-mixed-legacy-ui-{store}.md"
+        name = original if older_service else f"hcm-mixed-current-service-{store}.md"
         upload = page.locator('input[name="hcmFile"]')
         upload.set_input_files({"name": name, "mimeType": "text/markdown", "buffer": content.encode()})
         with page.expect_response(lambda response: "/api/files/upload?" in response.url) as result:
             page.get_by_role("button", name="Confirm upload", exact=True).click()
         assert result.value.ok, result.value.status
-        if older_service:
-            page.get_by_role("button", name="Close", exact=True).click()
-            page.get_by_role("treeitem", name=original, exact=True).click()
-            expect(page.get_by_role("button", name="Move to…", exact=True)).to_be_disabled()
-            expect(page.get_by_role("button", name="Go to Managed Hermes", exact=True)).to_be_visible()
-        else:
-            page.get_by_role("button", name=f"Preview {original}", exact=True).click()
+        page.get_by_role("button", name="Close", exact=True).click()
+        page.get_by_role("treeitem", name=original, exact=True).click()
         expect(page.get_by_role("heading", name=f"Original {label} bytes", exact=True)).to_be_visible()
         with page.expect_download() as result:
             page.get_by_role("button", name=f"Download {original}", exact=True).click()
         assert Path(result.value.path()).read_bytes() == content.encode()
     print("PASS unchanged preview, reviewed upload and download in Local Safe with " +
-          ("older protected service" if older_service else "older HCM UI"))
+          ("earlier same-format service" if older_service else "updated same-format service"))
 
 
 def exercise(page, address, stored_name=None):
@@ -94,7 +89,7 @@ def exercise(page, address, stored_name=None):
     )
 
     page.goto(address)
-    page.get_by_role("button", name="File Browser", exact=True).click()
+    page.get_by_role("button", name="File System", exact=True).click()
     upload = page.locator('input[name="hcmFile"]')
     download = page.get_by_role("button", name=f"Download {name}", exact=True)
     preview = page.get_by_role("treeitem", name=name, exact=True)
@@ -178,7 +173,7 @@ def exercise(page, address, stored_name=None):
         confirm()
         saved("Uploads/Nested/" + deep_drop, b"dropped")
         page.reload()
-        page.get_by_role("button", name="File Browser", exact=True).click()
+        page.get_by_role("button", name="File System", exact=True).click()
         page.get_by_role("button", name=label, exact=True).click()
         print(f"PASS {label} root and nested uploads through installed service", flush=True)
 
@@ -231,9 +226,9 @@ def exercise(page, address, stored_name=None):
     expect(page.locator(".hc-explorer-info")).to_contain_text("Cloud Library is read-only", timeout=30000)
     expect(upload).to_have_count(0)
     if stored_name:
-        print("PASS installed File Browser: stored bytes in both stores survived maintenance")
+        print("PASS installed File System: stored bytes in both stores survived maintenance")
     else:
-        print("PASS installed File Browser: auth, preview, download, upload, interruption and replacement in both stores")
+        print("PASS installed File System: auth, preview, download, upload, interruption and replacement in both stores")
     return name
 
 
@@ -242,7 +237,7 @@ def move_selection(page, address):
     page.goto(address)
     button = lambda name: page.get_by_role("button", name=name, exact=True)
     item = lambda name: page.get_by_role("treeitem", name=name, exact=True)
-    button("File Browser").click()
+    button("File System").click()
     button("Local Safe").click()
     # Root folders also show their assignment badge, so match the path.
     page.locator('[role="treeitem"][data-path="hcm-pause-queue-source"]').click()

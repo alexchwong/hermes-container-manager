@@ -13,7 +13,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 from zipfile import ZipFile
 
-from hcm.managed_files import CHUNK_SIZE, stream, FileBroker, FileClient, TOKEN_FILE
+from hcm.managed_files import CHUNK_SIZE, stream, FileBroker, FileClient, FileHandler, FileServiceUnavailable, TOKEN_FILE
 from hcm.publication import signature
 from hcm.server import LocalServer
 from hcm.store_files import CloudImports, DIRECTORY, StoreFiles, directory_identity
@@ -273,8 +273,8 @@ class ManagedFilesTest(unittest.TestCase):
         key = fixture.server.workspace.state / TOKEN_FILE
         original = key.read_text()
         key.write_text(secrets.token_urlsafe(32))
-        with client.request("GET", "/list?store=safe&path=", fixture.server.token) as reply:
-            self.assertEqual(reply.status, 403)
+        with self.assertRaises(FileServiceUnavailable), client.request("GET", "/list?store=safe&path=", fixture.server.token):
+            self.fail("An unauthenticated client reached the file request.")
         key.write_text(original)
         note = fixture.directory / "safe/note.md"
         note.write_text("old")
@@ -287,6 +287,22 @@ class ManagedFilesTest(unittest.TestCase):
                                  **{"X-HCM-Upload-Approval": ticket["approval"]})[0], 409)
         self.assertEqual(note.read_text(), "intervening write")
         self.assertEqual(list((fixture.directory / "safe-stage").iterdir()), [])
+
+    def test_older_file_service_is_refused_before_the_first_file_operation(self):
+        original = FileHandler.reply
+        called = []
+
+        def older(handler, status, value, **options):
+            called.append(handler.path)
+            if handler.path.startswith("/format?"):
+                return original(handler, 409, {"error": "Unknown route"})
+            return original(handler, status, value, **options)
+
+        with patch.object(FileHandler, "reply", older):
+            status, report, _ = self.fixture.request("GET", "list", "safe")
+        self.assertEqual(status, 409)
+        self.assertEqual(report["installationFormat"], "older")
+        self.assertEqual(set(called), {"/format?store=safe&path="})
 
     def test_download_binds_bytes_to_the_open_file(self):
         path = self.fixture.directory / "safe" / "table.csv"

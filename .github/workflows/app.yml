@@ -38,8 +38,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: node --check hcm/app.js
-      - run: node --check hcm/assignments.js
+      - run: node --check hcm/manager_assignments.js
         if: ${{ !cancelled() }}
       - run: node --check hcm/manager.js
         if: ${{ !cancelled() }}

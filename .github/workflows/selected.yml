@@ -163,30 +163,6 @@ jobs:
       - *diagnostics
       - *evidence
 
-  ssh-activation:
-    if: contains(fromJSON(inputs.request).jobs, 'ssh-activation')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - id: current
-        run: python .github/selection.py --check-head
-      - run: ./tests/ssh-ubuntu.sh
-      - *diagnostics
-      - *evidence
-
-  legacy-gateway-removal:
-    if: contains(fromJSON(inputs.request).jobs, 'legacy-gateway-removal')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v4
-      - id: current
-        run: python .github/selection.py --check-head
-      - run: ./tests/slice4-maintenance.sh
-      - *diagnostics
-      - *evidence
-
   ubuntu-installers:
     if: contains(fromJSON(inputs.request).jobs, 'ubuntu-installers')
     runs-on: ubuntu-24.04

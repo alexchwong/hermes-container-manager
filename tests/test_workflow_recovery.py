@@ -21,13 +21,14 @@ class RecoveryTest(unittest.TestCase):
 
     def test_working_files(self):
         paths = ['project/config.json', 'scripts/build.py', 'skills/readme', 'hooks/post', 'auth.json']
-        with patch.object(runtime, 'private_path_batch', return_value=[False]*len(paths)):
-            for store in ('library', 'safe'):
-                result = backup.portable_policy(store, paths)
-                self.assertEqual(list(result.values()), ['warn'] * 4 + ['exclude'])
-            for home in backup.HOMES:
-                result = backup.portable_policy(home, paths)
-                self.assertEqual(list(result.values()), ['warn'] * 3 + ['hold', 'exclude'])
+        def classify(batch):
+            return [False] * len(batch)
+        for store in ('library', 'safe'):
+            result = backup.portable_policy(store, paths, classify=classify)
+            self.assertEqual(list(result.values()), ['warn'] * 4 + ['exclude'])
+        for home in backup.HOMES:
+            result = backup.portable_policy(home, paths, classify=classify)
+            self.assertEqual(list(result.values()), ['warn'] * 3 + ['hold', 'exclude'])
 
     def test_usage_counter_only(self):
         def proof(count, token):

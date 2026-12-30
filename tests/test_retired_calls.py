@@ -10,19 +10,16 @@ import unittest
 import hcm
 
 import test_server
-from hcm import dispatch, hermes_assets, maintenance, privilege, profile_management, server, services
+from hcm import dispatch, hermes_assets, maintenance, privilege, server, services
 
 # Former module lookups. None of these whole functions had retained import aliases.
 WHOLE = {
     "services": "cleanup_desktop_tools gateway_config launch_desktop publish_gateway_unit "
                 "replacement_gateway_unit restore_gateway_backup save_gateway_backup verify_gateway_listener",
     "dispatch": "edit_list service_action verify_effective list_from configuration",
-    "access": "preview run",
-    "folders": "preview apply",
     "privacy": "read_env profiles credential_plan run checks",
     "confinement": "inventory",
     "agents": "cloud_credential_sources sandbox_image_id",
-    "profile_management": "pause_default_gateway",
     "maintenance": "hermes_version recorded_docker_profiles refresh_docker_images update_hermes",
     "vendor": "install install_prepared installer_plan local_upgrade_plan plan prepared_installer "
               "run_upgrade_terminal upgrade upgrade_plan",
@@ -72,11 +69,10 @@ def guarded(test, session, *, control=False):
             branch(services, "preview", lambda home, kind: kind in ("engine", "desktop"))
             branch(maintenance, "preview", lambda home, state, data:
                    data.get("action") in ("image", "hermes-update", "hermes-replace"))
-            branch(profile_management, "preview", lambda home, state, action, data: action == "delete")
             branch(hermes_assets, "preview", lambda home, state, data: data.get("action") == "hermes-replace")
             for module in (privilege, server):
-                branch(module, "legacy_gateway_plan",
-                       lambda state, nonce, unit_name=None, remove_only=False: remove_only is not True)
+                bindings.enter_context(patch.object(module, "legacy_gateway_plan",
+                    trap(module.__name__ + ".legacy_gateway_plan"), create=True))
         try:
             yield
         finally:

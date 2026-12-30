@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -69,7 +70,7 @@ class AgentSwitchTest(unittest.TestCase):
               patch.object(service, "quiesce") as stop,
               patch.object(service, "held_controls", return_value=None),
               patch.object(service, "verify_private_backup"),
-              patch.object(service, "choose_private", return_value=True),
+              patch("builtins.input", side_effect=AssertionError("Unexpected terminal approval")),
               patch.object(managed_backup, "tree_bytes", return_value=0),
               patch.object(managed_backup, "require_space") as space,
               patch.object(managed_runtime.ManagedDocker, "image", side_effect=managed_runtime.ImageMissing("missing predecessor"))):
@@ -214,9 +215,9 @@ class AgentSwitchTest(unittest.TestCase):
                     self.assertTrue(all(call.args[:2] == ("container", "ls") for call in engine.call_args_list))
 
     def test_current_portable_source_must_name_an_approved_repository(self):
-        reference = managed_runtime.IMAGE.split("@")[0] + "@sha256:" + "f"*64
+        reference = "docker.io/nousresearch/hermes-agent@sha256:" + "f" * 64
         header = managed_backup.portable_header(reference)
-        self.assertEqual(header, {"kind": "hcm-portable", "format": 3, "layout": 1, "runtime": reference})
+        self.assertEqual(header, {"kind": "hcm-portable", "format": 4, "layout": 1, "runtime": reference})
         with self.assertRaises(ValueError):
             managed_runtime.portable_header({**header, "runtime": "docker.io/other/image@sha256:" + "f"*64})
 
@@ -230,7 +231,8 @@ class CombinedBackupTest(unittest.TestCase):
         self.output = io.TextIOWrapper(io.BytesIO())
         self.addCleanup(self.output.close)
         self.events = []
-        self.record = {"id": "a" * 32, "name": "portable.zip", "size": 3, "digest": "b" * 64}
+        self.record = {"id": "a" * 32, "name": "portable.zip", "size": 3, "digest": "b" * 64, "summary": {}}
+        self.key = managed_backup.backup_envelope.ensure_key(self.root)
         self.review = {"reference": "c" * 64, "running": ["cloud"]}
         self.observed = {role: {"State": {"Running": role == "cloud", "Paused": False}}
                          for role in managed_runtime.ROLES}
@@ -244,7 +246,8 @@ class CombinedBackupTest(unittest.TestCase):
         stack = self.enterContext(ExitStack())
         for name, replacement in dict(STATE=self.root, RETAINED=self.marker, UNIT_PATH=self.unit).items():
             stack.enter_context(patch.object(managed_service, name, replacement))
-        self.review_private = stack.enter_context(patch.object(managed_service, "review_portable", return_value=True))
+        self.quiet = stack.enter_context(patch.object(managed_service, "quiet_volumes"))
+        self.retained_record = {"mode": "keep", "phase": "kept"}
         self.verify_kept = stack.enter_context(patch.object(managed_service, "verify_kept"))
         self.session = stack.enter_context(patch.object(managed_service, "assignment_session", side_effect=lambda *_: self.active))
         self.start = stack.enter_context(patch.object(managed_service, "start_after_review", side_effect=lambda: self.events.append("start")))
@@ -252,6 +255,7 @@ class CombinedBackupTest(unittest.TestCase):
         self.real_create, self.real_checked = managed_backup.create_portable, managed_backup.checked_portable
         self.create = stack.enter_context(patch.object(managed_backup, "create_portable", side_effect=self.create_backup))
         self.checked = stack.enter_context(patch.object(managed_backup, "checked_portable", side_effect=self.checked_archive))
+        stack.enter_context(patch.object(managed_backup, "owner_backup_key", return_value=self.key))
         stack.enter_context(patch("sys.stdout", self.output))
         stack.enter_context(patch.object(managed_runtime, "verify_daemon", return_value=self.root))
         stack.enter_context(patch.object(managed_guard, "Guard", return_value=guard))
@@ -260,28 +264,30 @@ class CombinedBackupTest(unittest.TestCase):
                 state_lock=dict(side_effect=nullcontext), owner_runtime=dict(return_value=({"owner": 1000}, runtime)),
                 pending_maintenance=dict(return_value=False), archive_binding=dict(return_value={"binding": "install"}),
                 installed_payload_matches=dict(return_value=True), removal_review=dict(side_effect=lambda _: (self.review, {})),
-                retention_record=dict(return_value={"mode": "keep", "phase": "kept"}), no_volume_writers={},
-                quiet_volumes={}, home_roots=dict(return_value={}), discard_sockets={}, held_controls=dict(return_value=None),
+                retention_record=dict(return_value=self.retained_record), no_volume_writers={},
+                home_roots=dict(return_value={}), discard_sockets={}, held_controls=dict(return_value=None),
         ).items():
             stack.enter_context(patch.object(managed_service, name, **options))
 
-    def create_backup(self, state, binding, roots, profiles, stores, records, approve, held, *, classify):
+    def create_backup(self, state, binding, roots, profiles, stores, records, approve, held, *, classify, key, versions):
         self.assertTrue(callable(classify))
+        self.assertEqual(self.key, key)
         if not approve(self.record, {}):
             raise managed_backup.rejected("cancelled or changed")
         self.events.append("saved")
         return dict(self.record)
 
-    def checked_archive(self, state, identifier, binding, *, classify):
+    def checked_archive(self, state, identifier, binding, *, classify, key):
         self.assertTrue(callable(classify))
+        self.assertEqual(self.key, key)
         self.assertEqual(identifier, self.record["id"])
         self.assertEqual(binding, {"binding": "install"})
         self.events.append("verified")
         return nullcontext((io.BytesIO(b"ZIP"), self.record, {}, {}))
 
-    def run_backup(self, retained=False):
-        return managed_service.portable_backup(combined=True, stop_reviewed=True,
-                                               reference=None if retained else "c" * 64,
+    def run_backup(self, retained=False, *, combined=True):
+        return managed_service.portable_backup(combined=combined,
+                                               reference=managed_service.removal_reference(self.retained_record) if retained else "c" * 64,
                                                stop_binding=None if retained else self.binding,
                                                review_until=int(time.monotonic()) + 600)
 
@@ -290,8 +296,8 @@ class CombinedBackupTest(unittest.TestCase):
         from test_guided_setup import agent_candidate
 
         agent = agent_candidate()
-        binding = dict(owner=1000, installation="a"*32, runtime=agent["image"])
-        runtime = managed_runtime.ManagedDocker(1000, binding["installation"], identity=agent)
+        binding = dict(owner=os.getuid(), installation="a"*32, runtime=agent["image"])
+        runtime = managed_runtime.ManagedDocker(os.getuid(), binding["installation"], identity=agent)
         self.marker.touch()
         roots = {key: self.root / key for key in managed_backup.PORTABLE_SOURCES}
         stores = {}
@@ -306,7 +312,7 @@ class CombinedBackupTest(unittest.TestCase):
         note = roots["cloud-home"] / "note"
         note.write_bytes(b"fixture")
 
-        def classify(paths, *, image=managed_runtime.IMAGE):
+        def classify(paths, *, image):
             self.assertEqual(image, agent["image"])
             return [False] * len(paths)
 
@@ -329,22 +335,18 @@ class CombinedBackupTest(unittest.TestCase):
                     with (self.subTest(combined=combined, passed=passed),
                           patch.object(managed_runtime, "private_path_batch", side_effect=answers),
                           self.assertRaisesRegex(managed_runtime.RuntimeRefused, "offline")):
-                        if combined:
-                            self.run_backup(retained=True)
-                        else:
-                            managed_service.portable_backup()
-                    self.review_private.assert_not_called()
+                        self.run_backup(retained=True, combined=combined)
                     self.assertFalse(list((self.root / "backups").iterdir()))
-            self.review_private.return_value = False
-            with self.assertRaises(managed_backup.BackupRejected):
-                managed_service.portable_backup()
-            self.review_private.side_effect = lambda *_a, **_k: note.write_bytes(b"changed")
+            checks = iter((False, True))
+            def change_source(*_):
+                if next(checks):
+                    note.write_bytes(b"changed")
+            self.quiet.side_effect = change_source
             with self.assertRaises(managed_backup.BackupRejected):
                 self.run_backup(retained=True)
             self.assertFalse(list((self.root / "backups").iterdir()))
-            self.review_private.side_effect = None
-            self.review_private.return_value = True
-            managed_service.portable_backup()
+            self.quiet.side_effect = None
+            self.run_backup(retained=True, combined=False)
             self.run_backup(retained=True)
             self.output.flush()
             first, second, digest, data = self.output.buffer.getvalue().split(b"\n", 3)
@@ -385,7 +387,6 @@ class CombinedBackupTest(unittest.TestCase):
         self.output.flush()
         receipt, digest, data = self.output.buffer.getvalue().split(b"\n", 2)
         self.assertEqual((json.loads(receipt), digest.decode(), data), (self.record, self.record["digest"], b"ZIP"))
-        self.assertEqual(self.review_private.call_args.args[2], "Save backup and export full copy")
 
     def test_restart_failure_sends_receipt_only(self):
         self.start.side_effect = OSError("service start failed")
@@ -394,32 +395,30 @@ class CombinedBackupTest(unittest.TestCase):
         self.checked.assert_not_called()
         self.assertEqual(json.loads(self.output.buffer.getvalue()), self.record)
 
-    def test_installed_cancellation_and_reopen_drift_follow_quiesce(self):
-        self.review_private.return_value = False
-        with self.assertRaises(managed_backup.BackupRejected):
+    def test_installed_source_and_reopen_drift_follow_quiesce(self):
+        self.quiet.side_effect = [None, PermissionError("storage in use")]
+        with self.assertRaises(PermissionError):
             self.run_backup()
         self.assertEqual(self.events, ["stop", "start"])
         self.assertFalse(self.output.buffer.getvalue())
 
         self.events.clear()
-        self.review_private.return_value = True
-        self.checked.side_effect = lambda *args, classify: protected_engine.refuse("recovery-changed")
+        self.quiet.side_effect = None
+        self.checked.side_effect = lambda *args, classify, key: protected_engine.refuse("recovery-changed")
         with self.assertRaises(protected_engine.EngineRefused) as refusal:
             self.run_backup()
         self.assertEqual(refusal.exception.code, "recovery-changed")
         self.assertEqual(self.events, ["stop", "saved", "start"])
         self.assertEqual(json.loads(self.output.buffer.getvalue()), self.record)
 
-    def test_retained_success_and_cancellation_start_no_service(self):
+    def test_retained_success_and_stale_review_start_no_service(self):
         self.marker.touch()
-        self.review_private.return_value = False
-        with self.assertRaises(managed_backup.BackupRejected):
-            self.run_backup(retained=True)
+        with self.assertRaises(protected_engine.EngineRefused):
+            managed_service.portable_backup(reference="d" * 64, review_until=int(time.monotonic()) + 600)
         self.assertFalse(self.output.buffer.getvalue())
-        self.review_private.return_value = True
         self.run_backup(retained=True)
         self.assertEqual(self.events, ["saved", "verified"])
-        self.assertEqual(self.verify_kept.call_count, 2)
+        self.verify_kept.assert_called_once()
         self.quiesce.assert_not_called()
         self.start.assert_not_called()
 
@@ -436,74 +435,6 @@ class CombinedBackupTest(unittest.TestCase):
         self.create.assert_not_called()
         self.quiesce.assert_not_called()
         self.start.assert_not_called()
-
-
-class PrivateConfirmationTest(unittest.TestCase):
-    def test_legacy_removal_prompt_is_visible_before_exact_confirmation(self):
-        service = managed_service
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        retained = root / "retained"
-        with (patch.multiple(service, STATE=root, RETAINED=retained),
-              patch.dict(os.environ, SUDO_UID="1000"),
-              patch.object(service, "owner_configuration", return_value={"owner": 1000}),
-              patch.object(service, "runtime_for"), patch.object(service, "pending_maintenance", return_value=False),
-              patch.object(service, "retention_record", return_value={"backup": "fixture"}),
-              patch.object(managed_guard, "Guard", return_value=Mock(expected={"files": {}})),
-              patch.object(service, "installed_payload_matches", return_value=True),
-              patch.object(service, "verify_retained", side_effect=InterruptedError("verify retained")),
-              patch.object(managed_guard, "inventory", side_effect=InterruptedError("verify inventory")),
-              patch.object(service.subprocess, "run", side_effect=AssertionError("unexpected system operation")),
-              patch("sys.stdin.isatty", return_value=True)):
-            for saved in (False, True):
-                if saved:
-                    retained.touch()
-                for answer in ("", "remove", "REMOVE"):
-                    def respond(*args):
-                        self.assertTrue(terminal.getvalue().endswith("Type REMOVE to continue: "))
-                        return answer
-
-                    with (self.subTest(saved=saved, answer=answer), patch("sys.stdout", new_callable=io.StringIO) as terminal,
-                          patch("builtins.input", side_effect=respond)):
-                        if answer == "REMOVE":
-                            with self.assertRaisesRegex(InterruptedError, "verify retained" if saved else "verify inventory"):
-                                service.remove_managed()
-                        else:
-                            with self.assertRaisesRegex(PermissionError, "Removal cancelled"):
-                                service.remove_managed()
-
-    def confirm(self, answer, options=("Delete retained data",), **kwargs):
-        with patch.object(managed_service, "open", side_effect=[io.StringIO(), io.StringIO(answer)], create=True):
-            return managed_service.choose_private("Private review", options, **kwargs)
-
-    def test_proceed_requires_affirmative_input(self):
-        for answer in ("", "\n", "n\n", "STOP\n", "DELETE RETAINED DATA\n"):
-            self.assertIs(self.confirm(answer), False)
-        self.assertEqual(self.confirm("1\n"), 1)
-
-    def test_numbered_choices_cancel_on_empty_or_invalid_input(self):
-        options = ("Full backup", "Inactive controls only")
-        self.assertEqual(self.confirm("2\n", options=options), 2)
-        self.assertIs(self.confirm("\n", options=options), False)
-        self.assertIs(self.confirm("3\n", options=options), False)
-        self.assertIs(self.confirm("2\n", details=["private path"]), False)
-        self.assertEqual(self.confirm("1\n1\n", details=["private path"]), 1)
-
-    def test_portable_review_shows_readable_details_without_pagination(self):
-        class TerminalOutput(io.StringIO):
-            def close(self):
-                pass
-
-        output = TerminalOutput()
-        paths = {f"private-{i}": "warn" for i in range(30)}
-        paths["bad\x1b[2J"] = "exclude"
-        with patch.object(managed_service, "open", side_effect=[output, io.StringIO("1\n1\n")], create=True):
-            self.assertEqual(managed_service.review_portable(
-                {"name": "Backup", "size": 1024}, {"Cloud home": paths}, "Save portable backup"), 1)
-        text = output.getvalue()
-        self.assertIn("Cloud home / private-29 — May contain private data", text)
-        self.assertIn(r"bad\x1b[2J", text)
-        self.assertNotIn("\x1b", text)
-        self.assertIn("1) Save portable backup", text)
 
 
 class GenerationTest(unittest.TestCase):
@@ -593,7 +524,7 @@ class GenerationTest(unittest.TestCase):
         self.assertIsNone(result["reclaimableBytes"])
 
     def test_portable_tuple_and_private_batch_fail_closed(self):
-        header = dict(kind="hcm-portable", format=1, layout=1, runtime=managed_runtime.IMAGE)
+        header = dict(kind="hcm-portable", format=4, layout=1, runtime="docker.io/nousresearch/hermes-agent@sha256:" + "a" * 64)
         managed_runtime.portable_header(header)
         for key, value in (("kind", "uninstall"), ("format", True), ("layout", 1.0),
                            ("runtime", "unknown"), ("layout", 2), ("format", None)):
@@ -602,18 +533,18 @@ class GenerationTest(unittest.TestCase):
         with patch.object(managed_runtime, "run_engine") as engine:
             for path in ("/absolute", "other/../profile", "./alias", "a//b"):
                 with self.assertRaises(ValueError):
-                    managed_runtime.private_path_batch([path])
+                    managed_runtime.private_path_batch([path], image=header["runtime"])
             engine.assert_not_called()
             engine.return_value = b"[true, false]"
             names = ["auth.json", "private-name.txt"]
-            self.assertEqual(managed_runtime.private_path_batch(names), [True, False])
+            self.assertEqual(managed_runtime.private_path_batch(names, image=header["runtime"]), [True, False])
             self.assertNotIn("private-name.txt", str(engine.call_args.args))
             self.assertNotIn("--mount", engine.call_args.args)
             self.assertEqual(json.loads(engine.call_args.kwargs["payload"]), names)
             for reply in (b"not JSON", b"[]", b"[0,1]", b"[true]", b"null"):
                 engine.return_value = reply
                 with self.assertRaises(managed_runtime.RuntimeRefused):
-                    managed_runtime.private_path_batch(names)
+                    managed_runtime.private_path_batch(names, image=header["runtime"])
 
     def test_snapshot_owner_unit_and_verified_predecessor(self):
         units = managed_service.SUPPORTED_UNITS
@@ -661,6 +592,27 @@ class GenerationTest(unittest.TestCase):
         self.assertTrue(totals["lowerBound"])
         self.assertEqual(changed.read_bytes(), b"changed")
 
+    def test_maintenance_copy_cleanup_waits_for_recovery_and_preserves_unknown_data(self):
+        service = managed_service
+        temporary = managed_backup.snapshot(self.root, self.volumes, self.boundary, temporary=True)
+        unknown = temporary.parent / ("a" * 32)
+        unknown.mkdir(mode=0o700)
+        (unknown / "marker").write_text("keep")
+        installation = self.boundary["installation"]
+        journal = self.root / service.DATA_JOURNAL
+        with patch.object(service, "STATE", self.root):
+            managed_guard.durable_record(journal, {"phase": "stopped"})
+            service.clear_maintenance_copies(installation)
+            self.assertTrue(temporary.is_dir())
+            copies, unrecognized = managed_backup.maintenance_copies(self.root, installation)
+            self.assertEqual(set(copies), {temporary.name})
+            self.assertEqual(unrecognized, 1)
+            journal.unlink()
+            service.clear_maintenance_copies(installation)
+        self.assertFalse(temporary.exists())
+        self.assertEqual((unknown / "marker").read_text(), "keep")
+        self.assertTrue(self.snapshot.is_dir())
+
     def test_keep_envelope_refuses_old_reinstall_and_removal_choices(self):
         retained = self.root / "retained.json"
         with (patch.object(managed_service, "STATE", self.root),
@@ -680,28 +632,9 @@ class GenerationTest(unittest.TestCase):
                 self.assertEqual(managed_guard.private_record(retained), record)
             daemon.assert_not_called()
 
-    def test_full_restore_refuses_another_local_model_before_writing(self):
-        live = self.root / "local-policy"
-        current = {"model": "current", "kanban": {"dispatch_profiles": []}}
-        live.write_text(json.dumps(current))
-        saved = json.dumps(dict(current, model="previous")).encode()
-        (self.root / "local-config.yaml").write_bytes(saved)
-        boundary = {"files": {str(live): hashlib.sha256(saved).hexdigest()}}
-        with patch.object(managed_service, "STATE", self.root), \
-                patch.object(managed_service, "MODEL_ROUTE", self.root / "model-route.json"), \
-                patch.object(managed_service, "policy_paths", return_value={"local": live}), \
-                patch.object(managed_service.managed_inference, "policy", return_value=current):
-            with self.assertRaisesRegex(PermissionError, "different enforcement"):
-                managed_service.replace_storage_metadata(Mock(), self.root, self.root, boundary, rebind=True)
-        self.assertEqual(json.loads(live.read_bytes()), current)
-
-    def test_review_binds_backup_and_privileged_path(self):
-        selected = self.snapshot.name
-        plan = managed_plan(self.root, "a" * 32, "restore", "b" * 64, backup=selected)
-        self.assertEqual(plan, current_plan(self.root, plan))
-        self.assertEqual(plan["actions"][0][-2:], ["--backup", selected])
-        with self.assertRaises(ValueError):
-            managed_plan(self.root, "a" * 32, "restore", "b" * 64, backup="../unrelated")
+    def test_old_snapshot_cannot_be_reviewed_as_a_portable_restore(self):
+        with self.assertRaisesRegex(ValueError, "Review|available|summary"):
+            managed_plan(self.root, "a" * 32, "portable-restore", "b" * 64, backup=self.snapshot.name)
 
 
     def test_reviewed_start_resets_only_the_managed_services_rate_counter(self):
@@ -713,24 +646,6 @@ class GenerationTest(unittest.TestCase):
             call([*command, "reset-failed", unit], check=True, timeout=30),
             call([*command, "start", unit], check=True, timeout=190),
         ])
-
-    def test_platform_migration_compares_configuration_and_layers_across_engine_image_ids(self):
-        runtime = managed_runtime.ManagedDocker(1000, "a" * 32)
-        target = managed_runtime.platform_image()
-        image = {"Id": "index-id", "Os": "linux", "Architecture": "amd64",
-                 "Config": {"Env": ["EXAMPLE=1"]}, "RootFS": {"Type": "layers", "Layers": ["layer-id"]}}
-        image.update(Id="sha256:" + "a" * 64, RepoDigests=[managed_runtime.IMAGE])
-        equivalent = {**image, "Id": "sha256:" + "b" * 64, "RepoDigests": [target]}
-        with patch.object(managed_runtime, "inspect", side_effect=lambda _, ref: {
-            managed_runtime.IMAGE: image, target: equivalent
-        }[ref]) as inspect:
-            images = {}
-            for _ in managed_runtime.ROLES:
-                self.assertEqual(runtime.compatible_platform_image(image["Id"], images), equivalent["Id"])
-            self.assertEqual(inspect.call_count, 2)
-            equivalent["RootFS"] = {"Type": "layers", "Layers": ["different-layer"]}
-            with self.assertRaises(managed_runtime.RuntimeRefused):
-                runtime.compatible_platform_image(image["Id"], {})
 
 
 class ServiceUpdateTest(unittest.TestCase):
@@ -744,6 +659,58 @@ class ServiceUpdateTest(unittest.TestCase):
         self.enterContext(patch.object(managed_service, "owner_runtime", return_value=({}, self.runtime)))
         self.enterContext(patch.object(managed_service, "RETAINED", self.state / "retained.json"))
         self.enterContext(patch.object(managed_service, "recovery_guard", return_value=Mock()))
+
+    def test_repair_checks_both_environments_before_touching_the_service(self):
+        service = managed_service
+        payload = {service.SERVICE: b"candidate"}
+        package = managed_guard.reference(service.digests(payload))
+        unit = self.state / "service"
+        unit.write_bytes(b"installed")
+        boundary = {"files": {str(unit): hashlib.sha256(unit.read_bytes()).hexdigest()},
+                    "roles": {"cloud": "cloud-id", "local": "local-id"}}
+        managed_guard.durable_record(self.state / "boundary.json", boundary)
+        guard = Mock(expected=boundary, runtime=self.runtime, blocked=False)
+        running = {identity: {"Running": False, "Paused": False} for identity in boundary["roles"].values()}
+        self.enterContext(patch.dict(os.environ, {"SUDO_UID": "1001"}))
+        self.enterContext(patch.object(service, "owner_configuration", return_value={"owner": 1001}))
+        self.enterContext(patch.object(service.pwd, "getpwuid", return_value=Mock(pw_uid=1001)))
+        self.enterContext(patch.object(service.sys.stdin, "isatty", return_value=True))
+        self.enterContext(patch.multiple(service, UNIT_PATH=unit, SUPPORTED_UNITS={b"installed"}, LEGACY_UPDATE_OMISSIONS=set()))
+        self.enterContext(patch.object(service, "payload", return_value=payload))
+        self.enterContext(patch.object(service, "runtime_for", return_value=self.runtime))
+        self.enterContext(patch.object(service, "installed_files", return_value=[unit]))
+        self.enterContext(patch.object(service, "MODEL_ROUTE", self.state / "route.json"))
+        self.enterContext(patch.object(managed_guard, "Guard", return_value=guard))
+        self.enterContext(patch.object(managed_guard, "inventory", return_value=boundary))
+        self.enterContext(patch.object(managed_runtime, "inspect", side_effect=lambda _, identity:
+                                      {"Id": identity, "State": running[identity]}))
+        clean = self.enterContext(patch.object(service, "remove_setup"))
+        start = self.enterContext(patch.object(service, "start_after_review"))
+        systemd = self.enterContext(patch.object(service.subprocess, "run"))
+        update = self.enterContext(patch.object(service, "update_service"))
+        before = (self.state / "boundary.json").read_bytes()
+        for same_package in (True, False):
+            with patch.object(service, "installed_payload_matches", return_value=same_package):
+                for identity, activity in (("cloud-id", "Running"), ("local-id", "Paused")):
+                    with self.subTest(same_package=same_package, identity=identity):
+                        running[identity][activity] = True
+                        with self.assertRaisesRegex(protected_engine.EngineRefused, "restart the PC") as refused:
+                            service.repair_service(package)
+                        self.assertEqual(refused.exception.code, "repair-running")
+                        clean.assert_not_called()
+                        start.assert_not_called()
+                        systemd.assert_not_called()
+                        update.assert_not_called()
+                        guard.check.assert_not_called()
+                        self.assertEqual((self.state / "boundary.json").read_bytes(), before)
+                        self.assertFalse((self.state / "incident.json").exists())
+                        running[identity][activity] = False
+        with patch.object(service, "installed_payload_matches", return_value=True):
+            service.repair_service(package)
+        start.assert_called_once_with()
+        with patch.object(service, "installed_payload_matches", return_value=False):
+            service.repair_service(package)
+        update.assert_called_once_with(guard, package, runs=None)
 
     def test_update_reserves_archive_and_two_staged_home_pairs_before_stopping(self):
         roots = {}
@@ -769,17 +736,386 @@ class ServiceUpdateTest(unittest.TestCase):
                 managed_service.update_service(Mock(expected={"files": {}}, runtime=self.runtime), review)
             self.assertEqual(error.exception.errno, errno.ENOSPC)
 
+    def test_update_refuses_a_different_run_before_any_effect(self):
+        service = managed_service
+        boundary = {"image": "local", "roles": {"cloud": "cloud-id", "local": "local-id"}, "files": {}}
+        observed = {role: {"Id": identity, "State": {"Pid": 7, "StartedAt": "first", "Running": True, "Paused": False}}
+                    for role, identity in boundary["roles"].items()}
+        self.runtime.role.side_effect = lambda role, _: observed[role]
+        runs = service.environment_run_reference(self.runtime, boundary)
+        reference = service.service_update_reference(boundary, runs)
+        package = {service.SERVICE: b"candidate"}
+        package_digest = managed_guard.reference(service.digests(package))
+        unit = self.state / "service"
+        unit.write_bytes(b"installed")
+        managed_guard.durable_record(self.state / "boundary.json", boundary)
+        guard = Mock(expected=boundary, worker=None, runtime=self.runtime, blocked=False)
+        with (patch.dict(os.environ, SUDO_UID="1001"),
+              patch.object(service, "owner_configuration", return_value={"owner": 1001}),
+              patch.object(service.pwd, "getpwuid", return_value=Mock(pw_uid=1001)),
+              patch.object(service, "runtime_for", return_value=self.runtime),
+              patch.multiple(service, UNIT_PATH=unit, SUPPORTED_UNITS={b"installed"}, LEGACY_UPDATE_OMISSIONS=set()),
+              patch.object(service, "installed_files", return_value=[]),
+              patch.object(service, "payload", return_value=package),
+              patch.object(managed_guard, "inventory", return_value=boundary),
+              patch.object(managed_guard, "Guard", return_value=guard),
+              patch.object(service, "remove_setup") as prepare,
+              patch.object(service, "update_service") as update):
+            for role in observed:
+                with self.subTest(role=role), patch.dict(observed[role]["State"], {"Pid": 8, "StartedAt": "second"}):
+                    with self.assertRaisesRegex(protected_engine.EngineRefused, "changed after review"):
+                        service.maintain(reference, update=package_digest)
+                    prepare.assert_not_called()
+                    update.assert_not_called()
+            with patch.dict(observed["local"]["State"], {"activeWorkers": 15}):
+                service.maintain(reference, update=package_digest)
+            prepare.assert_called_once_with(self.runtime)
+            update.assert_called_once_with(guard, package_digest, runs=runs)
+
     def test_disk_full_recovery_explains_how_to_retry(self):
-        record = {"operation": managed_service.UPDATE_OPERATION, "phase": "saved", "archive": {}}
+        service = managed_service
+        roots = {}
+        for home in managed_backup.HOMES:
+            roots[home] = self.state / home
+            roots[home].mkdir()
+        archive = managed_backup.create_archive(self.state, managed_backup.reserve_archive(self.state, "update"),
+                                                roots, {"owner": self.runtime.owner, "installation": self.runtime.installation,
+                                                        "runtime": "fixture"})
+        record = {"operation": service.UPDATE_OPERATION, "phase": "saved", "archive": archive, "generations": [],
+                  "before": {"volumes": {home: managed_backup.identity(path) for home, path in roots.items()}}}
         journal = self.state / "pending-policy.json"
         managed_guard.durable_record(journal, record)
-        reference = managed_guard.reference(["update", record])
-        with (patch.object(managed_service, "quiesce"), patch.object(managed_service, "check_archive"),
-              patch.object(managed_service, "select_package"), patch.object(managed_service, "restore_update",
+        with (patch.object(managed_runtime, "verify_daemon", return_value=self.state),
+              patch.object(service, "home_roots", return_value=roots),
+              patch.object(service, "quiesce"), patch.object(service, "check_archive"),
+              patch.object(service, "select_package"), patch.object(service, "restore_update",
                            side_effect=OSError(errno.ENOSPC, "fixture full disk"))):
+            _, reference, _ = service.update_recovery_review(self.runtime, journal.name, record)
             with self.assertRaisesRegex(protected_engine.EngineRefused, "free space.*retry"):
-                managed_service.recover_update(reference)
+                service.recover_update(reference)
         self.assertEqual(managed_guard.private_record(journal), record)
+
+    def test_update_retry_replays_both_homes_and_cleanup_accepts_a_damaged_archive(self):
+        service = managed_service
+        roots = {}
+        for home in managed_backup.HOMES:
+            roots[home] = self.state / home / "live"
+            roots[home].mkdir(parents=True)
+            (roots[home] / "history").write_text(home)
+        archive = managed_backup.create_archive(self.state, managed_backup.reserve_archive(self.state, "update"), roots,
+                                                {"owner": self.runtime.owner, "installation": self.runtime.installation,
+                                                 "runtime": "fixture"})
+
+        def inventory(*_):
+            return {"files": {}, "volumes": {home: managed_backup.identity(path) for home, path in roots.items()}}
+
+        before = inventory()
+        record = {"operation": service.UPDATE_OPERATION, "phase": "saved", "archive": archive, "generations": [],
+                  "before": before, "after": before, "folders": None, "package": None}
+        journal = self.state / "pending-policy.json"
+        managed_guard.durable_record(journal, record)
+        guard = Mock(runtime=self.runtime)
+        real_exchange = managed_backup.exchange_generation
+
+        def interrupt(*args):
+            real_exchange(*args)
+            raise SystemExit("interrupted after one exchange")
+
+        with (patch.object(managed_runtime, "verify_daemon", return_value=self.state),
+              patch.object(service, "home_roots", return_value=roots), patch.object(service, "no_volume_writers"),
+              patch.object(managed_guard, "inventory", side_effect=inventory), patch.object(service, "quiesce") as stop):
+            _, reviewed, _ = service.update_recovery_review(self.runtime, journal.name, record)
+            cloud, local = roots.values()
+            with self.assertRaises(protected_engine.EngineRefused) as wrong_choice:
+                service.recover_update(reviewed, "restart")
+            self.assertEqual(wrong_choice.exception.code, "recovery-changed")
+            stop.assert_not_called()
+            (cloud / "history").unlink()
+            with self.assertRaises(protected_engine.EngineRefused) as stale:
+                service.recover_update(reviewed)
+            self.assertEqual(stale.exception.code, "recovery-changed")
+            stop.assert_not_called()
+
+            with patch.object(managed_backup, "exchange_generation", interrupt), self.assertRaises(SystemExit):
+                service.restore_update(guard, record, "before")
+            incoming = local.parent / (".hcm-" + record["generations"][-1]["transaction"]) / "generation"
+            incoming_times = incoming.stat()
+            bad_copy = incoming / "unexpected"
+            bad_copy.write_text("not in the archive")
+            original_identities = inventory()
+            with self.assertRaises(protected_engine.EngineRefused) as damaged_copy:
+                service.restore_update(guard, record, "before")
+            self.assertEqual(damaged_copy.exception.code, "update-drift")
+            self.assertEqual(inventory(), original_identities)
+            bad_copy.unlink()
+            os.utime(incoming, ns=(incoming_times.st_atime_ns, incoming_times.st_mtime_ns))
+            accidental = cloud / "new-data"
+            accidental.write_text("keep")
+            with self.assertRaises(protected_engine.EngineRefused) as changed:
+                service.restore_update(guard, record, "before")
+            self.assertEqual(changed.exception.code, "restore-files-changed")
+            self.assertEqual(accidental.read_text(), "keep")
+            accidental.unlink()
+            (cloud / "history").unlink()
+            local.chmod(0o700)
+            service.restore_update(guard, record, "before")
+            self.assertEqual(len(record["generations"]), 2)
+            self.assertEqual({home: managed_backup.home_digest(path) for home, path in roots.items()}, archive["trees"])
+
+            cleanup = self.state / service.CLEANUP
+            record["phase"] = "verified"
+            managed_guard.durable_record(cleanup, record)
+            journal.unlink()
+            _, held = next(service.used_update_homes(record, roots))
+            _, cleanup_reference, _ = service.update_recovery_review(self.runtime, cleanup.name, record)
+            (held / "new-data").write_text("keep")
+            with self.assertRaises(protected_engine.EngineRefused) as stale_cleanup:
+                service.recover_update(cleanup_reference)
+            self.assertEqual(stale_cleanup.exception.code, "recovery-changed")
+            with self.assertRaises(protected_engine.EngineRefused) as cleanup_changed:
+                service.finish_update(self.runtime, record)
+            self.assertEqual(cleanup_changed.exception.code, "restore-files-changed")
+            self.assertTrue(cleanup.exists())
+            (held / "new-data").unlink()
+            archive_path, _, _ = managed_backup.archive_paths(self.state, archive)
+            with archive_path.open("r+b") as output:
+                output.write(b"bad")
+            with patch.object(managed_backup, "recovery_fingerprints", side_effect=AssertionError("identity-only cleanup")):
+                _, damaged_reference, _ = service.update_recovery_review(self.runtime, cleanup.name, record)
+                (cloud / "recent").write_text("live work")
+                service.recover_update(damaged_reference)
+            self.assertFalse(cleanup.exists())
+            self.assertEqual((cloud / "recent").read_text(), "live work")
+            self.assertFalse(archive_path.exists())
+
+    def test_update_recovery_after_interrupted_exchanges(self):
+        service = managed_service
+        exchange = managed_backup.exchange_generation
+        for side in ("after", "before"):
+            for completed in range(len(managed_backup.HOMES) + 1):
+                with self.subTest(side=side, completed=completed), tempfile.TemporaryDirectory(dir=self.state) as folder:
+                    state = Path(folder)
+                    roots = {home: state / home / "live" for home in managed_backup.HOMES}
+                    for home, root in roots.items():
+                        root.mkdir(parents=True)
+                        for name in ("gap", "edited", "preserved"):
+                            (root / name).write_text(f"{home}/{name}")
+                    archive = managed_backup.create_archive(
+                        state, managed_backup.reserve_archive(state, "update"), roots,
+                        {"owner": self.runtime.owner, "installation": self.runtime.installation, "runtime": "fixture"})
+
+                    def inventory(*_):
+                        return {"files": {}, "volumes": {home: managed_backup.identity(path) for home, path in roots.items()}}
+
+                    before = inventory()
+                    record = {"operation": service.UPDATE_OPERATION, "phase": "saved", "archive": archive,
+                              "generations": [], "before": before, "after": before, "folders": None, "package": None}
+                    journal = state / "pending-policy.json"
+                    managed_guard.durable_record(journal, record)
+                    guard = Mock(runtime=self.runtime)
+                    exchanges = 0
+
+                    def interrupt(*args):
+                        nonlocal exchanges
+                        if completed == 0:
+                            raise SystemExit("before exchanging")
+                        exchange(*args)
+                        exchanges += 1
+                        if exchanges == completed:
+                            raise SystemExit("after exchanging")
+
+                    with (patch.object(service, "STATE", state), patch.object(service, "RETAINED", state / "retained.json"),
+                          patch.object(managed_runtime, "verify_daemon", return_value=state),
+                          patch.object(service, "home_roots", return_value=roots), patch.object(service, "no_volume_writers"),
+                          patch.object(managed_guard, "inventory", side_effect=inventory), patch.object(service, "quiesce") as stop,
+                          patch.object(service, "select_package") as package, patch.object(service, "activate_update") as activate,
+                          patch.object(service, "recovery_guard", return_value=guard)):
+                        with patch.object(managed_backup, "exchange_generation", interrupt), self.assertRaises(SystemExit):
+                            service.restore_update(guard, record, side)
+                        record = managed_guard.private_record(journal)
+                        _, reference, _ = service.update_recovery_review(self.runtime, journal.name, record)
+                        for root in roots.values():
+                            extra = root / "extra"
+                            extra.write_text("outside the archive")
+                            extra.unlink()
+                        self.assertEqual(service.update_recovery_review(self.runtime, journal.name, record)[1], reference)
+                        for root in roots.values():
+                            (root / "edited").write_text("new content")
+                            (root / "edited").unlink()
+                            (root / "gap").unlink()
+                        with self.assertRaises(protected_engine.EngineRefused) as stale:
+                            service.recover_update(reference, "rollback")
+                        self.assertEqual(stale.exception.code, "recovery-changed")
+                        stop.assert_not_called()
+                        package.assert_not_called()
+                        activate.assert_not_called()
+                        _, fresh, issues = service.update_recovery_review(self.runtime, journal.name, record)
+                        self.assertEqual(issues, [])
+
+                        def complete(_guard, recovery, _side):
+                            recovery.update(phase="verified")
+                            managed_guard.durable_record(state / service.CLEANUP, recovery)
+                            journal.unlink()
+
+                        activate.side_effect = complete
+                        service.recover_update(fresh, "rollback")
+                        self.assertEqual({home: managed_backup.home_digest(path) for home, path in roots.items()},
+                                         archive["trees"])
+                        self.assertFalse(journal.exists())
+                        self.assertFalse((state / service.CLEANUP).exists())
+                        self.assertFalse(any(state.glob("*/.hcm-*")))
+
+    def test_failed_previous_service_start_can_retry_without_losing_home_data(self):
+        service = managed_service
+        roots = {home: self.state / home / "live" for home in managed_backup.HOMES}
+        for home, path in roots.items():
+            path.mkdir(parents=True)
+            (path / "history").write_text(home)
+            (path / "note").write_text("original content")
+        archive = managed_backup.create_archive(
+            self.state, managed_backup.reserve_archive(self.state, "update"), roots,
+            {"owner": self.runtime.owner, "installation": self.runtime.installation, "runtime": "fixture"})
+
+        def inventory(*_):
+            return {"files": {}, "volumes": {home: managed_backup.identity(path) for home, path in roots.items()}}
+
+        before = inventory()
+        journal = self.state / "pending-policy.json"
+        record = {"operation": service.UPDATE_OPERATION, "phase": "saved", "archive": archive, "generations": [],
+                  "before": before, "after": before, "package": None, "folders": None}
+        managed_guard.durable_record(journal, record)
+        guard = Mock(runtime=self.runtime)
+        self.runtime.stores.side_effect = lambda: nullcontext({})
+
+        with (patch.object(managed_runtime, "verify_daemon", return_value=self.state),
+              patch.object(service, "home_roots", return_value=roots), patch.object(service, "no_volume_writers"),
+              patch.object(managed_guard, "inventory", side_effect=inventory), patch.object(service, "quiesce") as stop,
+              patch.object(service, "select_package") as package,
+              patch.object(service.subprocess, "run") as systemd,
+              patch.object(service, "recovery_guard", return_value=guard),
+              patch.object(service, "start_after_review") as start):
+            def review(record):
+                return service.update_recovery_review(self.runtime, journal.name, record)
+
+            cloud = roots["cloud-home"]
+            local = roots["local-home"]
+            (cloud / "new").write_text("leave this alone")
+            (local / "note").write_text("keep this edit")
+            _, reference, issues = review(record)
+            self.assertEqual({issue["area"]: issue["file"] for issue in issues}, {"cloud-home": "new", "local-home": "note"})
+            with self.assertRaises(protected_engine.EngineRefused) as changed:
+                service.recover_update(reference, "rollback")
+            self.assertEqual(changed.exception.code, "restore-files-changed")
+            stop.assert_not_called()
+            package.assert_not_called()
+            self.assertEqual((cloud / "new").read_text(), "leave this alone")
+            self.assertEqual((local / "note").read_text(), "keep this edit")
+            (cloud / "new").unlink()
+            (local / "note").unlink()
+
+            start.side_effect = subprocess.CalledProcessError(1, "start")
+            _, reference, _ = review(record)
+            with self.assertRaises(protected_engine.EngineRefused) as failed:
+                service.recover_update(reference, "rollback")
+            self.assertEqual(failed.exception.code, "update-interrupted")
+            self.assertIn(call([service.SYSTEMD, "stop", service.SERVICE], check=False, timeout=190), systemd.call_args_list)
+            pending = managed_guard.private_record(journal)
+            self.assertEqual((pending["phase"], pending["side"]), ("activating", "before"))
+            self.assertFalse((self.state / service.ACTIVATION).exists())
+            self.assertFalse((self.state / service.CLEANUP).exists())
+
+            switched = inventory()
+            for path in roots.values():
+                (path / "history").unlink()
+                (path / "note").write_text("discarded edit")
+                (path / "note").unlink()
+                path.chmod(0o700)
+            _, retry, issues = review(pending)
+            self.assertEqual(issues, [])
+            start.side_effect = None
+            service.recover_update(retry, "rollback")
+            self.assertTrue(all(inventory()["volumes"][home] != switched["volumes"][home] for home in roots))
+            self.assertEqual({home: managed_backup.home_digest(path) for home, path in roots.items()}, archive["trees"])
+            self.assertEqual(start.call_count, 2)
+            self.assertFalse(journal.exists())
+            self.assertFalse((self.state / service.CLEANUP).exists())
+            self.assertFalse(any(self.state.glob("*/.hcm-*")))
+
+    def test_uninstall_and_next_update_finish_recorded_cleanup_before_stopping(self):
+        service = managed_service
+        for operation in ("uninstall", "update"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory(dir=self.state) as folder:
+                state = Path(folder)
+                roots = {home: state / home / "live" for home in managed_backup.HOMES}
+                for home, path in roots.items():
+                    path.mkdir(parents=True)
+                    (path / "history").write_text(home)
+                unit = state / "unit"
+                unit.write_bytes(b"installed unit")
+
+                def inventory():
+                    return {"files": managed_guard.fingerprint([unit]),
+                            "volumes": {home: managed_backup.identity(path) for home, path in roots.items()}}
+
+                before = inventory()
+                archive = managed_backup.create_archive(
+                    state, managed_backup.reserve_archive(state, "update"), roots,
+                    {"owner": self.runtime.owner, "installation": self.runtime.installation, "runtime": "fixture"})
+                transaction = "b" * 32
+                pairs = {}
+                for home, path in roots.items():
+                    held = path.parent / (".hcm-" + transaction) / "generation"
+                    held.parent.mkdir(mode=0o700)
+                    path.rename(held)
+                    shutil.copytree(held, path)
+                    pairs[home] = {"before": managed_backup.identity(held), "after": managed_backup.identity(path)}
+                cloud = roots["cloud-home"]
+                local = roots["local-home"]
+                managed_backup.remove_generation(cloud, transaction, [pairs["cloud-home"]["before"]])
+                after = {**inventory(), "roles": {}}
+                record = {"operation": service.UPDATE_OPERATION, "phase": "verified", "archive": archive,
+                          "before": before, "after": after, "package": None,
+                          "generations": [{"transaction": transaction, "state": "switched", "volumes": pairs}]}
+                cleanup = state / service.CLEANUP
+                managed_guard.durable_record(cleanup, record)
+                candidate = {service.SERVICE: b"new unit"}
+                guard = Mock(expected=after, worker=None, runtime=self.runtime)
+                self.runtime.holders.return_value = {}
+
+                with (patch.multiple(service, STATE=state, RETAINED=state / "retained.json", UNIT_PATH=unit,
+                                     SUPPORTED_UNITS={b"installed unit"}, CODE=Path(service.__file__).resolve().parents[1]),
+                      patch.object(service, "home_roots", return_value=roots), patch.object(service, "guidance"),
+                      patch.object(service, "check_keep_directories"), patch.object(service, "payload", return_value=candidate),
+                      patch.object(service, "removal_review", return_value=({"reference": "fixture-review"}, {"archived": {}})),
+                      patch.object(managed_runtime, "verify_daemon", return_value=state),
+                      patch.object(managed_guard, "Guard", return_value=guard),
+                      patch.object(managed_guard, "inventory", return_value=after), patch.object(service, "quiesce") as stop):
+                    def begin():
+                        if operation == "uninstall":
+                            return service.uninstall("fixture-review", "keep")
+                        return service.update_service(guard, managed_guard.reference(service.digests(candidate)))
+
+                    unexpected = local.parent / (".hcm-" + transaction) / "generation" / "new"
+                    unexpected.write_text("preserve this")
+                    with self.assertRaises(protected_engine.EngineRefused) as changed:
+                        begin()
+                    self.assertEqual(changed.exception.code, "restore-files-changed")
+                    stop.assert_not_called()
+                    self.assertEqual(unexpected.read_text(), "preserve this")
+                    self.assertTrue(cleanup.exists())
+                    unexpected.unlink()
+
+                    archive_path = managed_backup.archive_paths(state, archive)[0]
+                    archive_path.write_bytes(b"damaged")
+                    stop.side_effect = SystemExit("next operation has reached its first stop")
+                    with self.assertRaises(SystemExit):
+                        begin()
+                    stop.assert_called_once_with(guard)
+                    self.assertFalse(cleanup.exists())
+                    self.assertFalse(archive_path.exists())
+                    self.assertFalse(any(state.glob("*/.hcm-*")))
+                    self.assertEqual({home: (path / "history").read_text() for home, path in roots.items()},
+                                     {home: home for home in roots})
 
     def test_inspect_storage_includes_older_generations_and_rechecks_identities(self):
         from hcm.store_files import directory_identity, DIRECTORY
@@ -825,12 +1161,18 @@ class ServiceUpdateTest(unittest.TestCase):
         runtime = self.runtime
         volumes = {key: key for key in managed_runtime.VOLUMES}
         boundary = {"owner": runtime.owner, "installation": runtime.installation, "volumes": volumes}
-        retained = {"mode": "keep", "phase": "kept", "boundary": boundary}
-        runtime.volume_inventory.return_value = {key: {"data": key} for key in volumes}
-        runtime.volume.side_effect = lambda root, key: root / key
-        runtime.stores.return_value = nullcontext({})
+        stores = {key: {"data": key} for key in volumes}
+        retained = {"mode": "keep", "phase": "kept", "boundary": boundary, "stores": stores}
+        runtime.volume_inventory.return_value = stores
+        runtime.volume.side_effect = lambda root, key: root / key / "_data"
+        runtime.holders.return_value = {}
+        runtime.stores.return_value = nullcontext({key: Mock(staging=self.state / key / "staging")
+                                                 for key in managed_runtime.ORIGINAL_VOLUMES})
         for key in volumes:
-            (self.state / key).mkdir()
+            (self.state / key / "_data").mkdir(parents=True)
+            (self.state / key / "staging").mkdir()
+        self.enterContext(patch.object(service, "UNIT_PATH", self.state / "unit"))
+        self.enterContext(patch.object(service, "quiet_volumes"))
         self.enterContext(patch.object(service, "verify_kept"))
         self.enterContext(patch.object(service, "retention_record", return_value=retained))
         self.enterContext(patch.object(managed_runtime, "verify_daemon", return_value=self.state))
@@ -851,6 +1193,7 @@ class ServiceUpdateTest(unittest.TestCase):
                     report = service.inspect_storage()
                     self.assertEqual(report["agentImages"][0]["status"], expected)
                     self.assertIn("delete-retained", report["actions"])
+                    self.assertRegex(report["deletionReferences"]["delete-retained"], r"^[a-f0-9]{64}$")
                     archive = backups / ("portable-20261229T000000Z-" + "a" * 32 + ".zip")
                     archive.write_bytes(b"test")
                     report = service.inspect_storage()
@@ -918,14 +1261,14 @@ class ServiceUpdateTest(unittest.TestCase):
                     managed_service.serve()
             with self.assertRaisesRegex(PermissionError, "matching HCM package"):
                 managed_service.interrupted_change()
-            with self.assertRaisesRegex(PermissionError, "matching HCM package"):
-                managed_service.recover_data(Mock(), managed_guard.reference(change))
             self.assertEqual(managed_guard.private_record(journal), change)
         invoked.assert_not_called()
-        for operation in managed_service.DATA_OPERATIONS:
+        for operation in ("restore", "migrate-storage", "migrate-image"):
             original = {**change, "operation": operation}
             managed_guard.durable_record(journal, original)
-            self.assertEqual(managed_service.interrupted_change(), original)
+            with self.assertRaisesRegex(PermissionError, "matching HCM package"):
+                managed_service.interrupted_change()
+            self.assertEqual(managed_guard.private_record(journal), original)
 
     def test_verified_activation_is_only_eligible_for_cleanup(self):
         record = {"operation": managed_service.UPDATE_OPERATION, "phase": "verified", "side": "after", "archive": {}}
@@ -937,8 +1280,6 @@ class ServiceUpdateTest(unittest.TestCase):
               patch.object(managed_service, "quiesce") as quiesce):
             found = managed_service.recovery_records()
             self.assertEqual(found["state"], "cleanup")
-            with self.assertRaisesRegex(protected_engine.EngineRefused, "changed after review"):
-                managed_service.uninstall_cancelled_update(found["reference"])
             managed_service.recover_update(found["reference"])
         quiesce.assert_not_called()
         finish.assert_called_once_with(self.runtime, record)
@@ -993,35 +1334,105 @@ class HomeArchiveTest(unittest.TestCase):
         self.enterContext(patch.object(managed_service, "owner_runtime", return_value=(self.binding, runtime)))
         self.enterContext(patch.object(managed_runtime, "verify_daemon", return_value=self.state))
         self.enterContext(patch.object(managed_guard, "inventory", return_value=boundary))
-        review = self.enterContext(patch.object(managed_service, "choose_private", return_value=False))
+        review = self.enterContext(patch("builtins.input", side_effect=AssertionError("terminal review")))
         operation = ("delete-backup", first["id"])
         journal = self.state / managed_service.DATA_JOURNAL
         with self.assertRaises(PermissionError):
             managed_service.delete_managed(*operation)
         self.assertFalse(journal.exists())
+        def references():
+            items = managed_backup.inspect_backups(self.state, managed_backup.StorageUsage(), boundary, {"image"},
+                                                    managed_runtime.VOLUMES, managed_service.SUPPORTED_UNITS)
+            return managed_service.storage_deletion_reviews(runtime, self.state, "installed", items)
+
+        approved = references()["delete-backup"][first["id"]]
+        third = self.archive()
+        with self.assertRaisesRegex(protected_engine.EngineRefused, "changed after review"):
+            managed_service.delete_managed(*operation, approved)
+        self.assertFalse(journal.exists())
+        self.assertTrue(managed_backup.archive_paths(self.state, first)[0].exists())
+        approved = references()["delete-backup"][first["id"]]
         remove = managed_backup.retire_object
         def fail(*args, **kwargs):
             remove(*args, **kwargs)
             raise OSError("lost acknowledgement")
-        review.return_value = True
         with patch.object(managed_backup, "retire_object", side_effect=fail), self.assertRaises(OSError):
-            managed_service.delete_managed(*operation)
+            managed_service.delete_managed(*operation, approved)
         self.assertTrue(managed_guard.private_record(journal)["intent"])
+        pending = managed_guard.private_record(journal)
+        reference, remaining = managed_service.deletion_review(runtime, self.state, pending,
+                                                                managed_service.deletion_resume(pending))
+        self.assertIsNone(remaining)
         with self.assertRaises(protected_engine.EngineRefused):
-            managed_service.delete_managed("delete-backups", None)
-        review.return_value = False
-        with self.assertRaises(PermissionError):
+            managed_service.delete_managed("delete-backups", None, reference)
+        with self.assertRaisesRegex(PermissionError, "Review recovery"):
             managed_service.delete_managed(*operation)
-        review.return_value = True
-        managed_service.delete_managed(*operation)
-        self.assertEqual(review.call_count, 4)
+        with self.assertRaisesRegex(protected_engine.EngineRefused, "changed after review"):
+            managed_service.delete_managed(*operation, approved)
+        managed_service.delete_managed(*operation, reference)
+        with self.assertRaisesRegex(protected_engine.EngineRefused, "changed after review"):
+            managed_service.delete_managed(*operation, reference)
+        review.assert_not_called()
         self.assertFalse(journal.exists())
-        self.assertEqual(len(list((self.state / "backups").iterdir())), 2)
-        self.assertTrue(managed_backup.archive_paths(self.state, second)[0].exists())
-        managed_service.delete_managed("delete-backups", None)
-        self.assertIn("Permanent deletion", review.call_args.args[0])
-        self.assertTrue(review.call_args.args[2])
+        self.assertEqual(len(list((self.state / "backups").iterdir())), 4)
+        for saved in (second, third):
+            self.assertTrue(managed_backup.archive_paths(self.state, saved)[0].exists())
+        managed_service.delete_managed("delete-backups", None, references()["delete-backups"])
         self.assertFalse(list((self.state / "backups").iterdir()))
+
+    def test_review_binds_remaining_directory_before_any_deletion_write(self):
+        config = self.state / "owner.json"
+        managed_guard.durable_record(config, self.binding)
+        runtime = Mock(owner=self.binding["owner"], installation=self.binding["installation"])
+        with (patch.multiple(managed_service, STATE=self.state, CONFIG=config),
+              patch.object(managed_service, "owner_runtime", return_value=(self.binding, runtime)),
+              patch.object(managed_service, "owner_configuration", return_value=self.binding),
+              patch.object(managed_service, "archive_runtimes", return_value=set()),
+              patch.object(managed_backup, "archive_inventory", return_value={}),
+              patch.object(managed_runtime, "verify_daemon", return_value=self.state),
+              patch.object(managed_service, "root_directory"), patch.object(managed_service, "check_keep_directories"),
+              patch.object(managed_service, "RETAINED", self.state / "retained.json")):
+            journal = self.state / managed_service.DATA_JOURNAL
+            for scope in ("delete-retained", "delete-all"):
+                for area in ("data", "temporary"):
+                    with self.subTest(scope=scope, area=area):
+                        parent = self.state if area == "data" else self.state / "maintenance-copies"
+                        name = "restore-" + "ab" * 16 if area == "data" else "cd" * 16
+                        target = parent / name
+                        target.mkdir(mode=0o700, parents=True)
+                        remaining = target / "remaining.txt"
+                        remaining.write_bytes(b"same size")
+                        deleted = target / "already-deleted.txt"
+                        deleted.write_bytes(b"already deleted")
+                        plan = {"operation": "deletion", "scope": scope, "selection": None,
+                                "boundary": {**self.binding, "files": managed_guard.fingerprint([config])},
+                                "retained": {"policies": {}}, "targets": [], "inventory": {}, "volumes": {},
+                                "data": {}, "temporary": {}, "private": {}, "done": [], "intent": area + "/" + name}
+                        plan[area][name] = managed_backup.deletion_identity(target)
+                        stored = managed_service.deletion_checkpoint(plan)
+                        deleted.unlink()
+                        before = journal.read_bytes(), stored.read_bytes()
+                        review = managed_service.recovery_records()
+                        self.assertEqual(review["deletionIntent"], plan["intent"])
+                        self.assertEqual(review["deletionRemaining"], len(b"same size"))
+                        remaining.write_bytes(b"new bytes")
+                        with self.assertRaisesRegex(protected_engine.EngineRefused, "changed after review"):
+                            managed_service.delete_managed(scope, None, review["reference"])
+                        self.assertEqual((journal.read_bytes(), stored.read_bytes()), before)
+                        self.assertEqual(remaining.read_bytes(), b"new bytes")
+                        review = managed_service.recovery_records()
+                        remaining.unlink()
+                        target.rmdir()
+                        with self.assertRaisesRegex(protected_engine.EngineRefused, "changed after review"):
+                            managed_service.delete_managed(scope, None, review["reference"])
+                        self.assertEqual((journal.read_bytes(), stored.read_bytes()), before)
+                        review = managed_service.recovery_records()
+                        self.assertIsNone(review["deletionRemaining"])
+                        with patch.object(managed_service, "inspect_records", return_value={
+                                "state": "backups-only", "choice": None, "reference": "fresh"}):
+                            managed_service.delete_managed(scope, None, review["reference"])
+                        self.assertFalse(journal.exists())
+                        self.assertFalse(stored.exists())
 
     def test_permanent_review_binds_side_record_and_preserves_survivors(self):
         first, second = self.archive(), self.archive()
@@ -1197,13 +1608,13 @@ class PortablePolicyTest(unittest.TestCase):
                           side_effect=lambda names: [name == "home/notes.txt" for name in names]) as probe:
             for source in managed_backup.HOMES:
                 for prefix in ("", "profiles/sales/"):
-                    actual = policy(source, [prefix + path for path in paths], {"sales"})
+                    actual = policy(source, [prefix + path for path in paths], {"sales"}, classify=probe)
                     self.assertEqual(list(actual.values()), expected)
                     probe.assert_called_with(paths)
             for store in ("library", "safe"):
                 for inner in (False, True):
                     names = ["profiles/sales/" + path for path in paths]
-                    actual = policy(store, names, folder_archive=inner)
+                    actual = policy(store, names, folder_archive=inner, classify=probe)
                     probe.assert_called_with(names)
                     self.assertEqual(list(actual.values()), ["exclude"] * 6 + ["warn"] * 9)
 
@@ -1214,10 +1625,10 @@ class PortablePolicyTest(unittest.TestCase):
             for paths in (["../secret"], ["profiles/unverified/file"], ["A", "a"], ["e\u0301", "é"],
                           ["dir//file"], ["x\\y"], ["/abs"], ["a\0b"]):
                 with self.assertRaises(managed_backup.BackupRejected):
-                    policy("local-home", paths)
+                    policy("local-home", paths, classify=probe)
             probe.assert_not_called()
             names = ["vault/child", "vault"] + [f"doc-{i}" for i in range(600)]
-            result = policy("safe", names)
+            result = policy("safe", names, classify=probe)
             self.assertEqual(result["vault/child"], "exclude")
             self.assertEqual(probe.call_count, 2)
             self.assertTrue(all(len(c.args[0]) <= 512 for c in probe.call_args_list))
@@ -1227,7 +1638,7 @@ class PortablePolicyTest(unittest.TestCase):
         from tempfile import TemporaryDirectory
 
         with TemporaryDirectory() as directory, patch.object(
-                managed_runtime, "private_path_batch", side_effect=lambda paths: [False] * len(paths)):
+                managed_runtime, "private_path_batch", side_effect=lambda paths: [False] * len(paths)) as probe:
             for source in (*managed_backup.HOMES, "safe", "library"):
                 root = Path(directory) / source
                 root.mkdir()
@@ -1235,18 +1646,18 @@ class PortablePolicyTest(unittest.TestCase):
                 secret.write_bytes(b"private marker")
                 (root / "notes.txt").write_text("ordinary")
                 (root / "reference").symlink_to("notes.txt")
-                entries, private = managed_backup.portable_tree(source, root)
+                entries, private = managed_backup.portable_tree(source, root, classify=probe)
                 self.assertNotIn(hashlib.sha256(secret.read_bytes()).hexdigest(), json.dumps(entries))
                 self.assertEqual(private["auth.json"], "exclude")
                 self.assertEqual(private["reference"], "warn")
                 for alias in (root / "a", root / "z", Path(directory) / "outside"):
                     alias.hardlink_to(secret)
                     with self.assertRaises(managed_backup.BackupRejected):
-                        managed_backup.portable_tree(source, root)
+                        managed_backup.portable_tree(source, root, classify=probe)
                     alias.unlink()
                 (root / "alias").symlink_to("auth.json")
                 with self.assertRaises(managed_backup.BackupRejected):
-                    managed_backup.portable_tree(source, root)
+                    managed_backup.portable_tree(source, root, classify=probe)
 
 
 class KeepDataTest(unittest.TestCase):
@@ -1367,10 +1778,7 @@ class KeepDataTest(unittest.TestCase):
         self.prepare_purge()
         s = managed_service
         self.runtime.image.side_effect = managed_runtime.ImageMissing("absent")
-        with patch.object(s, "choose_private", return_value=False) as consent:
-            with self.assertRaisesRegex(PermissionError, "Deletion cancelled"):
-                s.delete_managed("delete-retained", None)
-            consent.assert_called_once()
+        s.deletion_plan(self.runtime, self.root, "delete-retained", None)
         snapshots = {key: dict(kind="snapshot", id=key, compatible=False) for key in ("one", "two")}
         with (patch.object(managed_backup, "permanent_inventory", return_value=snapshots),
               patch.object(managed_backup, "backup_record", return_value={"boundary": {}}),
@@ -1395,8 +1803,7 @@ class KeepDataTest(unittest.TestCase):
         volumes, homes = self.prepare_purge()
         archive = managed_backup.create_archive(self.state, managed_backup.reserve_archive(self.state, "uninstall"),
                     homes, {"owner": self.runtime.owner, "installation": self.runtime.installation,
-                            "runtime": managed_runtime.IMAGE})
-        self.enterContext(patch.object(managed_service, "choose_private", return_value=True))
+                            "runtime": "docker.io/nousresearch/hermes-agent@sha256:" + "a" * 64})
         self.interrupt = True
         def remove(kind, action, name, timeout):
             self.assertEqual((kind, action), ("volume", "rm"))
@@ -1407,17 +1814,25 @@ class KeepDataTest(unittest.TestCase):
                 raise RuntimeError("lost reply")
         self.engine.side_effect = remove
         before_cancel = self.engine.call_count
-        with patch.object(managed_service, "choose_private", return_value=False):
-            with self.assertRaisesRegex(PermissionError, "Deletion cancelled"):
-                managed_service.delete_managed("delete-retained", None)
+        with self.assertRaisesRegex(PermissionError, "Check storage"):
+            managed_service.delete_managed("delete-retained", None)
+        def approve():
+            return managed_service.inspect_storage()["deletionReferences"]["delete-retained"]
+        stale = approve()
+        (homes["cloud-home"] / "marker").write_bytes(b"modified")
+        with self.assertRaisesRegex(protected_engine.EngineRefused, "changed after review"):
+            managed_service.delete_managed("delete-retained", None, stale)
+        self.assertFalse((self.state / managed_service.DATA_JOURNAL).exists())
         self.assertTrue(all(path.exists() for path in volumes.values()))
         self.assertEqual(self.engine.call_count, before_cancel)
         with self.assertRaisesRegex(RuntimeError, "lost reply"):
-            managed_service.delete_managed("delete-retained", None)
-        with patch.dict(self.stores, {"safe": {"data": [77]}}), self.assertRaises(protected_engine.EngineRefused):
-            managed_service.delete_managed("delete-retained", None)
+            managed_service.delete_managed("delete-retained", None, approve())
         with patch.object(managed_service, "owner_configuration", return_value={}):
-            receipt = managed_service.delete_managed("delete-retained", None)
+            reviewed = managed_service.recovery_records()["reference"]
+        with patch.dict(self.stores, {"safe": {"data": [77]}}), self.assertRaises(protected_engine.EngineRefused):
+            managed_service.delete_managed("delete-retained", None, reviewed)
+        with patch.object(managed_service, "owner_configuration", return_value={}):
+            receipt = managed_service.delete_managed("delete-retained", None, reviewed)
         record = managed_service.retention_record()
         self.assertEqual(receipt, {"state": "backups-only", "reference": managed_service.removal_reference(record)})
         self.assertFalse(record["removed"])
@@ -1429,7 +1844,9 @@ class KeepDataTest(unittest.TestCase):
         with patch.object(managed_service, "inspect_records", return_value={"state": "maintenance"}):
             with self.assertRaises(protected_engine.EngineRefused):
                 managed_service.completed_purge_reference()
-        managed_service.begin_reinstall(self.runtime, record, archive["id"], managed_service.removal_reference(record))
+        with self.assertRaises(protected_engine.EngineRefused):
+            managed_service.begin_reinstall(self.runtime, record, archive["id"], managed_service.removal_reference(record))
+        managed_service.begin_reinstall(self.runtime, record, "fresh", managed_service.removal_reference(record))
         for key, path in volumes.items():
             path.mkdir(parents=True, mode=0o700)
             record["reinstall"]["volumes"][key] = [managed_backup.identity(path)]
@@ -1441,7 +1858,7 @@ class KeepDataTest(unittest.TestCase):
         managed_service.restore_reinstall(self.runtime, record)
         managed_service.restore_reinstall(self.runtime, record)
         for path in homes.values():
-            self.assertEqual((path / "marker").read_bytes(), b"retained")
+            self.assertFalse((path / "marker").exists())
         managed_service.check_archive(archive)
 
     def test_reuse_does_not_create_missing_file_store_sections(self):
@@ -1499,6 +1916,7 @@ class PortableSwitchTest(unittest.TestCase):
         self.guard.runtime.installation = "installation"
         self.guard.runtime.stores.return_value = nullcontext({})
         self.guard.runtime.profiles.return_value = {"default": [1]}
+        self.guard.runtime.volume.side_effect = lambda _, area: self.roots[area]
         self.guard.expected = self.inventory()
         self.enterContext(patch.object(managed_guard, "inventory", side_effect=self.inventory))
         for name, value in dict(STATE=self.state, MODEL_ROUTE=self.state / "route",
@@ -1508,6 +1926,77 @@ class PortableSwitchTest(unittest.TestCase):
                                 imported_assignments={}, provision_gateway_token=None).items():
             self.enterContext(patch.object(managed_service, name, return_value=value))
         self.enterContext(patch.object(managed_backup, "stage_portable", side_effect=self.stage))
+
+    def test_recovery_review_binds_removed_files_and_keeps_changed_restored_data(self):
+        service = managed_service
+        self.state.chmod(0o700)
+        transaction = "a" * 32
+        record = {"operation": service.PORTABLE_OPERATION, "transaction": transaction, "origin": "installed",
+                  "before": self.guard.expected, "volumes": {}, "exchanged": list(self.roots)}
+        directory = service.portable_transaction(record)
+        directory.mkdir(mode=0o700)
+        staged = self.stage(None, directory)
+        record["directory"] = managed_backup.identity(directory)
+        service.save_restore_files(directory, "old", self.roots, record)
+        service.save_restore_files(directory, "restored", staged, record)
+        for area, live in self.roots.items():
+            held = live.parent / (".hcm-" + transaction) / "generation"
+            held.parent.mkdir(mode=0o700)
+            live.rename(held)
+            shutil.copytree(staged[area], live)
+            record["volumes"][area] = {"before": managed_backup.identity(held), "after": managed_backup.identity(live)}
+        service.portable_checkpoint(record, "committed")
+        initial = service.portable_recovery_reference(record, self.guard.runtime, root=self.root)
+        marker = self.roots["cloud-home"] / "marker"
+        marker.unlink()
+        revised = service.portable_recovery_reference(record, self.guard.runtime, root=self.root)
+        self.assertNotEqual(initial, revised)
+        with (patch.object(service, "owner_runtime", return_value=({}, self.guard.runtime)),
+              patch.object(managed_runtime, "verify_daemon", return_value=self.root),
+              patch.object(service, "verify_portable_lock"),
+              patch.object(service, "run_portable_handoff") as handoff):
+            with self.assertRaises(protected_engine.EngineRefused) as stale:
+                service.recover_portable(self.root, initial, keep=True)
+            self.assertEqual(stale.exception.code, "recovery-changed")
+            journal = self.state / service.DATA_JOURNAL
+            before = journal.read_bytes()
+            held_extra = self.roots["safe"].parent / (".hcm-" + transaction) / "generation/new-file"
+            held_extra.write_text("keep this old data")
+            with self.assertRaises(protected_engine.EngineRefused) as changed:
+                service.recover_portable(self.root, service.portable_recovery_reference(record, self.guard.runtime), keep=True)
+            self.assertEqual(changed.exception.code, "restore-files-changed")
+            self.assertEqual(journal.read_bytes(), before)
+            self.assertEqual(held_extra.read_text(), "keep this old data")
+            held_extra.unlink()
+            handoff.assert_not_called()
+        issues, accepted, can_keep = service.restored_file_changes(directory, record, self.roots)
+        self.assertEqual(issues, [{"area": "cloud-home", "file": "marker", "missing": 1,
+                                   "oldData": True, "kind": "missing"}])
+        self.assertTrue(can_keep)
+        with (patch.object(managed_runtime, "verify_daemon", return_value=self.root),
+              patch.object(managed_backup, "open_portable", side_effect=AssertionError("source ZIP is unavailable"))):
+            for source in ({"source": "b" * 64}, {"source": "b" * 64, "backup": "c" * 32}):
+                with self.subTest(saved="backup" in source):
+                    self.assertEqual(service.portable_recovery_issues({**record, **source}, self.guard.runtime), (issues, True))
+        self.assertNotIn(b"marker", (directory / "reviewed-restored.json").read_bytes())
+        (staged["safe"] / "marker").write_text("damaged")
+        unnamed, _, can_keep = service.restored_file_changes(directory, record, self.roots)
+        self.assertEqual(unnamed, [{"area": "cloud-home", "file": None, "missing": 1,
+                                    "oldData": True, "kind": "missing"}])
+        self.assertTrue(can_keep)
+        record["keptReview"] = accepted
+        lists = service.read_restore_files(directory, record)
+        service.check_restore_generations(record, self.roots, lists)
+        extra = self.roots["cloud-home"] / "new-file"
+        extra.write_bytes(b"keep me")
+        with self.assertRaises(protected_engine.EngineRefused) as changed:
+            service.check_restore_generations(record, self.roots, lists)
+        self.assertEqual(changed.exception.code, "restore-files-changed")
+        self.assertTrue(extra.exists())
+        self.assertFalse(service.restored_file_changes(directory, record, self.roots)[2])
+        extra.unlink()
+        record.pop("keptReview")
+        self.assertEqual(revised, service.portable_recovery_reference(record, self.guard.runtime, root=self.root))
 
     def inventory(self, *_):
         return {"owner": 1001, "installation": "installation",
@@ -1570,7 +2059,7 @@ class PortableSwitchTest(unittest.TestCase):
         for name, value in dict(CONFIG=config).items():
             self.enterContext(patch.object(service, name, value))
         for name, value in dict(owner_runtime=({}, self.guard.runtime), installed_payload_matches=True,
-                                choose_private=True, removal_review=("review", None)).items():
+                                removal_review=({"running": []}, None)).items():
             self.enterContext(patch.object(service, name, return_value=value))
         self.enterContext(patch.object(managed_guard, "Guard", return_value=self.guard))
         self.enterContext(patch.object(service.subprocess, "run"))
@@ -1589,6 +2078,43 @@ class PortableSwitchTest(unittest.TestCase):
         self.assertFalse(service.pending_maintenance())
         self.assertEqual(self.inventory(), self.guard.expected)
 
+    def test_installed_restore_reviews_library_copy_only_after_service_has_stopped(self):
+        service = managed_service
+        config = self.state / "owner.json"
+        config.touch()
+        self.guard.worker = None
+        copy = self.roots["copy"] / "marker"
+        review = {"running": [], "reference": "owner-review"}
+        archive = b"reviewed source"
+        digest = hashlib.sha256(archive).hexdigest()
+        journal = self.state / service.DATA_JOURNAL
+
+        with (patch.object(service, "CONFIG", config),
+              patch.object(service, "owner_runtime", return_value=({}, self.guard.runtime)),
+              patch.object(service, "removal_review", return_value=(review, None)),
+              patch.object(service, "installed_payload_matches", return_value=True),
+              patch.object(managed_guard, "Guard", return_value=self.guard),
+              patch.object(managed_runtime, "verify_daemon", return_value=self.root),
+              patch.object(service, "verify_portable_lock"), patch.object(service.subprocess, "run") as systemd,
+              patch.object(service, "run_portable_handoff", side_effect=InterruptedError("before staging")) as handoff):
+            reference = service.installed_restore_review(self.guard, self.root)
+            copy.write_text("latest Library publication before shutdown")
+            self.assertEqual(service.installed_restore_review(self.guard, self.root), reference)
+            with service.state_lock() as fd, self.assertRaises(InterruptedError):
+                service.restore_locked(self.root, fd, io.BytesIO(archive), digest, self.root, 1001,
+                                       destination_reference=reference)
+            handoff.assert_called_once()
+            systemd.assert_called_once_with([service.SYSTEMD, "stop", service.SERVICE], check=True, timeout=190)
+            record = managed_guard.private_record(journal)
+            self.assertEqual(record["phase"], "prepared")
+            stopped_reference = service.portable_recovery_reference(record, self.guard.runtime)
+            copy.unlink()
+            with self.assertRaises(protected_engine.EngineRefused) as stale:
+                service.recover_portable(self.root, stopped_reference)
+            self.assertEqual(stale.exception.code, "recovery-changed")
+            self.assertEqual(managed_guard.private_record(journal), record)
+            self.assertEqual(systemd.call_count, 1)
+
     def test_activation_retry_does_not_repeat_exchanges_or_token_publication(self):
         auth = {"generation": "a"*32}
         managed_guard.durable_record(self.state / managed_service.PORTABLE_AUTH, auth)
@@ -1596,7 +2122,6 @@ class PortableSwitchTest(unittest.TestCase):
         marker = self.state / managed_service.PORTABLE_ENABLE
         managed_guard.durable_record(marker, {"boundary": self.guard.expected, "ownerState": managed_backup.identity(self.root),
                                              "auth": managed_guard.reference(auth)})
-        self.enterContext(patch.object(managed_service, "choose_private", return_value=True))
         self.enterContext(patch.object(managed_service, "owner_runtime", return_value=({}, self.guard.runtime)))
         self.enterContext(patch.object(managed_service, "installed_payload_matches", return_value=True))
         self.enterContext(patch.object(managed_guard, "Guard", return_value=self.guard))
@@ -1604,32 +2129,15 @@ class PortableSwitchTest(unittest.TestCase):
         self.enterContext(patch.object(managed_guard, "inventory", return_value=self.guard.expected))
         managed_guard.durable_record(self.state / "boundary.json", self.guard.expected)
         managed_guard.durable_record(marker, {**managed_guard.private_record(marker), "boundary": self.guard.expected})
+        reference = managed_guard.reference(managed_guard.private_record(marker))
         with patch.object(managed_service, "enable_protected_service", side_effect=[OSError("offline"), None]), \
                 patch.object(managed_service, "publish_file") as publish:
             with self.assertRaises(OSError):
-                managed_service.recover_portable(self.root)
+                managed_service.recover_portable(self.root, reference)
             self.assertTrue(marker.exists())
-            managed_service.recover_portable(self.root)
+            managed_service.recover_portable(self.root, reference)
             self.assertFalse(marker.exists())
             publish.assert_not_called()
-
-    def test_snapshot_rebind_carries_held_data_and_resets_proof_rollback_preserves_it(self):
-        source = self.root / "installation"
-        source.mkdir()
-        old = "a"*32
-        held = self.state / ("restore-" + old) / "held"
-        held.mkdir(mode=0o700, parents=True)
-        held.parent.chmod(0o700)
-        (held / "marker").write_bytes(b"inert")
-        original = {"generation": old, "verified": {"default": "proof"}, "held": managed_backup.tree_digest(held)}
-        managed_guard.durable_record(source / managed_service.PORTABLE_AUTH, original)
-        managed_backup.checked_copy(held, source / "held", original["held"])
-        managed_service.restore_control_policy(source, rebind=True)
-        self.assertEqual((managed_service.held_controls() / "marker").read_bytes(), b"inert")
-        self.assertFalse(managed_guard.private_record(self.state / managed_service.PORTABLE_AUTH)["verified"])
-        managed_service.restore_control_policy(source, rebind=False)
-        self.assertEqual(managed_service.held_controls(), held)
-        self.assertEqual(managed_guard.private_record(self.state / managed_service.PORTABLE_AUTH), original)
 
     def test_partial_copy_is_retired_only_from_recorded_wrapper(self):
         def interrupted(source, destination, digest):
@@ -1641,6 +2149,132 @@ class PortableSwitchTest(unittest.TestCase):
         self.assertEqual(self.inventory(), self.guard.expected)
         self.assertFalse(list(self.root.glob("*/.hcm-*")))
         self.assertFalse((self.state / managed_service.DATA_JOURNAL).exists())
+
+    def test_automatic_restore_undo_keeps_a_new_file_and_can_retry_with_an_old_file_missing(self):
+        service = managed_service
+        original = self.inventory()
+        journal = self.state / service.DATA_JOURNAL
+        exchange = managed_backup.exchange_generation
+        first = next(iter(self.roots.values()))
+        (first / "optional").write_text("old file")
+        new_file = None
+
+        def interrupt(live, held):
+            nonlocal new_file
+            self.assertEqual(live, first)
+            exchange(live, held)
+            new_file = held / "new"
+            new_file.write_text("keep this file")
+            (held / "optional").unlink()
+            raise OSError("restore exchange interrupted")
+
+        with patch.object(managed_backup, "exchange_generation", interrupt):
+            with self.assertRaises(protected_engine.EngineRefused) as changed:
+                self.switch()
+        self.assertEqual(changed.exception.code, "restore-files-changed")
+        self.assertEqual(new_file.read_text(), "keep this file")
+        self.assertEqual((first / "marker").read_text(), "new")
+        self.assertTrue(journal.exists())
+
+        new_file.unlink()
+        service.finish_portable(self.guard, managed_guard.private_record(journal), self.roots)
+        self.assertEqual(self.inventory(), original)
+        self.assertEqual((first / "marker").read_text(), "old")
+        self.assertFalse((first / "optional").exists())
+        self.assertFalse(journal.exists())
+
+    def test_missing_old_file_after_staging_does_not_strand_the_restore(self):
+        service = managed_service
+        checkpoint = service.portable_checkpoint
+
+        def remove_old_file(record, phase):
+            checkpoint(record, phase)
+            if phase == "switching" and not record["exchanged"]:
+                (self.roots["safe"] / "marker").unlink()
+
+        with patch.object(service, "portable_checkpoint", side_effect=remove_old_file):
+            self.switch()
+        self.assertEqual((self.roots["safe"] / "marker").read_text(), "new")
+        self.assertFalse((self.state / service.DATA_JOURNAL).exists())
+
+    def test_first_staging_checkpoint_already_allows_an_old_file_to_disappear(self):
+        service = managed_service
+        checkpoint = service.portable_checkpoint
+
+        def interrupt(record, phase):
+            checkpoint(record, phase)
+            if phase == "staging":
+                raise SystemExit("lost immediately after staging began")
+
+        with patch.object(service, "portable_checkpoint", interrupt), self.assertRaises(SystemExit):
+            self.switch()
+        journal = self.state / service.DATA_JOURNAL
+        record = managed_guard.private_record(journal)
+        original = self.inventory()
+        for path in self.roots.values():
+            (path / "marker").unlink()
+        service.finish_portable(self.guard, record, self.roots)
+        self.assertFalse(journal.exists())
+        self.assertEqual(self.inventory(), original)
+        self.assertTrue(all(not list(path.iterdir()) for path in self.roots.values()))
+
+    def test_restore_cleanup_keeps_the_unpacked_copy_until_every_old_area_is_gone(self):
+        service = managed_service
+        retire = managed_backup.remove_generation
+        journal = self.state / service.DATA_JOURNAL
+
+        def interrupt_after_removing_one_old_area(path, token, allowed):
+            existed = (path.parent / (".hcm-" + token) / "generation").exists()
+            retire(path, token, allowed)
+            if existed:
+                raise SystemExit("interrupted after removing one old area")
+
+        with patch.object(managed_backup, "remove_generation", interrupt_after_removing_one_old_area):
+            with self.assertRaises(SystemExit):
+                self.switch()
+            for remaining in reversed(range(len(self.roots))):
+                record = managed_guard.private_record(journal)
+                directory = service.portable_transaction(record)
+                self.assertEqual(len(list(self.root.glob("*/.hcm-*/generation"))), remaining)
+                for area in self.roots:
+                    self.assertEqual((directory / area / "marker").read_text(), "new")
+                if remaining:
+                    with self.assertRaises(SystemExit):
+                        service.finish_portable(self.guard, record, self.roots)
+
+        remove_tree = shutil.rmtree
+
+        def interrupt_after_removing_one_unpacked_area(path, *args, **kwargs):
+            remove_tree(path, *args, **kwargs)
+            if path.parent == directory and path.name in self.roots:
+                raise SystemExit("interrupted after removing one unpacked area")
+
+        with patch.object(shutil, "rmtree", interrupt_after_removing_one_unpacked_area), self.assertRaises(SystemExit):
+            service.finish_portable(self.guard, record, self.roots)
+        marker = self.roots["local-home"] / "marker"
+        marker.unlink()
+        issues, _, keepable = service.restored_file_changes(directory, record, self.roots)
+        self.assertEqual(issues, [{"area": "local-home", "file": None, "missing": 1, "oldData": False, "kind": "missing"}])
+        self.assertTrue(keepable)
+        service.portable_checkpoint({**record, "origin": "installed"}, "committed")
+
+        def handoff(_fd, recovered):
+            self.assertNotIn(b"marker", journal.read_bytes())
+            service.finish_portable(self.guard, recovered, self.roots)
+
+        def activate(_owner, _fd, recovered):
+            self.assertEqual(recovered["phase"], "activating")
+            journal.unlink()
+
+        with (patch.object(service, "owner_runtime", return_value=({}, self.guard.runtime)),
+              patch.object(managed_runtime, "verify_daemon", return_value=self.root),
+              patch.object(service, "verify_portable_lock"), patch.object(service, "run_portable_handoff", side_effect=handoff),
+              patch.object(service, "activate_portable", side_effect=activate) as activation):
+            reference = service.portable_recovery_reference(managed_guard.private_record(journal), self.guard.runtime)
+            service.recover_portable(self.root, reference, keep=True)
+        activation.assert_called_once()
+        self.assertFalse(marker.exists())
+        self.assertFalse(journal.exists())
 
     def test_single_exclusive_lock_survives_handoff_but_cannot_be_reopened_or_replayed(self):
         self.state.chmod(0o700)
@@ -1677,6 +2311,11 @@ class PortableSwitchTest(unittest.TestCase):
         self.enterContext(patch.object(managed_service, "CONFIG", self.state / "missing.json"))
         self.enterContext(patch.object(managed_runtime, "verify_daemon", return_value=self.root))
         with patch.dict(os.environ, SUDO_UID="1001"):
+            with self.assertRaises(protected_engine.EngineRefused) as refused:
+                managed_service.recovery_records()
+            self.assertEqual(refused.exception.code, "installation-format")
+            record["format"] = protected_engine.INSTALLATION_FORMAT
+            managed_guard.durable_record(self.state / managed_service.DATA_JOURNAL, record)
             result = managed_service.recovery_records()
             self.assertEqual((result["state"], result["phase"], result["resume"]),
                              ("maintenance", "preparing", "portable-restore"))
@@ -1724,10 +2363,31 @@ class PortableSwitchTest(unittest.TestCase):
             self.assertFalse(managed_service.interrupted_maintenance())
 
     def test_each_interrupted_exchange_recovers_before_any_normal_access(self):
+        service = managed_service
         original = self.inventory()
         real = managed_backup.exchange_generation
+        journal_path = self.state / service.DATA_JOURNAL
+
+        def stage_with_extra(stream, directory, *args):
+            staged = self.stage(stream, directory, *args)
+            for path in staged.values():
+                (path / "second").write_text("may be removed after review")
+            return staged
+
+        def finish_handoff(_fd, record):
+            service.finish_portable(self.guard, record, self.roots)
+
+        self.enterContext(patch.object(managed_backup, "stage_portable", side_effect=stage_with_extra))
+        self.enterContext(patch.object(service, "owner_runtime", return_value=({}, self.guard.runtime)))
+        self.enterContext(patch.object(managed_runtime, "verify_daemon", return_value=self.root))
+        self.enterContext(patch.object(service, "verify_portable_lock"))
+        self.enterContext(patch.object(service, "restart_prior_installation"))
+        self.enterContext(patch.object(service, "run_portable_handoff", side_effect=finish_handoff))
         for index in range(1, 6):
             count = 0
+            for path in self.roots.values():
+                (path / "optional").write_text("may be removed before review")
+                (path / "second").write_text("may be removed after review")
 
             def interrupt(*args):
                 nonlocal count
@@ -1742,12 +2402,43 @@ class PortableSwitchTest(unittest.TestCase):
                 self.assertTrue(managed_service.interrupted_maintenance())
                 with self.assertRaises(PermissionError), managed_service.file_access():
                     self.fail()
-                journal = managed_guard.private_record(self.state / managed_service.DATA_JOURNAL)
-                managed_service.finish_portable(self.guard, journal, self.roots)
+                journal = {**managed_guard.private_record(journal_path), "origin": "installed"}
+                managed_guard.durable_record(journal_path, journal)
+                journal_before = journal_path.read_bytes()
+                before_recovery = self.inventory()
+                for area, live in self.roots.items():
+                    held = live.parent / (".hcm-" + journal["transaction"]) / "generation"
+                    was_exchanged = managed_backup.identity(live) == journal["volumes"][area]["after"]
+                    used = (live, held) if was_exchanged else (live,)
+                    old = held if was_exchanged else live
+                    (old / "optional").unlink()
+                    for path in used:
+                        inspected = service.portable_recovery_reference(journal, self.guard.runtime)
+                        nested = path / "later"
+                        nested.mkdir()
+                        entry = nested / "new"
+                        entry.write_text("preserve this")
+                        with self.assertRaises(protected_engine.EngineRefused) as changed:
+                            managed_service.finish_portable(self.guard, journal, self.roots)
+                        self.assertEqual(changed.exception.code, "restore-files-changed")
+                        self.assertEqual(self.inventory(), before_recovery)
+                        self.assertEqual(entry.read_text(), "preserve this")
+                        entry.unlink()
+                        nested.rmdir()
+                        self.assertEqual(service.portable_recovery_reference(journal, self.guard.runtime), inspected)
+                        (path / "second").unlink()
+                        with self.assertRaises(protected_engine.EngineRefused) as stale:
+                            service.recover_portable(self.root, inspected)
+                        self.assertEqual(stale.exception.code, "recovery-changed")
+                        self.assertEqual(journal_path.read_bytes(), journal_before)
+                        self.assertEqual(self.inventory(), before_recovery)
+                service.recover_portable(self.root, service.portable_recovery_reference(journal, self.guard.runtime))
                 self.assertFalse(managed_service.interrupted_maintenance())
                 self.assertEqual(self.inventory(), original)
                 for path in self.roots.values():
                     self.assertEqual((path / "marker").read_text(), "old")
+                    self.assertFalse((path / "optional").exists())
+                    self.assertFalse((path / "second").exists())
 
     def test_durable_commit_finishes_forward_and_retains_pending_auth(self):
         original = managed_service.portable_checkpoint

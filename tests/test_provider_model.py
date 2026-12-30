@@ -81,7 +81,7 @@ class InstalledStudioTest(unittest.TestCase):
                       patch.object(route, "real_agent_test", side_effect=RuntimeError("Client failed")) as chat):
                     with self.assertRaisesRegex(RuntimeError, "Client failed"):
                         route.real_studio(owner, source, "fixture", token, pid=456 if source == "lmstudio" else None)
-                    answers = [] if source == "windows-lmstudio" else [("Reviewed SHA-256 of ~/.lmstudio/bin/lms: ", digest)]
+                    answers = [] if source == "windows-lmstudio" else [("Trusted SHA-256 of ~/.lmstudio/bin/lms: ", digest)]
                     if token:
                         answers.append(("Dedicated vendor API token: ", token))
                     self.assertEqual(assign.call_args_list, [call(owner, {"key": "local"}, answers),
@@ -176,7 +176,7 @@ class NativeQualificationTest(unittest.TestCase):
                 startup.assert_called_once_with(SimpleNamespace(pw_uid=1000), source, "key", 12000, mode)
                 self.assertEqual([role for role, _ in history], ["local", "local", "cloud", "cloud", "neither",
                                                                "local", "local", "neither"])
-                self.assertEqual(bool(history[0][1]), source == "ollama")
+                self.assertTrue(all(not entered for _, entered in history))
                 self.assertEqual(local.call_count, 2)
                 self.assertEqual(cloud.call_count, 1)
                 self.assertFalse(record["enabled"])

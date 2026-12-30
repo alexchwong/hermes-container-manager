@@ -97,9 +97,10 @@ class BoundaryCase(unittest.TestCase):
                           remote={})
         self.addCleanup(os.close, self.table.fd)
         self.establish = self.enterContext(patch.object(boundary, "establish", return_value=self.table))
-        self.roles = {role: {"Id": role, "Config": {"Cmd": managed_runtime.GATEWAY_ARGS},
+        self.roles = {role: {"Id": self.guard.expected["roles"][role], "Config": {"Cmd": managed_runtime.GATEWAY_ARGS},
                              "HostConfig": {"Dns": list(managed_runtime.CLOUD_DNS)},
-                             "State": {"Running": False}} for role in ("cloud", "local")}
+                             "State": {"Running": False, "Paused": False, "Pid": 0, "StartedAt": "earlier"}}
+                      for role in ("cloud", "local")}
 
     def reason(self, role="cloud"):
         return self.model.plan(role, self.roles)[0]["launchReason"]
@@ -143,7 +144,7 @@ class RunningBoundaryTest(BoundaryCase):
             self.assertTrue(self.model.plan("local", self.roles)[0]["actionReference"])
             self.assertIsNone(self.model.plan("cloud", self.roles)[0]["actionReference"])
 
-    def test_older_cloud_container_needs_its_reviewed_replacement(self):
+    def test_older_cloud_container_requires_the_original_manager(self):
         self.model.protect()
         self.roles["cloud"]["HostConfig"]["Dns"] = []
         self.assertEqual(self.reason(), service.OLD_CLOUD)
@@ -570,37 +571,64 @@ class PrivateServerTest(BoundaryCase):
         self.assertIsNone(self.model.approval)
         self.assertEqual(self.model.failures["cloud"], service.OWN_SERVER)
 
-    def test_status_never_contains_an_address(self):
+    def test_status_without_a_review_never_contains_an_address(self):
         service.save_servers({self.SERVER})
         self.renewed()
         self.assertNotIn("192.168", str(self.model.server_status()) + str(self.reason()))
 
-    def test_owner_answers_before_any_address_is_contacted(self):
+    def test_a_review_approves_only_one_current_address_without_probing_first(self):
         runtime = self.guard.runtime
-        runtime.cloud_provider.return_value = ("f", "configured", None)
+        runtime.owner = 1031
+        fingerprint = [("config.yaml", "fixture")]
+        runtime.cloud_provider.return_value = (fingerprint, "configured", None)
         self.settings["servers"] = [self.SERVER, self.OTHER, ("172.20.0.1", 9)]
         self.kernel.side_effect = lambda address: "own" if address == "172.20.0.1" else "windows"
-        self.verdicts[self.OTHER] = "other"
-
-        def answer(text):
+        setup = "a" * 64
+        reviews = service.private_server_reviews(runtime, setup, can_approve=True)
+        account = {"owner": runtime.owner}
+        reviewed = next(row["reference"] for row in reviews if row["address"] == self.SERVER[0])
+        own = next(row["reference"] for row in reviews if row["address"] == "172.20.0.1")
+        with (patch.dict(os.environ, SUDO_UID=str(runtime.owner)),
+              patch.object(service, "CODE", Path(service.__file__).resolve().parents[1]),
+              patch.object(service.sys.stdin, "isatty", return_value=True),
+              patch.object(service, "owner_configuration", return_value=account),
+              patch.object(service, "runtime_for", return_value=runtime),
+              patch.object(service.managed_guard, "Guard", return_value=self.guard),
+              patch.object(service.managed_guard, "inventory", return_value=self.guard.expected),
+              patch.object(service, "installed_files", return_value=[]),
+              patch.object(service, "cloud_setup_reference", return_value=setup),
+              patch.object(service, "environment_run_reference", return_value="runs"),
+              patch.object(managed_runtime, "cloud_policy_fingerprint", return_value=fingerprint),
+              patch.object(service, "remove_setup") as cleanup, patch.object(service, "start_after_review"),
+              patch.object(service.subprocess, "run") as stop):
             self.found.assert_not_called()
-            return text
-        with patch("builtins.input", side_effect=["yes", ""]), patch("builtins.print"):
-            self.assertEqual(service.review_servers(runtime, "cloud-approve-servers"), protected_engine.PROVIDER_CANCELLED)
-        self.assertFalse(self.route.exists())
-        self.found.assert_not_called()
-        with patch("builtins.input", side_effect=lambda _: answer("approve")) as asked, patch("builtins.print") as shown:
-            self.assertEqual(service.review_servers(runtime, "cloud-approve-servers"), 0)
-        self.assertEqual(asked.call_count, 2)
-        text = str(shown.mock_calls)
-        self.assertIn("192.168.1.50:8080 is approved. It answered as Ollama.", text)
-        self.assertIn("10.0.0.5:11434 is approved. It did not answer as Ollama or llama.cpp", text)
-        self.assertEqual(service.approved_servers(), {self.SERVER, self.OTHER})
-        with patch("builtins.input", side_effect=["", "withdraw"]) as asked, patch("builtins.print"):
-            self.assertEqual(service.review_servers(runtime, "cloud-withdraw-servers"), 0)
-        self.assertEqual(len(service.approved_servers()), 1)
-        service.save_servers(set())
-        self.assertEqual(managed_guard.private_record(self.route), {"role": "local", "enabled": False})
+            with self.assertRaisesRegex(protected_engine.EngineRefused, "cannot use this Ubuntu address"):
+                service.configure_cloud(own, operation="cloud-approve-servers")
+            self.settings["servers"].remove(self.SERVER)
+            with self.assertRaisesRegex(protected_engine.EngineRefused, "changed after review"):
+                service.configure_cloud(reviewed, operation="cloud-approve-servers")
+            stop.assert_not_called()
+            cleanup.assert_not_called()
+            self.found.assert_not_called()
+            self.assertFalse(self.route.exists())
+            self.settings["servers"].append(self.SERVER)
+
+            def assess(servers):
+                self.assertEqual(servers, {self.SERVER})
+                self.assertEqual(service.approved_servers(), {self.SERVER})
+                return {self.SERVER: "ollama"}
+
+            self.found.side_effect = assess
+            self.assertEqual(service.configure_cloud(reviewed, operation="cloud-approve-servers"), 0)
+            self.found.assert_called_once_with({self.SERVER})
+            self.settings["servers"].remove(self.SERVER)
+            offline = next(row for row in service.private_server_reviews(runtime, setup, can_approve=True)
+                           if row["address"] == self.SERVER[0])
+            self.assertTrue(offline["approved"])
+            self.assertFalse(offline["configured"])
+            self.assertEqual(service.configure_cloud(offline["reference"], operation="cloud-withdraw-servers"), 0)
+            self.found.assert_called_once()
+            self.assertFalse(service.approved_servers())
 
     def test_record_rejects_public_and_loopback_addresses(self):
         for server in (("8.8.8.8", 80), ("127.0.0.1", 80), ("192.168.1.5", "80")):

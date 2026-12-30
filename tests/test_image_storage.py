@@ -34,7 +34,7 @@ class ImageStorageTest(unittest.TestCase):
             check_image_storage()
 
     def test_guard_never_pulls_and_only_inspects_approved_digest(self):
-        from hcm.managed_runtime import IMAGE
+        image = "docker.io/nousresearch/hermes-agent@sha256:" + "a" * 64
 
         with (patch("image_storage.subprocess.check_output", return_value="overlay2 /var/lib/docker\n"),
               patch("image_storage.shutil.disk_usage") as space,
@@ -42,7 +42,7 @@ class ImageStorageTest(unittest.TestCase):
             docker.return_value.returncode = 1
             space.return_value.free = GIB
             with self.assertRaises(RuntimeError):
-                preflight()
+                preflight(image=image)
             docker.assert_called_once()
-            self.assertEqual(docker.call_args.args[0], ["docker", "image", "inspect", IMAGE])
+            self.assertEqual(docker.call_args.args[0], ["docker", "image", "inspect", image])
             space.assert_called_once_with("/var/lib/docker")

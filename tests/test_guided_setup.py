@@ -1,9 +1,9 @@
 """Disposable interrupted installs with real locking and simulated private effects."""
 import io
-from itertools import product
 import json
 import os
 from pathlib import Path
+import secrets
 import tempfile
 import time
 from types import SimpleNamespace
@@ -35,6 +35,7 @@ class SetupTest(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, SUDO_UID=str(os.getuid())))
         account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=str(home))
         self.enterContext(patch.object(service.pwd, "getpwuid", return_value=account))
+        self.backup_key = service.backup_envelope.ensure_key(home)
         original = Path.lstat
 
         def ownership(path):
@@ -55,12 +56,15 @@ class SetupTest(unittest.TestCase):
         self.enable = self.enterContext(patch.object(service, "enable_protected_service"))
         self.enterContext(patch.object(docker, "verify_daemon", return_value=root))
         self.image_present = True
+        agent = agent_candidate()
+        self.enterContext(patch.object(agent_release, "discover", return_value=agent))
 
         def inspect_image(kind, name):
-            self.assertEqual((kind, name), ("image", docker.IMAGE))
+            self.assertEqual((kind, name), ("image", agent["image"]))
             if not self.image_present:
                 raise docker.ImageMissing("Fixture image is absent")
-            return {"Id": "sha256:" + "a"*64, "RepoDigests": [name]}
+            return {"Id": agent["configDigest"], "RepoDigests": [name], "Os": "linux",
+                    "Architecture": agent["platform"].split("/")[1], "RootFS": {"Layers": ["layer"]}}
 
         self.enterContext(patch.object(docker, "inspect", side_effect=inspect_image))
         self.engine = self.enterContext(patch.object(docker, "run_engine", return_value=b""))
@@ -154,8 +158,9 @@ class SetupTest(unittest.TestCase):
             with self.assertRaisesRegex(PermissionError, "config digest"):
                 service.runtime_for(config)
             boundary.write_text(json.dumps({k: v for k, v in record.items() if k != "agent"}))
-            with self.assertRaisesRegex(PermissionError, "missing the Agent identity"):
+            with self.assertRaises(protected_engine.EngineRefused) as old:
                 service.runtime_for(config)
+            self.assertEqual(old.exception.code, "installation-format")
 
     def portable_source(self, runtime=None):
         backup = service.managed_backup
@@ -166,12 +171,21 @@ class SetupTest(unittest.TestCase):
             (roots["cloud-home"] / "note").write_bytes(b"test")
             manifest, _ = backup.portable_plan(
                 roots, {"cloud": ["default"], "local": ["default"]}, {"safe": {}, "library": {}},
-                classify=lambda paths: [False] * len(paths), runtime=runtime)
-            packed = io.BytesIO()
-            with zipfile.ZipFile(packed, "w") as archive:
-                archive.writestr("manifest.json", json.dumps(manifest))
-                archive.writestr("cloud-home/00000001", b"test")
-            return packed.getvalue()
+                classify=lambda paths: [False] * len(paths), runtime=runtime or agent_release.IMAGE + "@sha256:" + "a" * 64)
+            summary = {"format": 4, "id": secrets.token_hex(16), "created": 0, "owner": "fixture",
+                       "versions": {"hcm": "0.1.0-dev", "agent": "1.0.0", "desktop": None},
+                       "profiles": {"cloud": ["default"], "local": ["default"]},
+                       "areas": dict.fromkeys(service.backup_envelope.AREAS, 0), "excluded": 0, "dropped": 0,
+                       "returns": service.backup_envelope.RETURN_CHANGES, "signIns": [], "keyId": self.backup_key["id"]}
+            manifest.update(format=4, about=summary)
+            exterior = io.BytesIO()
+            with tempfile.TemporaryFile(dir=self.root) as inner:
+                with zipfile.ZipFile(inner, "w") as archive:
+                    archive.writestr("manifest.json", json.dumps(manifest))
+                    archive.writestr("cloud-home/00000001", b"test")
+                inner.flush()
+                service.backup_envelope.pack(exterior, inner, summary, self.backup_key, self.root)
+            return exterior.getvalue()
 
     def test_protected_failures_give_only_safe_next_steps(self):
         agent = agent_candidate()
@@ -181,8 +195,11 @@ class SetupTest(unittest.TestCase):
             agent_release.review(agent)
 
         def refusal(operation, target, error, expected, *args):
+            if operation == "portable-restore":
+                args += ("--archive-digest", "a" * 64, "--summary-reference", "b" * 64, "--key-selection", "c" * 32)
             with (patch("sys.argv", ["service", operation, *args]), patch.object(os, "geteuid", return_value=0),
                   patch("sys.stderr", new_callable=io.StringIO) as output,
+                  patch.object(service.backup_envelope, "read_key_selection", return_value=None),
                   patch.object(service, target, side_effect=error), self.assertRaises(SystemExit) as stopped):
                 service.main()
             self.assertEqual(output.getvalue(), "HCM-FAILURE:" + expected + "\n")
@@ -192,9 +209,11 @@ class SetupTest(unittest.TestCase):
         owner = str(self.state)
         for op, target, args in (("install", "install", [owner]), ("agent-upgrade", "change_agent", []),
                                  ("portable-restore", "restore_input", [owner])):
-            with patch.object(agent_release, "_discover", side_effect=OSError(secret)), patch("os.fstat", return_value=Path(__file__).stat()):
+            with patch.object(agent_release, "discover", side_effect=agent_release.ReleaseUnavailable(secret)), \
+                    patch("os.fstat", return_value=Path(__file__).stat()):
                 refusal(op, target, release, "agent-unavailable", *args)
-            with patch.object(agent_release, "_discover", return_value=dict(agent, releaseId=43)), patch("os.fstat", return_value=Path(__file__).stat()):
+            with patch.object(agent_release, "discover", return_value=dict(agent, releaseId=43)), \
+                    patch("os.fstat", return_value=Path(__file__).stat()):
                 refusal(op, target, release, "agent-changed", *args)
         for op, target, args in (("agent-rollback", "change_agent", []), ("delete-retained", "delete_managed", []),
                                  ("portable-restore", "restore_saved", [owner, "--backup", "b"*32])):
@@ -205,18 +224,55 @@ class SetupTest(unittest.TestCase):
         refusal("install", "install", ValueError(secret), "protected-service", owner)
 
     def test_clean_inspection_missing_image_suggests_explicit_restore_without_pulling(self):
+        packed = self.portable_source()
         with (patch.object(service, "verify_absence"), patch.object(agent_release, "discover", return_value=agent_candidate()),
               patch.object(docker, "inspect", side_effect=docker.ImageMissing("missing")),
               self.assertRaises(protected_engine.EngineRefused) as stopped):
-            service.restore_input(self.state, io.BytesIO(b"zip"), 3, inspect_only=True)
+            service.restore_input(self.state, io.BytesIO(packed), len(packed), inspect_only=True)
         self.assertEqual(stopped.exception.code, "restore-preparation")
         self.assertIn("Restore from ZIP", protected_engine.FAILURES[stopped.exception.code])
         self.engine.assert_not_called()
 
+    def test_restore_checks_encrypted_summary_and_review_before_docker(self):
+        packed = self.portable_source()
+        summary = service.backup_envelope.read_summary(io.BytesIO(packed))
+        with zipfile.ZipFile(io.BytesIO(packed)) as source:
+            self.assertEqual(source.namelist(), ["about.json", "data.zip.gpg"])
+            encrypted = source.read("data.zip.gpg")
+
+        def zip_bytes(entries):
+            output = io.BytesIO()
+            with zipfile.ZipFile(output, "w") as target:
+                for name, member in entries:
+                    target.writestr(name, member)
+            return output.getvalue()
+
+        about = ("about.json", json.dumps(summary))
+        data = ("data.zip.gpg", encrypted)
+        tampered = zip_bytes([("about.json", json.dumps({**summary, "owner": "changed"})), data])
+        damaged = zip_bytes([about, (data[0], encrypted[:-1] + bytes([encrypted[-1] ^ 1]))])
+        truncated = zip_bytes([about, (data[0], encrypted[:-1])])
+        invalid = [tampered, damaged, truncated, zip_bytes([data]), zip_bytes([about, data, ("extra", "item")]),
+                   zip_bytes([(about[0], " " * (service.backup_envelope.SUMMARY_LIMIT + 1)), data]),
+                   zip_bytes([(about[0], json.dumps({**summary, "format": 3})), data])]
+        with patch.object(docker, "verify_daemon") as daemon:
+            for data, evidence in ((packed, {"reviewed_digest": "0" * 64}),
+                                   (packed, {"summary_reference": "0" * 64}),
+                                   *((entry, {}) for entry in invalid)):
+                with self.subTest(size=len(data), evidence=evidence), self.assertRaises((ValueError, protected_engine.EngineRefused)):
+                    service.restore_input(self.state, io.BytesIO(data), len(data), **evidence)
+            with self.assertRaises(ValueError):
+                service.restore_input(self.state, io.BytesIO(packed), len(packed),
+                                      key={**self.backup_key, "key": "0" * 64})
+            daemon.assert_not_called()
+            self.engine.assert_not_called()
+            self.assertFalse((service.STATE / service.DATA_JOURNAL).exists())
+
     def recorded_destination(self):
         agent = agent_candidate()
         service.STATE.mkdir(mode=0o700)
-        self.config = dict(owner=os.getuid(), installation="a"*32, key="fixture", agent=agent)
+        self.config = dict(owner=os.getuid(), installation="a"*32, key="fixture", agent=agent,
+                           format=protected_engine.INSTALLATION_FORMAT)
         service.managed_guard.durable_record(service.CONFIG, self.config)
         service.RETAINED.touch()
         self.retention = self.enterContext(patch.object(service, "retention_record"))
@@ -225,12 +281,16 @@ class SetupTest(unittest.TestCase):
         self.enterContext(patch.object(service, "containers_present", return_value={}))
         self.networks = self.enterContext(patch.object(service, "managed_networks", return_value={}))
         self.enterContext(patch.object(agent_release, "discover", side_effect=AssertionError("new target")))
-        self.review = self.enterContext(patch.object(service, "review_portable", return_value=False))
+        self.review = self.enterContext(patch.object(service, "restore_locked", side_effect=PermissionError("Fixture stopped before apply")))
+        volumes = {area: self.root / area for area in docker.VOLUMES}
+        for directory in volumes.values():
+            directory.mkdir()
+        self.enterContext(patch.object(docker.ManagedDocker, "volume", side_effect=lambda _, area: volumes[area]))
         self.pulls = []
         self.image_present = False
 
         def target():
-            return agent["image"] if "agent" in self.config else docker.IMAGE
+            return agent["image"] if "agent" in self.config else agent_release.IMAGE + "@sha256:" + "a" * 64
 
         def inspect(kind, name):
             self.assertEqual((kind, name), ("image", target()))
@@ -263,8 +323,7 @@ class SetupTest(unittest.TestCase):
               patch.object(service, "completed_purge_reference", return_value="reviewed"),
               patch.object(service, "begin_reinstall") as begin,
               patch.object(service, "restore_reinstall")):
-            for mode, choice in (("keep", "reuse"), ("delete", "fresh"), ("backup", "b"*32),
-                                 ("backups-only", "fresh")):
+            for mode, choice in (("keep", "reuse"), ("backups-only", "fresh")):
                 for local in ("absent", "present", "unknown"):
                     with self.subTest(mode=mode, choice=choice, local=local):
                         service.RETAINED.touch()
@@ -291,16 +350,28 @@ class SetupTest(unittest.TestCase):
                                 self.assertEqual(begin.call_args.args[-2:], (choice, "reviewed"))
                         self.assertEqual(self.pulls, [agent["image"]] if local == "absent" else [])
                         self.assertEqual(service.owner_configuration(), self.config)
+            for retired in ("delete", "backup"):
+                service.RETAINED.touch()
+                self.retention.return_value = dict(schema=2, mode=retired, boundary={"volumes": volumes})
+                self.pulls.clear()
+                with self.assertRaises(protected_engine.EngineRefused) as refusal:
+                    service.install(self.state, reinstall=True, choice="fresh", reviewed="reviewed")
+                self.assertEqual(refusal.exception.code, "installation-format")
+                self.assertFalse(self.pulls)
 
-    def saved_portable(self, packed, source):
+    def saved_portable(self, packed, source, *, corrupt=False):
         backup = service.managed_backup
         target = backup.reserve_archive(service.STATE, "portable")
+        summary = service.backup_envelope.read_summary(io.BytesIO(packed))
+        target.update(name=target["name"].replace(target["id"], summary["id"]), id=summary["id"])
+        if corrupt:
+            packed = packed[:-10]
         path, receipt, _ = backup.archive_paths(service.STATE, target)
         path.write_bytes(packed)
         path.chmod(0o600)
         with path.open("rb") as stream:
             fd = stream.fileno()
-            record = dict(target, size=len(packed), format=3, runtime=source, installation=self.config["installation"],
+            record = dict(target, size=len(packed), format=4, runtime=source, installation=self.config["installation"], summary=summary,
                           owner=os.getuid(), digest=backup.file_digest(fd), file=backup.file_identity(fd))
         service.managed_guard.durable_record(receipt, record)
         return target["id"], path
@@ -311,7 +382,7 @@ class SetupTest(unittest.TestCase):
         source = agent["image"].replace("c"*64, "b"*64)
         packed = self.portable_source(source)
         good, _ = self.saved_portable(packed, source)
-        damaged, _ = self.saved_portable(packed[:-10], source)
+        damaged, _ = self.saved_portable(self.portable_source(source), source, corrupt=True)
 
         def check(saved, inspect, *, corrupt=False):
             if saved:
@@ -319,18 +390,13 @@ class SetupTest(unittest.TestCase):
             data = packed[:-10] if corrupt else packed
             service.restore_input(self.state, io.BytesIO(data), len(data), inspect_only=inspect)
 
-        for legacy, saved in product((False, True), repeat=2):
-            if legacy:
-                self.config.pop("agent", None)
-            else:
-                self.config["agent"] = agent
-            service.managed_guard.durable_record(service.CONFIG, self.config)
+        for saved in (False, True):
             service.RETAINED.touch()
             for destination in ("inspect", "kept", "installed"):
                 inspect = destination == "inspect"
                 if destination == "installed":
                     service.RETAINED.unlink()
-                with self.subTest(destination=destination, legacy=legacy, saved=saved):
+                with self.subTest(destination=destination, saved=saved):
                     self.image_present = True
                     with patch.object(docker, "run_engine", side_effect=docker.RuntimeRefused("offline")) as run:
                         with self.assertRaisesRegex(docker.RuntimeRefused, "offline"):
@@ -341,13 +407,13 @@ class SetupTest(unittest.TestCase):
                     self.assertEqual(bad.exception.code, "archive-rejected")
                     self.review.assert_not_called()
 
-                with self.subTest(missing=destination, legacy=legacy, saved=saved):
+                with self.subTest(missing=destination, saved=saved):
                     self.image_present = False
                     self.pulls.clear()
                     if destination == "kept":
-                        with self.assertRaisesRegex(PermissionError, "Cancelled"):
+                        with self.assertRaisesRegex(PermissionError, "Fixture stopped before apply"):
                             check(saved, inspect)
-                        self.assertEqual(self.pulls, [docker.IMAGE if legacy else agent["image"]])
+                        self.assertEqual(self.pulls, [agent["image"]])
                         self.review.assert_called_once()
                         self.review.reset_mock()
                     else:
@@ -378,11 +444,11 @@ class SetupTest(unittest.TestCase):
                         self.image_present = present
                         self.pulls.clear()
                         self.review.reset_mock()
-                        with self.assertRaisesRegex(PermissionError, "Cancelled"):
+                        with self.assertRaisesRegex(PermissionError, "Fixture stopped before apply"):
                             restore(saved)
                         self.assertEqual(self.pulls, [] if present else [agent["image"]])
                         self.review.assert_called_once()
-                        self.assertIn("Destination: " + origin, self.review.call_args.kwargs["heading"])
+                        self.assertIsNone(self.review.call_args.kwargs["clean_runtime"])
                         self.assertFalse((service.STATE / service.DATA_JOURNAL).exists())
                         self.assertEqual(service.owner_configuration(), self.config)
 
@@ -392,7 +458,8 @@ class SetupTest(unittest.TestCase):
         for saved in (False, True):
             with self.assertRaises(docker.ImageMissing):
                 restore(saved, inspect=True)
-            with patch.dict(os.environ, SUDO_UID=str(os.getuid()+1)), self.assertRaises(PermissionError):
+            with (patch.dict(os.environ, SUDO_UID=str(os.getuid()+1)),
+                  self.assertRaises((PermissionError, service.backup_envelope.BackupKeyError))):
                 restore(saved)
             with patch.object(docker, "inspect", side_effect=docker.RuntimeRefused("offline")), self.assertRaises(docker.RuntimeRefused):
                 restore(saved)
@@ -441,6 +508,10 @@ class SetupTest(unittest.TestCase):
         image = {"Id": agent["configDigest"], "Os": "linux", "Architecture": agent["platform"].split("/")[1],
                  "RepoDigests": [agent["image"]], "RootFS": {"Layers": ["layer"]}}
         cold = False
+        roots = {}
+        for area in docker.VOLUMES:
+            roots[area] = self.root / area
+            roots[area].mkdir()
 
         def engine(*args, **kwargs):
             nonlocal cold
@@ -460,23 +531,21 @@ class SetupTest(unittest.TestCase):
 
         with (patch.object(agent_release, "discover", return_value=agent) as discover,
               patch.object(docker, "inspect", side_effect=inspect_image),
-              patch.object(service, "choose_private", return_value=True) as approve,
-              patch.object(service, "review_portable", return_value=True) as restore,
+              patch.object(docker.ManagedDocker, "volume", side_effect=lambda root, area: roots[area]),
+              patch.object(docker.ManagedDocker, "volume_gone", return_value=False),
+              patch("builtins.input", side_effect=AssertionError("Unexpected terminal approval")) as approve,
               patch.object(service, "run_portable_handoff", side_effect=InterruptedError)):
             self.engine.side_effect = engine
-            # Refuse format 1 before recording the restore, then prepare format 3 on a cold store.
+            # A different ZIP is refused before doing any work. A cold store uses the reviewed release.
             packed = self.portable_source()
-            restore.return_value = False
-            with self.assertRaisesRegex(PermissionError, "Cancelled"):
-                service.restore_input(self.state, io.BytesIO(packed), len(packed))
+            with self.assertRaises(protected_engine.EngineRefused):
+                service.restore_input(self.state, io.BytesIO(packed), len(packed), reviewed_digest="0"*64)
             self.assertFalse(service.CONFIG.exists())
             self.assertFalse((service.STATE / service.DATA_JOURNAL).exists())
             self.assertFalse(any(call.args[:2] == ("image", "pull") for call in self.engine.call_args_list))
-            self.assertIn("1.2.3", approve.call_args.args[1][0])
 
             packed = self.portable_source(source)
             cold = True
-            restore.return_value = True
             with patch.object(service, "install", side_effect=InterruptedError):
                 with self.assertRaises(InterruptedError):
                     service.restore_input(self.state, io.BytesIO(packed), len(packed))
@@ -486,10 +555,45 @@ class SetupTest(unittest.TestCase):
             self.snapshot.return_value = {"owner": os.getuid(), "image": image["Id"], "agent": agent}
             self.snapshot.side_effect = lambda *_: {
                 **self.snapshot.return_value, "installation": json.loads(service.CONFIG.read_text())["installation"]}
-            with self.assertRaises(InterruptedError):
+            last_area = next(reversed(roots))
+
+            def prepare(*, created, remember, prepared_area, **options):
+                journal = service.STATE / service.DATA_JOURNAL
+                for area, path in roots.items():
+                    if area not in created:
+                        remember(area, None)
+                        remember(area, service.managed_backup.identity(path))
+                        extra = path / "during-install"
+                        if area == last_area:
+                            extra.write_text(area)
+                        prepared_area(area, path)
+                        self.assertIn(area, service.managed_guard.private_record(journal)["emptyAreas"])
+                        if area != last_area:
+                            extra.write_text(area)
+
+            self.prepare.side_effect = prepare
+            reference = service.inspect_records()["reference"]
+            with self.assertRaises(protected_engine.EngineRefused):
                 service.restore_input(self.state, io.BytesIO(packed), len(packed))
-            self.assertEqual(json.loads(service.CONFIG.read_text())["agent"], agent)
+            with self.assertRaises(protected_engine.EngineRefused) as added:
+                service.restore_input(self.state, io.BytesIO(packed), len(packed), recovery_reference=reference)
+            self.assertEqual(added.exception.code, "restore-files-changed")
             journal = service.STATE / service.DATA_JOURNAL
+            self.assertEqual(json.loads(journal.read_text())["phase"], "preparing")
+            report = service.inspect_records()
+            self.assertEqual({item["area"]: item["file"] for item in report["restoreIssues"]},
+                             dict.fromkeys(roots, "during-install"))
+            self.assertNotIn(b"during-install", journal.read_bytes())
+            for area, path in roots.items():
+                self.assertEqual((path / "during-install").read_text(), area)
+                (path / "during-install").unlink()
+            with self.assertRaises(protected_engine.EngineRefused) as stale:
+                service.restore_input(self.state, io.BytesIO(packed), len(packed), recovery_reference=report["reference"])
+            self.assertEqual(stale.exception.code, "recovery-changed")
+            reference = service.inspect_records()["reference"]
+            with self.assertRaises(InterruptedError):
+                service.restore_input(self.state, io.BytesIO(packed), len(packed), recovery_reference=reference)
+            self.assertEqual(json.loads(service.CONFIG.read_text())["agent"], agent)
             record = json.loads(journal.read_text())
             self.assertEqual(record["phase"], "prepared")
             self.assertEqual(record["agent"], agent)
@@ -497,15 +601,33 @@ class SetupTest(unittest.TestCase):
 
             discover.reset_mock()
             approve.reset_mock()
-            restore.reset_mock()
+            _, runtime = service.owner_runtime()
+            reference = service.portable_recovery_reference(record, runtime)
+            for area, path in roots.items():
+                with self.subTest(area=area):
+                    extra = path / "new-file"
+                    extra.write_text("private")
+                    with self.assertRaises(protected_engine.EngineRefused) as stale:
+                        service.restore_input(self.state, io.BytesIO(packed), len(packed), recovery_reference=reference)
+                    self.assertEqual(stale.exception.code, "recovery-changed")
+                    changed = service.portable_recovery_reference(record, runtime)
+                    issues, keepable = service.portable_recovery_issues(record, runtime)
+                    self.assertFalse(keepable)
+                    self.assertEqual([(issue["area"], issue["file"]) for issue in issues], [(area, "new-file")])
+                    with self.assertRaises(protected_engine.EngineRefused) as retained:
+                        service.restore_input(self.state, io.BytesIO(packed), len(packed), recovery_reference=changed)
+                    self.assertEqual(retained.exception.code, "restore-files-changed")
+                    self.assertEqual(extra.read_text(), "private")
+                    self.assertNotIn(b"new-file", journal.read_bytes())
+                    extra.unlink()
+                    self.assertEqual(service.portable_recovery_reference(record, runtime), reference)
             with self.assertRaises(InterruptedError):
-                service.restore_input(self.state, io.BytesIO(packed), len(packed))
+                service.restore_input(self.state, io.BytesIO(packed), len(packed), recovery_reference=reference)
             with self.assertRaises(protected_engine.EngineRefused):
                 other = self.portable_source()
                 service.restore_input(self.state, io.BytesIO(other), len(other))
             discover.assert_not_called()
             approve.assert_not_called()
-            restore.assert_not_called()
             self.enable.assert_not_called()
 
     def test_clean_restore_refuses_a_changed_release_even_on_a_local_hit(self):
@@ -513,11 +635,11 @@ class SetupTest(unittest.TestCase):
         agent = agent_candidate()
         image = {"Id": agent["configDigest"], "Os": "linux", "Architecture": agent["platform"].split("/")[1],
                  "RepoDigests": [agent["image"]], "RootFS": {"Layers": ["layer"]}}
-        with (patch.object(agent_release, "discover", side_effect=[agent, {**agent, "releaseId": 43}]),
-              patch.object(service, "choose_private", return_value=True),
+        with (patch.object(agent_release, "discover", return_value={**agent, "releaseId": 43}),
+              patch("builtins.input", side_effect=AssertionError("Unexpected terminal approval")),
               patch.object(docker, "inspect", return_value=image)):
             with self.assertRaisesRegex(ValueError, "official Agent release changed"):
-                service.restore_input(self.state, io.BytesIO(packed), len(packed))
+                service.restore_input(self.state, io.BytesIO(packed), len(packed), agent=agent)
         self.assertTrue(all(call.args[1] == "ls" for call in self.engine.call_args_list))
         self.writes.assert_not_called()
 

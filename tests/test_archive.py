@@ -63,21 +63,21 @@ from hcm import server
 assert Path(server.__file__).resolve().parent == Path.cwd() / "hcm"
 state = Path.cwd() / "state"
 state.mkdir(mode=0o700)
-for selector in (None, "preserved", "manager"):
+for old_asset in ("index.html", "app.js", "style.css", "assignments.js"):
+    Path("hcm", old_asset).unlink(missing_ok=True)
+for selector in (None, "preserved"):
     os.environ.pop("HCM_UI", None)
     if selector:
         os.environ["HCM_UI"] = selector
-    manager = selector != "preserved"
     with server.LocalServer(Path.cwd(), state, "Ubuntu WSL2") as app:
         threading.Thread(target=app.serve_forever, daemon=True).start()
         base = "http://" + app.authority
         url = base + "/#" + app.token
         with server.session_handoff(state, url):
-            os.environ["HCM_UI"] = "preserved" if manager else "manager"
+            os.environ["HCM_UI"] = "manager" if selector else "preserved"
             assert server.live_session(state) == url
-            files = {"": "manager.html" if manager else "index.html", "style.css":"style.css"}
-            for name in ["assignments.js"] + (["manager.js","manager.css"] if manager else ["app.js"]):
-                files[name] = name
+            files = {name: name for name in ("manager.js", "manager.css", "manager_base.css", "manager_assignments.js")}
+            files[""] = "manager.html"
             for name, expected in files.items():
                 with urllib.request.urlopen(base+"/"+name) as reply:
                     assert reply.read() == Path("hcm",expected).read_bytes()
@@ -85,7 +85,7 @@ for selector in (None, "preserved", "manager"):
                     assert reply.headers["Cache-Control"] == "no-store"
             helper = "hermes-config-manager-windows.ps1"
             assert urllib.request.urlopen(base+"/"+helper).read() == Path(helper).read_bytes()
-            for target, origin in [("/app.js" if manager else "/manager.js",base), ("/","https://invalid.example")]:
+            for target, origin in [("/app.js", base), ("/", "https://invalid.example")]:
                 try:
                     urllib.request.urlopen(urllib.request.Request(base+target,headers={"Origin":origin}))
                     raise AssertionError("unexpected asset access")

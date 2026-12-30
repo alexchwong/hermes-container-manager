@@ -81,128 +81,138 @@ class FolderTests(unittest.TestCase):
                                             "folder": backup.identity(roots[store] / "default")}
                        for store, role in managed_folders.ROLES.items()}
         stream = io.BytesIO()
-        with patch.object(managed_runtime, "private_path_batch", side_effect=lambda paths: [False]*len(paths)):
-            manifest, disclosure = backup.portable_zip(stream, roots, self.profiles, self.fixture.broker.stores,
-                                                       assignments, self.root)
-            binding = {"owner": os.getuid(), "installation": "a"*32, "runtime": managed_runtime.IMAGE}
-            def publish(approve):
-                return backup.create_portable(self.root, binding, roots, self.profiles, self.fixture.broker.stores,
-                                              assignments, approve)
-            with self.assertRaises(backup.BackupRejected):
-                publish(lambda *_: False)
-            self.assertFalse(list((self.root / "backups").iterdir()))
-            receipt = publish(lambda *_: True)
-            with backup.checked_portable(self.root, receipt["id"], binding) as (payload, _, saved, reviewed):
-                self.assertEqual(saved, manifest)
-                self.assertEqual(reviewed["cloud-home"]["auth.json"], "exclude")
-                self.assertEqual(reviewed["local-home"]["config.yaml"]["dropped"], ["model.api_key"])
-                self.assertTrue(payload.read(2) == b"PK")
-            inventory = backup.archive_inventory(self.root, "a"*32, os.getuid(), {managed_runtime.IMAGE})
-            self.assertEqual(inventory["portable"][0]["id"], receipt["id"])
-            self.assertFalse(inventory["archives"])
-            with patch.object(backup, "RECEIPT_LIMIT", 550, create=True):
-                extra = publish(lambda *_: True)
-            detail = self.root / "backups" / (extra["name"] + ".review")
-            self.assertTrue(detail.exists())
-            with backup.checked_portable(self.root, extra["id"], binding) as (_, _, _, rows):
-                self.assertEqual(rows["cloud-home"]["auth.json"], "exclude")
-            targets = backup.permanent_inventory(self.root, binding, {managed_runtime.IMAGE}, (), ())
-            self.assertIn(detail.name, targets[extra["id"]]["objects"])
-            detail.write_bytes(b"{}")
-            with self.assertRaises(backup.BackupRejected):
-                with backup.checked_portable(self.root, extra["id"], binding):
-                    self.fail("accepted changed private disclosure")
-            for name in targets[extra["id"]]["objects"]:
-                (self.root / "backups" / name).unlink()
-            def drift(*_):
-                (roots["cloud-home"] / "history.txt").write_text("changed")
-                return True
-            with self.assertRaises(backup.BackupRejected):
-                publish(drift)
-            self.assertEqual(len(list((self.root / "backups").iterdir())), 2)
-            observed, decisions = backup.check_portable(stream, self.root, 1000000)
-            self.assertEqual(observed, manifest)
-            stage = self.root / "destination"
-            stage.mkdir(mode=0o700)
-            restored = backup.stage_portable(stream, stage, self.fixture.broker.stores, observed, decisions)
-            self.assertEqual(set(restored), set(managed_runtime.VOLUMES))
-            for source in backup.HOMES:
-                self.assertFalse((restored[source] / "auth.json").exists())
-                job, = json.loads((restored[source] / "cron/jobs.json").read_bytes())["jobs"]
-                self.assertEqual((job["enabled"], job["state"]), (False, "paused"))
-                self.assertFalse((restored[source] / "plugins/init.py").exists())
-                self.assertEqual((stage / "held" / source / "plugins/init.py").read_bytes(), b"plugin")
-                self.assertEqual((restored[source] / "history.txt").read_text(), "ordinary")
-            for store in ("library", "safe"):
-                self.assertEqual(len(list((restored[store] / ".staging").glob("*.zip"))), 2)
-                self.assertFalse(list((restored[store] / "files").rglob("*.zip")))
-            self.assertFalse(list((restored["copy"] / "current").rglob("*.zip")))
-            again = io.BytesIO()
-            fresh = {**roots, **{key: restored[key] for key in backup.HOMES}}
-            backup.portable_zip(again, fresh, self.profiles, self.fixture.broker.stores,
-                                assignments, self.root, stage / "held")
-            checked, classification = backup.check_portable(again, self.root, 1000000)
-            for source in backup.HOMES:
-                self.assertEqual(classification[source]["cron/jobs.json"], "pause")
-                (fresh[source] / "plugins").mkdir()
-                (fresh[source] / "plugins/init.py").write_bytes(b"different")
-            collision = io.BytesIO()
-            backup.portable_zip(collision, fresh, self.profiles, self.fixture.broker.stores,
-                                assignments, self.root, stage / "held")
-            second, actions = backup.check_portable(collision, self.root, 1000000)
-            self.assertEqual(second["format"], 2)
-            with tempfile.TemporaryFile() as private:
-                import hashlib
-                digest = backup.export_controls(collision, second, private)
-                self.assertEqual(hashlib.file_digest(private, "sha256").hexdigest(), digest)
-                with zipfile.ZipFile(private) as controls:
-                    self.assertEqual(len(controls.namelist()), 4)
-                    self.assertEqual(controls.read("cloud-home/plugins/init.py"), b"different")
-                    self.assertEqual(controls.read("v00000001/cloud-home/plugins/init.py"), b"plugin")
-            other = self.root / "second"
-            other.mkdir(mode=0o700)
-            restored_again = backup.stage_portable(collision, other, self.fixture.broker.stores, second, actions)
-            for source in backup.HOMES:
-                self.assertFalse((restored_again[source] / "plugins").exists())
-                self.assertEqual((other / "held" / source / "plugins/init.py").read_bytes(), b"different")
-                self.assertEqual((other / "held/v00000001" / source / "plugins/init.py").read_bytes(), b"plugin")
-            self.assertEqual(len(manifest["private"]), 2)
-            for source in backup.HOMES:
-                self.assertEqual(decisions[source]["cron/jobs.json"], "pause")
-                self.assertEqual(disclosure[source]["config.yaml"]["dropped"], ["model.api_key"])
-                self.assertEqual(disclosure[source]["auth.json"], "exclude")
-            with zipfile.ZipFile(stream) as archive:
-                body = {name: archive.read(name) for name in archive.namelist()}
-                for item in body.values():
-                    self.assertNotIn(b"private-marker", item)
-                for index, record in enumerate(manifest["private"]):
-                    with zipfile.ZipFile(io.BytesIO(body[f"private/{index:08d}"])) as folder:
-                        self.assertEqual(folder.read("retired/private.txt"), (record["store"] + "-only-copy").encode())
-                        self.assertNotIn("retired/auth.json", folder.namelist())
-            with self.assertRaises(backup.BackupRejected):
-                backup.check_portable(stream, self.root, 1)
-            for attack in ("extra", "digest", "private", "unknown pin", "duplicate field", "parent"):
-                altered = io.BytesIO()
-                data = dict(body)
-                header = json.loads(data["manifest.json"])
-                if attack == "extra":
-                    data["undeclared"] = b"bad"
-                elif attack == "digest":
-                    data["cloud-home/00000001"] = b"replaced"
-                elif attack == "private":
-                    header["trees"]["local-home"][1]["path"] = "auth.json"
-                elif attack == "unknown pin":
-                    header["runtime"] = "unknown"
-                elif attack == "parent":
-                    header["trees"]["safe"][1]["path"] = "../outside"
-                data["manifest.json"] = json.dumps(header).encode()
-                if attack == "duplicate field":
-                    data["manifest.json"] = b'{"format":1,' + data["manifest.json"][1:]
-                with zipfile.ZipFile(altered, "w") as archive:
-                    for name, blob in data.items():
-                        archive.writestr(name, blob)
-                with self.subTest(attack=attack), self.assertRaises(backup.BackupRejected):
-                    backup.check_portable(altered, self.root, 1000000)
+        def classify(paths):
+            return [False] * len(paths)
+        from hcm import backup_envelope
+        image = "docker.io/nousresearch/hermes-agent@sha256:" + "a" * 64
+        binding = {"owner": os.getuid(), "installation": "a"*32, "runtime": image}
+        key = backup_envelope.ensure_key(self.root)
+        versions = {"hcm": "0.1.0-dev", "agent": "1.0.0", "desktop": None}
+        summary = {"id": "a" * 32, "format": backup_envelope.FORMAT, "created": 0,
+                   "owner": "fixture", "versions": versions, "keyId": key["id"]}
+
+        def make_portable(output, sources, held=None):
+            return backup.portable_zip(output, sources, self.profiles, self.fixture.broker.stores,
+                                       assignments, self.root, held, classify=classify, runtime=image, summary=summary)
+
+        manifest, disclosure = make_portable(stream, roots)
+
+        def publish(approve):
+            return backup.create_portable(self.root, binding, roots, self.profiles, self.fixture.broker.stores,
+                                          assignments, approve, key=key, versions=versions, classify=classify)
+        with self.assertRaises(backup.BackupRejected):
+            publish(lambda *_: False)
+        self.assertFalse(list((self.root / "backups").iterdir()))
+        receipt = publish(lambda *_: True)
+        with backup.checked_portable(self.root, receipt["id"], binding, key=key, classify=classify) as (payload, _, saved, reviewed):
+            self.assertEqual(saved["trees"], manifest["trees"])
+            self.assertEqual(saved["about"], receipt["summary"])
+            self.assertGreaterEqual(saved["about"]["excluded"], 4)
+            self.assertEqual(saved["about"]["dropped"], 2)
+            self.assertNotIn("auth.json", reviewed["cloud-home"])
+            with zipfile.ZipFile(payload) as outer:
+                self.assertEqual(set(outer.namelist()), {"about.json", "data.zip.gpg"})
+                self.assertNotIn(b"auth.json", outer.read("about.json"))
+                self.assertNotIn(b"ordinary", outer.read("data.zip.gpg"))
+        inventory = backup.archive_inventory(self.root, "a"*32, os.getuid(), {image})
+        self.assertEqual(inventory["portable"][0]["id"], receipt["id"])
+        self.assertFalse(inventory["archives"])
+        with patch.object(backup, "owner_backup_key", side_effect=backup_envelope.BackupKeyError):
+            targets = backup.permanent_inventory(self.root, binding, {image}, (), (), classify=classify)
+        self.assertEqual(targets[receipt["id"]]["verification"], "unchecked-key")
+        self.assertEqual(set(targets[receipt["id"]]["objects"]), {receipt["name"], receipt["name"] + ".json"})
+        protected_receipt = (self.root / "backups" / (receipt["name"] + ".json")).read_bytes()
+        self.assertNotIn(b"auth.json", protected_receipt)
+        self.assertNotIn(b"model.api_key", protected_receipt)
+        def drift(*_):
+            (roots["cloud-home"] / "history.txt").write_text("changed")
+            return True
+        with self.assertRaises(backup.BackupRejected):
+            publish(drift)
+        self.assertEqual(len(list((self.root / "backups").iterdir())), 2)
+        observed, decisions = backup.check_portable(stream, self.root, 1000000, classify=classify, summary=manifest["about"])
+        self.assertEqual(observed, manifest)
+        stage = self.root / "destination"
+        stage.mkdir(mode=0o700)
+        restored = backup.stage_portable(stream, stage, self.fixture.broker.stores, observed, decisions)
+        self.assertEqual(set(restored), set(managed_runtime.VOLUMES))
+        for source in backup.HOMES:
+            self.assertFalse((restored[source] / "auth.json").exists())
+            job, = json.loads((restored[source] / "cron/jobs.json").read_bytes())["jobs"]
+            self.assertEqual((job["enabled"], job["state"]), (False, "paused"))
+            self.assertFalse((restored[source] / "plugins/init.py").exists())
+            self.assertEqual((stage / "held" / source / "plugins/init.py").read_bytes(), b"plugin")
+            self.assertEqual((restored[source] / "history.txt").read_text(), "ordinary")
+        for store in ("library", "safe"):
+            self.assertEqual(len(list((restored[store] / ".staging").glob("*.zip"))), 2)
+            self.assertFalse(list((restored[store] / "files").rglob("*.zip")))
+        self.assertFalse(list((restored["copy"] / "current").rglob("*.zip")))
+        again = io.BytesIO()
+        fresh = {**roots, **{key: restored[key] for key in backup.HOMES}}
+        generated, _ = make_portable(again, fresh, stage / "held")
+        checked, classification = backup.check_portable(again, self.root, 1000000, classify=classify,
+                                                        summary=generated["about"])
+        for source in backup.HOMES:
+            self.assertEqual(classification[source]["cron/jobs.json"], "pause")
+            (fresh[source] / "plugins").mkdir()
+            (fresh[source] / "plugins/init.py").write_bytes(b"different")
+        collision = io.BytesIO()
+        generated, _ = make_portable(collision, fresh, stage / "held")
+        second, actions = backup.check_portable(collision, self.root, 1000000, classify=classify,
+                                                summary=generated["about"])
+        self.assertEqual(second["format"], backup_envelope.FORMAT)
+        with tempfile.TemporaryFile() as private:
+            import hashlib
+            digest = backup.export_controls(collision, second, private)
+            self.assertEqual(hashlib.file_digest(private, "sha256").hexdigest(), digest)
+            with zipfile.ZipFile(private) as controls:
+                self.assertEqual(len(controls.namelist()), 4)
+                self.assertEqual(controls.read("cloud-home/plugins/init.py"), b"different")
+                self.assertEqual(controls.read("v00000001/cloud-home/plugins/init.py"), b"plugin")
+        other = self.root / "second"
+        other.mkdir(mode=0o700)
+        restored_again = backup.stage_portable(collision, other, self.fixture.broker.stores, second, actions)
+        for source in backup.HOMES:
+            self.assertFalse((restored_again[source] / "plugins").exists())
+            self.assertEqual((other / "held" / source / "plugins/init.py").read_bytes(), b"different")
+            self.assertEqual((other / "held/v00000001" / source / "plugins/init.py").read_bytes(), b"plugin")
+        self.assertEqual(len(manifest["private"]), 2)
+        for source in backup.HOMES:
+            self.assertEqual(decisions[source]["cron/jobs.json"], "pause")
+            self.assertEqual(disclosure[source]["config.yaml"]["dropped"], ["model.api_key"])
+            self.assertEqual(disclosure[source]["auth.json"], "exclude")
+        with zipfile.ZipFile(stream) as archive:
+            body = {name: archive.read(name) for name in archive.namelist()}
+            for item in body.values():
+                self.assertNotIn(b"private-marker", item)
+            for index, record in enumerate(manifest["private"]):
+                with zipfile.ZipFile(io.BytesIO(body[f"private/{index:08d}"])) as folder:
+                    self.assertEqual(folder.read("retired/private.txt"), (record["store"] + "-only-copy").encode())
+                    self.assertNotIn("retired/auth.json", folder.namelist())
+        with self.assertRaises(backup.BackupRejected):
+            backup.check_portable(stream, self.root, 1, classify=classify, summary=manifest["about"])
+        for attack in ("extra", "digest", "private", "unknown pin", "duplicate field", "parent"):
+            altered = io.BytesIO()
+            data = dict(body)
+            header = json.loads(data["manifest.json"])
+            if attack == "extra":
+                data["undeclared"] = b"bad"
+            elif attack == "digest":
+                data["cloud-home/00000001"] = b"replaced"
+            elif attack == "private":
+                header["trees"]["local-home"][1]["path"] = "auth.json"
+            elif attack == "unknown pin":
+                header["runtime"] = "unknown"
+            elif attack == "parent":
+                header["trees"]["safe"][1]["path"] = "../outside"
+            data["manifest.json"] = json.dumps(header).encode()
+            if attack == "duplicate field":
+                data["manifest.json"] = b'{"format":1,' + data["manifest.json"][1:]
+            with zipfile.ZipFile(altered, "w") as archive:
+                for name, blob in data.items():
+                    archive.writestr(name, blob)
+            with self.subTest(attack=attack), self.assertRaises(backup.BackupRejected):
+                backup.check_portable(altered, self.root, 1000000, classify=classify, summary=manifest["about"])
 
     def test_states_and_cleanup(self):
         listing = self.request("GET", "list", "library")[1]
@@ -241,16 +251,16 @@ class FolderTests(unittest.TestCase):
             original, = (self.root / (store + "-stage")).iterdir()
             before = original.read_bytes()
             files = self.fixture.broker.stores[store]
-            with patch.object(managed_runtime, "private_path_batch", side_effect=lambda batch: [False]*len(batch)):
-                with managed_folders.portable_folder(files, store, original.name, self.root) as (stream, info, private):
-                    self.assertNotEqual(info["id"], original.name)
-                    self.assertEqual(info["store"], store)
-                    self.assertEqual(hashlib.file_digest(stream, "sha256").hexdigest(), info["sha256"])
-                    self.assertEqual(private["retired/auth.json"], "exclude")
-                    self.assertEqual(private["retired/record.txt"], "warn")
-                    with zipfile.ZipFile(stream) as archive:
-                        self.assertNotIn("retired/auth.json", archive.namelist())
-                        self.assertEqual(archive.read("retired/record.txt"), b"only surviving copy")
+            with managed_folders.portable_folder(files, store, original.name, self.root,
+                                                classify=lambda batch: [False] * len(batch)) as (stream, info, private):
+                self.assertNotEqual(info["id"], original.name)
+                self.assertEqual(info["store"], store)
+                self.assertEqual(hashlib.file_digest(stream, "sha256").hexdigest(), info["sha256"])
+                self.assertEqual(private["retired/auth.json"], "exclude")
+                self.assertEqual(private["retired/record.txt"], "warn")
+                with zipfile.ZipFile(stream) as archive:
+                    self.assertNotIn("retired/auth.json", archive.namelist())
+                    self.assertEqual(archive.read("retired/record.txt"), b"only surviving copy")
             self.assertEqual(original.read_bytes(), before)
 
     def test_verified_subtotals_stay_with_each_store(self):

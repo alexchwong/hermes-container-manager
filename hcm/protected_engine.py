@@ -50,7 +50,10 @@ def assignment_failure(status):
 
 # Only these fixed descriptions may travel from the protected process to Activity.
 RECOVERY_FIRST = "Keep both environments stopped. Review recovery in Agents before retrying. "
+INSTALLATION_FORMAT = 1
+OLDER_INSTALLATION = "Remove the older managed installation with the HCM version that made it, then set up again."
 FAILURES = {
+    "installation-format": OLDER_INSTALLATION,
     "assignment-docker-operation": RECOVERY_FIRST + "Docker could not complete the operation. Check Docker and available space.",
     "assignment-storage-full": RECOVERY_FIRST + "Storage is full. Check available space in Ubuntu.",
     "assignment-cloud-boundary": RECOVERY_FIRST + "Cloud network protection could not be verified. Check nftables.",
@@ -78,11 +81,13 @@ FAILURES = {
     "setup-owner": "A different account owns this installation. Sign in to Ubuntu as the original owner and rescan Agents.",
     "wsl-mode": "This WSL networking mode is not supported. Return WSL to its default NAT networking, then rescan. Components › Windows Subsystem for Linux explains how.",
     "helper-closed": "The Windows helper is not connected. Choose Open Windows helper in Managed Hermes, then pair it.",
+    "helper-changed": "The Windows helper changed. Check its current status before pairing or disconnecting.",
     "helper-code": "That pairing code was not accepted. Copy the whole code from the open helper window and pair again.",
     "helper-timeout": "The Windows helper did not connect. Keep its window open and pair again. If it names a WSL setting to change, change that first.",
     "helper-port": "Another program in Ubuntu uses port 12431, which the Windows helper needs. Find it with ss -ltnp, stop it, then pair again.",
     "helper-server": "The Windows helper has no confirmed server of that kind on 127.0.0.1. Start the server, confirm it in the helper window, then try again.",
     "cloud-boundary": "Cloud's network protection could not be verified, so nothing was started. Check that nftables is installed, then rescan Managed Hermes.",
+    "private-server-own": "Cloud cannot use this Ubuntu address. Assign the model server from Configure model servers or enter a private server on another computer in Hermes.",
     "docker-socket": "Cannot verify the Docker socket. Check systemctl status docker and socket ownership and permissions in Ubuntu.",
     "docker-policy": "Docker must be rootful with seccomp and without live restore. Review the engine configuration before setup.",
     "docker-tcp": "Docker has a TCP listener. Ask your administrator to disable Docker TCP access before protected setup.",
@@ -90,6 +95,11 @@ FAILURES = {
     "agent-changed": agent_release.CHANGED,
     "agent-missing": "The recorded Agent image is missing. Restore that exact image in Docker and rescan before retrying.",
     "restore-preparation": "Use Restore from ZIP to approve downloading the official Agent for verification. Replacing data needs separate approval.",
+    "restore-running": "Close Cloud and Local Hermes with Stop on the main page, then review the restore again.",
+    "repair-running": "Use Stop on the main page for both environments before retrying repair. If status is unavailable, close Hermes Desktop, restart the PC and try repair again.",
+    "restore-files-changed": "Files changed during the restore. Keep Hermes closed and open Review recovery before continuing.",
+    "profile-removal-changed": "The profile, its dispatch assignment or the environment runs could not be verified. Stop the affected environment and review the profile again.",
+    "backup-key": "Use the original backup key file. If it is missing or its ID differs, review the backup and select the matching key file.",
     "portable-creation": "The portable backup could not be verified. Check storage and existing backups before trying again.",
     "docker-operation": "Docker could not complete the operation. Check systemctl status docker and available disk space, then rescan Agents.",
     "docker-pull": "The approved Hermes image could not be pulled. Check registry connectivity and Docker storage, then rescan Agents.",

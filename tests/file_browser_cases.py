@@ -1,15 +1,13 @@
-"""Playwright check of the real File Browser and its protected service transport."""
+"""File System scenarios for the main-page Chromium suite."""
 from contextlib import closing
 from pathlib import Path
 import os
 from unittest.mock import patch
 import re
-import shutil
-import tempfile
 import threading
 from zipfile import ZipFile
 
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import expect
 
 from test_managed_files import FilesFixture
 from test_managed_folders import enable_folders
@@ -17,7 +15,7 @@ from hcm import managed_runtime
 from hcm.store_files import MoveDeadline
 
 
-files_label = "File Browser"
+files_label = "File System"
 
 
 def prepare(page):
@@ -344,37 +342,6 @@ def queue(browser, fixture, width):
 
 
 
-def older_service_chooser(browser, fixture):
-    """An eligibility reply can arrive after the Safe listing, with the picker still open."""
-    page = browser.new_page()
-    status = dict(checkedAt=1, reference="a"*64, environments=[])
-    def overview(route):
-        data = route.fetch().json()
-        data.update(managedInstallation="Installed", managedServiceInstalled=True, serviceVersion="different")
-        route.fulfill(json=data)
-    page.route("**/api/overview", overview)
-    page.route("**/api/files/list?*", lambda route: route.fulfill(json={"entries": []}))
-    page.route("**/api/files/status?*", lambda route: route.fulfill(json=status))
-    page.goto("http://" + fixture.server.authority + "/#" + fixture.server.token)
-    button = lambda name: page.get_by_role("button", name=name, exact=True)
-    button("File Browser").wait_for()
-    pending = []
-    page.route("**/api/files/status?*", lambda route: pending.append(route))
-    button("File Browser").click()
-    button("Local Safe").click()
-    with page.expect_file_chooser() as choosing:
-        page.locator("label.hc-root-upload").click()
-    assert pending
-    for request in pending:
-        request.fulfill(json=status)
-    expect(button("Go to Managed Hermes")).to_be_visible()
-    choosing.value.set_files({"name": "hcm-mixed-safe.md", "mimeType": "text/markdown", "buffer": b"fixture"})
-    expect(button("Confirm upload")).to_be_enabled()
-    button("Cancel").click()
-    assert not (fixture.directory / "safe/hcm-mixed-safe.md").exists()
-    page.close()
-
-
 def stale_upload(browser, fixture, width):
     root = fixture.directory / "safe"
     (root / "duplicate.txt").write_bytes(b"existing")
@@ -389,6 +356,9 @@ def stale_upload(browser, fixture, width):
         for name in ("duplicate.txt", "waiting.txt")
     ])
     button("Confirm upload").click()
+    button("Replace").press("Escape")
+    assert (root / "duplicate.txt").read_bytes() == b"existing"
+    assert not (root / "waiting.txt").exists()
     for pattern in ("**/api/overview", "**/api/files/status?*"):
         expect(button("Replace")).to_be_visible()
         page.route(pattern, lambda route: route.fulfill(status=503, json={"error": "Read unavailable"}), times=1)
@@ -739,6 +709,10 @@ def selection_actions(browser, fixture, width):
         button("Cancel").click()
         assert (root / "Docs/a.txt").exists() and (root / "other.txt").exists()
         button("Delete").click()
+        button("Delete permanently").press("Escape")
+        expect(button("Delete permanently")).to_have_count(0)
+        assert (root / "Docs/a.txt").exists() and (root / "other.txt").exists()
+        button("Delete").click()
         button("Delete permanently").click()
         expect(panel).to_contain_text("Docs · Deleted")
         expect(panel).to_contain_text("other.txt · Deleted")
@@ -763,8 +737,7 @@ def folder_lifecycle(browser, fixture, width):
             expect(page.locator(f'[data-status="{status}"]')).to_be_visible()
         badge = page.locator('[data-status="retained"]')
         badge.click()
-        button("Archive and remove folder" if files_label == "File System" else "Archive").click()
-        button("Confirm archive").click()
+        button("Archive and remove folder").click()
         button("Archives (1)").click()
         assert not original.exists()
         with page.expect_download() as download:
@@ -772,13 +745,19 @@ def folder_lifecycle(browser, fixture, width):
         with ZipFile(download.value.path()) as archive:
             assert archive.read("retired/note.txt") == b"reference"
         button("Restore").click()
-        button("Confirm restore").click()
         badge.click()
         assert original.read_text() == "reference"
+        for cancel in (lambda: button("Cancel").click(), lambda: page.keyboard.press("Escape")):
+            button("Delete permanently").click()
+            expect(button("Confirm delete")).to_be_visible()
+            assert original.read_text() == "reference"
+            cancel()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            assert original.read_text() == "reference"
+            badge.click()
         button("Delete permanently").click()
-        button("Confirm delete").click()
-        expect(page.get_by_role("dialog")).to_contain_text("Type the folder name exactly")
-        page.get_by_role("dialog").locator("input").fill("retired")
+        expect(page.get_by_role("dialog").get_by_role("button", name="Cancel")).to_be_focused()
+        assert original.exists()
         button("Confirm delete").click()
         expect(page.get_by_role("dialog")).to_have_count(0)
         assert not original.exists()
@@ -786,22 +765,7 @@ def folder_lifecycle(browser, fixture, width):
         page.get_by_role("treeitem", name=re.compile("retired")).click()
         button("Manage retained folder").click()
         button("Reassign to agent").click()
-        button("Confirm reassignment").click()
         expect(page.get_by_role("dialog")).to_have_count(0)
         assert (fixture.directory / "safe/default/retired").is_dir()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.close()
-
-
-if __name__ == "__main__":
-    os.environ["HCM_UI"] = "preserved"
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path=shutil.which("chromium"), headless=True)
-        with tempfile.TemporaryDirectory() as directory, closing(FilesFixture(Path(directory))) as fixture:
-            older_service_chooser(browser, fixture)
-        for width in (1340, 420):
-            for check in (folder_lifecycle, exercise, direct_upload, queue, queued_download, interrupted_move, selection_actions):
-                with tempfile.TemporaryDirectory() as directory, closing(FilesFixture(Path(directory))) as fixture:
-                    check(browser, fixture, width)
-        browser.close()
-    print("PASS: separate stores, inert Markdown, FIFO, stale exports, move interruption, keyboard navigation, oversized-folder recovery, upload destinations, ZIP and deletion")

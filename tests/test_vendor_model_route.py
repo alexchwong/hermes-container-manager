@@ -346,4 +346,11 @@ class LinkStatusTest(unittest.TestCase):
                 except ValueError:
                     result = False
                 self.assertEqual(result, output == good)
-            self.assertFalse(linux_link_disabled(SimpleNamespace(loopback=peer), "0" * 64, time.monotonic() + 3))
+
+            affirmative = f"#!/usr/bin/python3\nprint({good!r})\n"
+            cli.write_text(affirmative)
+            approved_digest = hashlib.sha256(cli.read_bytes()).hexdigest()
+            target = SimpleNamespace(loopback=peer)
+            self.assertTrue(linux_link_disabled(target, approved_digest, time.monotonic() + 3))
+            cli.write_text(affirmative + "# Different executable bytes\n")
+            self.assertFalse(linux_link_disabled(target, approved_digest, time.monotonic() + 3))

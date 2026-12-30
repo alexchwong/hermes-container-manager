@@ -577,7 +577,7 @@ def exposure(lab, boundary, runtime):
     guard = SimpleNamespace(lock=threading.RLock(), runtime=runtime, expected={"network": lab.network})
     model = managed_service.RunningModel(guard)
     model.boundary, model.mode = boundary, "nat"
-    managed_service.PYTHON, managed_runtime.IMAGE = lab.python, lab.image
+    managed_service.PYTHON = lab.python
     cloud_boundary.windows_gateway = lambda **kwargs: lab.address
     before = len(lab.host.seen())
 

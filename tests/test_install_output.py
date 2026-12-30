@@ -19,7 +19,8 @@ class InstallOutputTest(unittest.TestCase):
                 "protected": (
                     "from hcm import privilege\n"
                     "source = 'from hcm import managed_runtime as r; r.DOCKER = ' + repr(sys.argv[1])\n"
-                    "source += '; r.run_engine(\\\"image\\\", \\\"pull\\\", r.IMAGE, show_pull_output=True)'\n"
+                    "image = 'docker.io/nousresearch/hermes-agent@sha256:' + 'a' * 64\n"
+                    "source += '; r.run_engine(\"image\", \"pull\", ' + repr(image) + ', show_pull_output=True)'\n"
                     "raise SystemExit(privilege.invoke([sys.executable, '-c', source], "
                     "capture=True, stream_stdout=True).returncode)"
                 ),

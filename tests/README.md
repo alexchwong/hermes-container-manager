@@ -9,16 +9,15 @@ Use Ubuntu 24.04, Node, Playwright Chromium and iproute2 with port 1234 free. Ru
 ```sh
 umask 022
 PYTHONPATH=tests:. python3 -m unittest test_server test_application_update test_version_detection test_privilege test_local_launch test_managed_desktop test_managed_generations test_server_assignments
-node --check hcm/app.js
-node --check hcm/assignments.js
-for suite in ui actions files model_loading; do PYTHONPATH=. python3 "tests/browser_$suite.py" || exit 1; done
+node --check hcm/manager_assignments.js
+PYTHONPATH=. python3 tests/browser_manager.py
 ```
 
-The actions suite includes decision tests for component reviews, service update returns, session references and Local approval. Regression cases cover unavailable status, cancelled update returns, same-date snapshot selection, refusal and timeout handling, display recovery and Windows source settings. File tests hold a Safe upload while opening Cloud Imports, then verify navigation after the transfer closes. The preserved browser suite also opens a file chooser before an older service reports update eligibility. The upload must still reach confirmation and cancellation must write nothing. The installed upgrade tests check the older-service link and both uninstall choices. See [owner validation](../docs/owner-validation.md) for live terminal and ZIP checks.
+The main suite covers service update returns, session references and Local approval, cancelled and stale reviews, provider and display recovery, and Windows source settings. File cases hold a Safe upload while opening Cloud Imports and verify navigation after the transfer closes. See [owner validation](../docs/owner-validation.md) for live terminal and ZIP checks.
 
 ### Three-tab entry
 
-Short selections use `PYTHONPATH=. python3 tests/browser_manager.py A6` or a group name. Use `foundation` for expiry, target, cancellation and serial deadlines, `managed` for setup, sessions, providers, Windows help, both stores, installation permissions, upgrades and recovery, `storage` for totals, private boundaries, restore and deletion, and `package` for asset selection and dispatch cancellation. The `files` group exercises the explorer at both widths. Set `PYTHONPATH` to the extracted candidate instead to verify its assets. Run `node --check hcm/manager.js` alongside the preserved script. The short offline archive test checks both packaged selectors and session reuse.
+Short selections use `PYTHONPATH=. python3 tests/browser_manager.py A6` or a group name. Use `foundation` for expiry, target, cancellation, serial deadlines and privileged progress, `managed` for setup, sessions, providers, Windows help, both stores, installation permissions, upgrades and recovery, `storage` for totals, private boundaries, restore and deletion, and `package` for the main page and its shipped assets. The `files` group exercises the explorer at both widths. Set `PYTHONPATH` to the extracted candidate to verify its assets. The short offline archive test checks that the main page loads without the preserved assets and that the launcher can reuse its session.
 
 Run `PYTHONPATH=. python3 tests/browser_manager.py partial_setup installed_failure keep_choices offline_withdrawal` for missing owner guidance, failed inspection on a running installation, retained choices across storage and recovery checks and offline assignment results. The first three use the server's overview with disposable private results. Run `PYTHONPATH=tests:. python3 -m unittest test_guided_setup test_managed_generations test_privilege test_server_assignments` for state-only footprints, simulated Docker conflicts, terminal outcomes and assignment readback.
 
@@ -26,7 +25,7 @@ Run `PYTHONPATH=tests:. python3 -m unittest test_guided_setup test_managed_gener
 
 For short first-install checks run `PYTHONPATH=. python3 tests/browser_manager.py first_install setup_guards setup_successor restore_reuse A10 A11`. The setup and restore checks cover verified, missing and unverified local images at both widths. The first uses real workflow routes with simulated host discovery, private terminals and Desktop installation. The others cover refusals and pending reviews. Use `offline_recovery` for interrupted work after stale reads, and `A6 A8` for guidance in Managed Hermes and File System. Confirm password prompts and actual installation separately on disposable hosts.
 
-The full browser run is long. The existing push job runs the new page from browser_ui.py in a child with HCM_UI unset, plus preserved suites. For candidate parity run all four unmodified baseline scripts from a separate tests directory with HCM_UI=preserved and PYTHONPATH pointing only at the extracted candidate. Use the same Chromium prerequisites above. Browser fixtures intercept private effects. The long installed files part uses the default interface to inspect interrupted setup and cancel a keep-data uninstall review before separately exercising protected removal. The remaining installed page checks use the preserved interface. See [owner validation](../docs/owner-validation.md#three-tab-candidate) for real operator checks.
+The browser job runs `browser_manager.py` with `PYTHONPATH` pointing at the extracted candidate. The main-page fixtures intercept private effects. The installed tests cover interrupted setup, retained data and real store transfers. Use the same Chromium prerequisites above. See [owner validation](../docs/owner-validation.md#three-tab-candidate) for real operator checks.
 
 ## Docker storage for the pinned Hermes image
 
@@ -39,7 +38,7 @@ pulling. It leaves the existing Docker daemon, other images and volumes alone.
 
 For local diagnosis on VFS, install the verified `crane` CLI from google/go-containerregistry (tested with v0.20.6).
 Run `PYTHONPATH=. python3 tests/local_vfs_policy.py` with at least 20 GiB free and 6 GiB available for temporary
-files. This exports the pinned platform manifest once and imports a single disposable filesystem for isolated
+files. This exports the reviewed Agent manifest once and imports a single disposable filesystem for isolated
 Python probes. The helper removes its own image after the check. The merged image has a different image ID.
 Only the original digest qualifies for the installed tests and CI. Do not use the merged copy to install HCM.
 
@@ -55,32 +54,30 @@ Real inference jobs require separate, explicit owner authorisation for each name
 
 Run `PYTHONPATH=tests:. python3 -m unittest test_server_assignments test_privilege test_cloud_boundary test_discovery test_model_channel test_recovery_parts` for repeated recovery, interrupted Docker checks, unconfirmed Windows settings, assignments, connection closure, parallel and serial checks and installed test controls. Compare late gaps with worker changes during Stop, both move directions through Neither and directly, recovery, fixed terminal outcomes and redaction. The installed review driver checks the exact expected refusal and never prints private terminal output. `tests/windows-offline.ps1` checks intact and incomplete trees, independent servers with and without their launcher, and mixed products in both directions.
 
-Run `PYTHONPATH=. python3 tests/browser_manager.py phase3b phase3d` and `PYTHONPATH=tests:. python3 -c 'from browser_decisions import check_session_controls; check_session_controls()'` for assignment review, cancellation, invalidation, worker history, connection status and Activity. The installed model-routing part also launches two synthetic Ubuntu listeners with the same model ID, checks real picker and chat delivery, then withdraws each listener. The synthetic lms command tests account and port binding. It cannot establish real vendor behaviour.
+Run `PYTHONPATH=. python3 tests/browser_manager.py phase3b phase3d` for assignment review, cancellation, invalidation, worker history, connection status and Activity. The installed model-routing part also launches two synthetic Ubuntu listeners with the same model ID, checks real picker and chat delivery, then withdraws each listener. The synthetic lms command tests account and port binding. Vendor behavior is checked separately.
 
-Platform procedures live in [local composite actions](../.github/actions/). The workflows own the gates, matrices, boot and step timeouts, and artifacts. Automatic long tests on devel are intentional.
+Platform procedures live in [local composite actions](../.github/actions/). The workflows own the gates, matrices, boot and step timeouts, and artifacts.
 
 The offline suite includes `PYTHONPATH=tests:. python3 -m unittest test_saved_removal test_retired_calls`. The removal fixture preserves a synthetic pre-retirement approval. The removable guard in test_retired_calls.py covers exercised lookups in its own process. An unexpected hit fails with `HCM_RETIRED_CALL` and the symbol. Keep normal package checks unguarded.
 
 ### Foundation
 
-Only the six short checks above run by default. Installer, privilege, SSH, removal and integration jobs below require selection.
+Only the six short checks above run by default. Installer, privilege and integration jobs require selection.
 
 | Job | Coverage and command | Host |
 | --- | --- | --- |
 | `offline` | `python3 -m unittest discover -s tests -v` — HTTP, Desktop receipt and publication checks, Docker discovery, package dependency changes, persistence, security boundaries, model and filesystem fixtures | Ubuntu |
-| `syntax` | `node --check hcm/app.js`, `node --check hcm/assignments.js`, `node --check hcm/manager.js` and `sh -n` on the launcher and each `tests/*.sh` | Ubuntu |
+| `syntax` | `node --check hcm/manager_assignments.js`, `node --check hcm/manager.js` and `sh -n` on the launcher and each `tests/*.sh` | Ubuntu |
 | `sudo-policy` | `./tests/sudo-policies-ubuntu.sh 24.04` and `./tests/sudo-policies-ubuntu.sh 26.04` — sudo and sudo-rs tickets, prompts and policies | Disposable Docker containers |
 | `ubuntu-popup` | `./tests/run-ubuntu-popup.sh` — actual xterm password prompt and Docker package install | Disposable Docker container, Xvfb |
-| `ssh-activation` | `./tests/ssh-ubuntu.sh` — OpenSSH installation, configuration and listeners | Disposable hosted Ubuntu only; replaces SSH |
-| `legacy-gateway-removal` | `./tests/slice4-maintenance.sh` — approved selective removal through the packaged GUI | Disposable hosted Ubuntu only; provisions an account and unit |
 | `owner-checkers` | `python tests/owner-checkers-ci.py` — validate checker reports against **historical pinned source**, not current app acceptance. No integration test depends on it | Ubuntu and Windows Server, full Git history |
 
 ### Integration (long)
 
 | Job | Coverage and command | Host |
 | --- | --- | --- |
-| `browser` | `PYTHONPATH=. python tests/browser_<suite>.py` for `ui`, `actions`, `files` and `model_loading` — UI, previews, transfers, approval and retry. The actions suite includes browser_decisions.py for exact removal targets, terminal prompts, Docker readiness and package or socket remedies at both widths, Desktop comparisons, incident resolution, refused starts, lost replies, failed refreshes and rechecking interrupted updates and removals | Chromium/Playwright, free loopback port 1234 |
-| `worker` | `./tests/qualify-vendor-installer.sh` traces ordinary requests for sudo; `PYTHONPATH=. python3 tests/workspace_mounts.py` verifies real bind permissions; `./tests/run-contained-kanban.sh` verifies dispatch and handoff | Ubuntu, Docker and pinned worker image |
+| `browser` | `PYTHONPATH=. python tests/browser_manager.py` exercises the main page, transfers, approvals, recovery and retry at both widths. | Chromium and Playwright with a free loopback port 1234 |
+| `worker` | `./tests/qualify-vendor-installer.sh` traces ordinary requests for sudo. `./tests/run-contained-kanban.sh` verifies dispatch and handoff in the managed containers. | Ubuntu, Docker and the reviewed Agent image |
 | `installed-ubuntu` | `tests/run-installed-browser.sh --disposable <part>` for each part below, each on its own host | Fresh Ubuntu, rootful Docker, systemd and Xephyr |
 | `installed-wsl` | The same parts under WSLg. `files` adds `--after-reboot`; `windows-relay` adds `tests/wsl_windows_foundation.py`: before installation, which servers are recognised at Windows' own addresses and what Cloud then reaches, opening the helper from Ubuntu, and the transfer pattern through WSL NAT. Then the paired helper with the installed service | Windows Server with real Ubuntu WSL2 |
 
@@ -108,7 +105,7 @@ Agent switch qualification uses the classic Docker image store on disposable nat
 | --- | --- |
 | `files` | Interrupted setup, packaged File Browser, restart, interrupted policy, service drift, managed removal and reinstall |
 | `lifecycle-fresh` | Cold official install, repair, warm reinstall, stale review, corrupt private snapshot and older restore |
-| `lifecycle-switch` | Cold legacy install, vendor and space refusals, two upgrade starts, interrupted switches and recovery, newer work, reviewed older restore and post-purge reinstall |
+| `lifecycle-switch` | Official Agent installation, vendor and space refusals, interruption and recovery across two official versions, newer work after rollback, portable restore and post-purge reinstall |
 | `service-maintenance` | Mixed versions, interrupted service upgrade and rollback, backup, storage and image migration, repair, rejected token, Local defaults, restart, model change and reconnect, uninstall choices and profile preservation |
 | `restore-reinstall` | Restore from an independent portable ZIP before installing, recover interruptions, reinstall, exercise schedule controls and verify both stopped roles and assignments after deleting the second ZIP |
 | `deletion-recovery` | Fresh install with empty backup inventory, backups-only reinstall and bulk deletion, then current install with synthetic profiles, documents in both stores and a prior backup; incomplete removal, failed backup, interrupted uninstall, reinstall, archive restoration and update recovery |
@@ -116,7 +113,7 @@ Agent switch qualification uses the classic Docker image store on disposable nat
 | `writer-recovery` | Ubuntu LM Studio approval and drift, Local writer pauses, owner inspection, detection and interrupted file transfer |
 | `cloud-recovery` | Paused Cloud writer, provider terminal, network isolation and an approved stream across three renewals, verified crash cleanup and incident recovery after losing boundary verification during a listener warning |
 | `model-routing` | Native server grants, default and named profiles, equal model names, session cleanup and withdrawal |
-| `assignment-recovery` | Interrupt the installed assignment terminal after intent, drain, withdrawal, grant and service restart. Verify closed recovery and refusal of an obsolete review. Short offline assignment and privilege tests pair worker publication during Stop with interruption, second-prompt cancellation, recovery guidance and service start failure after publication. Short tests also cover oversized merged journals, conflicting accounts and expired or failed Windows Ollama confirmations. The phase3d browser group checks recovery, server status and the downloaded report. |
+| `assignment-recovery` | Interrupt the installed assignment terminal after intent, drain, withdrawal, grant and service restart. Verify closed recovery and refusal of an obsolete review. Short offline tests cover worker publication during Stop, cancellation during private input, recovery guidance, and service start failure after publication. They also cover oversized merged journals, conflicting accounts and expired or failed Windows Ollama confirmations. The phase3d browser group checks recovery, server status and the downloaded report. |
 | `cloud-routing` | IPv4 and IPv6 wildcards, a filtered bridge competitor, repair, status and Stop during a stalled Ubuntu listener read and a continuing approved stream. Same-name models on two assigned Cloud servers, default and named profile delivery through the pinned CLI, model changes and withdrawal with saved settings. Lose one server, restart it, confirm the sibling stays active and relaunch to recover both. |
 | `server-moves` | Staged Ollama restart, Local and Cloud delivery, worker tracking, refusal while a child outlives the original Linux server, transfer after exit, paused writer recovery with retained assignments, alias refusal, single-server and idle-router llama.cpp assignments, authentication and offline withdrawal. Compiles a loopback-only C responder as the disposable owner so HCM can check the actual Linux executable, command and sockets. No inference software or weights are used. |
 | `windows-startup` (WSL only) | Fresh installed service, paired ordinary Windows profile, Ollama template and two llama.cpp shortcuts, confirmation and offline reversal |
@@ -147,7 +144,7 @@ Both installed desktop parts check failure first during switch, restart and laun
 
 `test_selection` and `test_provider_model` use offline release metadata, synthetic model files and disposable command boundaries. Both Studio drivers check the live API with authentication off and on. Each requires explicit `other` from the production classifier on loopback. A silent listener fails. Run `PYTHONPATH=tests:. python3 -m unittest test_selection test_cloud_boundary test_server_assignments test_windows_helper test_managed_guard` for short offline controls covering selection, synthetic refusal, Windows settlement, advisory failures and independent enforcement. Run `PYTHONPATH=. python3 tests/browser_manager.py phase3b private_servers windows_helper phase3c phase3d` for focused browser checks. Real providers require a separate requested provider job. The Ollama and llama.cpp drivers use a fresh installed owner and restart the vendor outside HCM before a grant or move. The CPU model must match its published revision, size and SHA-256. These scripts are for disposable hosted runners only. Each opt-in job checks that its exercise exists before provisioning. Studio checks the current startup labels and idle loading. The native drivers check startup reversal before exercising role changes. Windows Ollama uses the verified setup release for its installed shortcut template. No ordinary job runs those acquisitions.
 
-The installed files jobs run `installed_startup.py` with synthetic listeners, actual user manager restarts and service link read-back. WSL also runs `windows_startup.py` using a disposable console, the paired helper and synthetic binaries. It checks preset refusal, the single-model memory warning and startup entries in the test account, then withdraws them after listener exit. Only the WSL job verifies the distribution boot event. The upgrade checks reject user unit overrides. Run `tests/browser_manager.py phase3c` to exercise startup reviews and keyboard return in the default layout. The preserved layout is covered by `browser_actions.py`.
+The installed files jobs run `installed_startup.py` with synthetic listeners, actual user manager restarts and service link read-back. WSL also runs `windows_startup.py` using a disposable console, the paired helper and synthetic binaries. It checks preset refusal, the single-model memory warning and startup entries in the test account, then withdraws them after listener exit. Only the WSL job verifies the distribution boot event. The upgrade checks reject user unit overrides. Run `tests/browser_manager.py phase3c` to exercise one-click startup changes and keyboard return in the main layout.
 
 ## Retired macOS feasibility experiment
 
@@ -222,7 +219,7 @@ key, terminal response, server file path or login material in scripts, arguments
 | `portable-create`, `portable-export` | For creation, choose every path or the grouped summary in the private terminal, then select **Save portable backup**. For export choose the full ZIP or inactive hooks and plugins only. Export by backup ID to a new owner file. Compare the digest and size. |
 | `portable-create-export` | Review the roles and worker count before starting. Use `uninstall.reference` for installed data and supply only the operation for retained data. Enter the password once. If a destination fails preflight, choose another path in the same terminal or cancel while work stays running. Approve **Save backup and export full copy**, then compare the exported bytes and the protected ZIP. |
 | `portable-inspect`, `portable-restore`, `portable-recover` | Choose a managed backup ID or select the external file in the private terminal. Verify both roles stay stopped, schedules are paused, hooks and plugins stay inactive, skills and scripts are restored and old sign-in fails. |
-| `delete-backup`, `delete-backups`, `delete-retained`, `delete-all` | Supply a backup ID only for one item. Inspect the entire list in the terminal. Cancel first. Compare all survivors after approval. |
+| `delete-backup`, `delete-backups`, `delete-retained`, `delete-all` | Get the scope's reference from `inspect-storage` and pass it with `--reference`. Supply a backup ID only for one item. Compare all survivors after deletion. |
 | `cloud-add-openrouter`, `cloud-select-default` | Use the Cloud provider reference and exact profile. Only the first operation contacts OpenRouter for key verification. Use an authorised disposable key outside CI. Check the staged switch only between registered custom choices. Use Hermes Desktop to add providers B and C, select each and return to A. |
 | `assign-servers` | Use the current server review and only changed assignments. Pair Windows privately. Verify LM Studio is Local only, Ollama and llama.cpp moves require a restart, and withdrawal works offline. |
 

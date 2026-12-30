@@ -12,6 +12,7 @@ import time
 import unittest
 from unittest.mock import mock_open, patch
 from subprocess import CompletedProcess
+from zipfile import ZipFile
 
 from hcm import privilege, protected_engine
 from hcm.privilege import DEFAULTS, SUDO, supported_listing, verify_policy
@@ -32,9 +33,37 @@ def result(status=0, stdout="", stderr=""):
 class CombinedBackupTest(unittest.TestCase):
     data = b"approved backup bytes"
     identifier = "a" * 32
+    summary = {"format": 4, "id": identifier, "created": 0, "owner": "fixture",
+               "versions": {"hcm": "0.1.0-dev", "agent": "1.0.0", "desktop": None},
+               "profiles": {"cloud": ["default"], "local": ["default"]},
+               "areas": dict.fromkeys(privilege.backup_envelope.AREAS, 0), "excluded": 0, "dropped": 0,
+               "returns": privilege.backup_envelope.RETURN_CHANGES, "signIns": [], "keyId": "b" * 32}
     receipt = {"id": identifier, "name": f"portable-20261229T120000Z-{identifier}.zip",
-               "size": len(data), "digest": hashlib.sha256(data).hexdigest()}
+               "size": len(data), "digest": hashlib.sha256(data).hexdigest(), "summary": summary}
     stream = json.dumps(receipt).encode() + b"\n" + receipt["digest"].encode() + b"\n"
+
+    def test_backup_key_is_reused_and_one_use_selection_does_not_install_it(self):
+        envelope = privilege.backup_envelope
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        original = envelope.ensure_key(home)
+        key_path = envelope.key_path(home)
+        self.assertEqual(envelope.ensure_key(home), original)
+        self.assertEqual(list(key_path.parent.iterdir()), [key_path])
+        saved_key = home / "kept-key.json"
+        key_path.rename(saved_key)
+        state = home / "state"
+        state.mkdir(mode=0o700)
+        nonce = "a" * 32
+        privilege.write_record(state / f"backup-key-{nonce}.json", str(saved_key))
+        self.assertEqual(envelope.read_key_selection(state, nonce, home, os.getuid()), original)
+        self.assertFalse(key_path.exists())
+        link = home / "link.json"
+        link.symlink_to(saved_key)
+        with self.assertRaises(envelope.BackupKeyError):
+            envelope.read_key(link, os.getuid())
+        saved_key.chmod(0o644)
+        with self.assertRaises(envelope.BackupKeyError):
+            envelope.read_key_selection(state, nonce, home, os.getuid())
 
     def launch(self, root, destination, stream, *, earlier=(), child_setup="", ticket=0, injections=(), notices=None,
                authentication_error=None):
@@ -45,6 +74,7 @@ class CombinedBackupTest(unittest.TestCase):
         record = root / f"privilege-{code}.json"
         privilege.write_record(record, {"status": "pending", "plan": plan})
         popen = subprocess.Popen
+        ensure_key = privilege.backup_envelope.ensure_key
 
         def start(command, **kwargs):
             self.assertEqual(command[:3], [SUDO, "-n", "--"])
@@ -56,6 +86,7 @@ class CombinedBackupTest(unittest.TestCase):
                              patch("sys.stdout.isatty", return_value=True), patch("signal.signal"),
                              patch.object(privilege, "current_plan", return_value=plan),
                              patch.object(privilege, "invoke", return_value=result(ticket)),
+                             patch.object(privilege.backup_envelope, "ensure_key", side_effect=lambda _: ensure_key(root)),
                              patch("builtins.input", side_effect=[*map(str, earlier), str(destination), "", ""]), *injections):
                 stack.enter_context(boundary)
             printed = stack.enter_context(patch("builtins.print"))
@@ -123,7 +154,7 @@ class CombinedBackupTest(unittest.TestCase):
                 self.assertEqual((saved["status"], starts), ("cancelled", 0))
                 self.assertIn("Nothing was stopped or created.", saved["message"])
                 if scenario in ("no-publication", "lookup"):
-                    self.assertTrue(any("Linux filesystem" in message and "unencrypted" in message for message in notices))
+                    self.assertTrue(any("Linux filesystem" in message and "encrypted" in message for message in notices))
                 if scenario == "existing":
                     self.assertEqual(path.read_bytes(), b"existing")
                 elif scenario != "length":
@@ -161,6 +192,8 @@ class CombinedBackupTest(unittest.TestCase):
                 self.assertIn("This attempt did not publish a copy", saved["message"])
                 if not saved_receipt:
                     self.assertIn("A protected backup may have been saved", saved["message"])
+                summaries = privilege.backup_envelope.saved_summaries(root)
+                self.assertEqual(summaries, [self.summary] if saved_receipt else [])
 
     def test_before_work_outcome_and_ticket_cleanup(self):
         rechecks = iter((False, True, False))
@@ -210,7 +243,7 @@ class CombinedBackupTest(unittest.TestCase):
                 original = os.fsync
 
                 def sync(fd):
-                    if directory_sync and stat.S_ISDIR(os.fstat(fd).st_mode):
+                    if directory_sync and os.path.samestat(os.fstat(fd), root.stat()):
                         raise OSError("synthetic failure")
                     original(fd)
 
@@ -218,7 +251,7 @@ class CombinedBackupTest(unittest.TestCase):
                                             injections=(patch.object(privilege.os, "fsync", side_effect=sync),))
                 self.assertEqual((saved["status"], starts), ("failed", 1))
                 self.assertEqual(path.read_bytes(), self.data)
-                self.assertIn("persistence is unverified" if directory_sync else "sudo -k", saved["message"])
+                self.assertIn("Check that it was saved" if directory_sync else "sudo -k", saved["message"])
                 self.assertIn(self.receipt["name"], saved["message"])
 
     def test_force_killing_launcher_leaves_no_named_partial(self):
@@ -258,7 +291,7 @@ create_export_portable([sys.executable, '-c', sys.argv[2]], Path(sys.argv[1]), {
                     return response
 
                 def fail_sync(fd):
-                    if scenario == "capacity" and os.fstat(fd).st_nlink == 0:
+                    if scenario == "capacity" and received and os.fstat(fd).st_nlink == 0:
                         raise OSError(errno.ENOSPC, "fixture full")
                     fsync(fd)
 
@@ -294,7 +327,7 @@ class PrivilegeTest(unittest.TestCase):
         ]) as invoke:
             with self.assertRaises(ValueError):
                 verify_policy({"actions": [["/usr/bin/apt-get", "install", "-y", "docker.io"]]})
-            self.assertNotIn([SUDO, "-v"], [call.args[0] for call in invoke.call_args_list])
+            self.assertFalse(any("-v" in call.args[0] for call in invoke.call_args_list))
 
     def test_unqualified_sudo_rs_refuses_even_if_present(self):
         with patch("hcm.privilege.invoke", return_value=result(stderr="sudo-rs 0.2.5")) as invoke:
@@ -306,7 +339,8 @@ class PrivilegeTest(unittest.TestCase):
         required = result(1, stderr="sudo: interactive authentication is required\n")
         policy = ("User operator may run the following commands on host:\n\n"
                   "Sudoers entry:\n    RunAsUsers: ALL\n    RunAsGroups: ALL\n    Commands:\n\tALL\n")
-        plan = {"actions": [["/usr/bin/true"]], "cleanup": [["/usr/bin/id", "-u"]]}
+        plan = {"actions": [["/usr/bin/true"]], "cleanup": [["/usr/bin/id", "-u"]],
+                "effect": "Check the selected action."}
         for suffix in ("", "-0ubuntu1", "-0ubuntu1.2", "-0ubuntu1.3"):
             with self.subTest(suffix=suffix), patch("hcm.privilege.pwd.getpwuid") as user, patch(
                     "hcm.privilege.invoke", side_effect=[result(stdout=f"sudo-rs 0.2.13{suffix}\n"),
@@ -314,7 +348,7 @@ class PrivilegeTest(unittest.TestCase):
                 user.return_value.pw_name = "operator"
                 verify_policy(plan)
                 self.assertEqual(invoke.call_args_list[4].args[0], [SUDO, "-n", "-l", "--", "/usr/bin/id", "-u"])
-                self.assertEqual(invoke.call_args_list[5].args[0], [SUDO, "-v"])
+                self.assertEqual(invoke.call_args_list[5].args[0], [SUDO, "-p", plan["effect"], "-v"])
 
     def test_modern_sudo_rs_fails_closed_before_prompt(self):
         version = result(stdout="sudo-rs 0.2.13-0ubuntu1.2\n")
@@ -325,7 +359,7 @@ class PrivilegeTest(unittest.TestCase):
             with self.subTest(replies=replies), patch("hcm.privilege.invoke", side_effect=replies) as invoke:
                 with self.assertRaises(ValueError):
                     verify_policy({"actions": [["/usr/bin/id", "-u"]]})
-                self.assertNotIn([SUDO, "-v"], [call.args[0] for call in invoke.call_args_list])
+                self.assertFalse(any("-v" in call.args[0] for call in invoke.call_args_list))
 
     def test_sudo_rs_listing_requires_single_password_required_rule(self):
         default = ("User operator may run the following commands on host:\n\n"
@@ -524,8 +558,8 @@ class PrivilegeTest(unittest.TestCase):
         from hcm.privilege import DPKG, code_for, run, with_sudo, write_record
 
         actions = [["/usr/bin/apt-get", "update"],
-                   ["/usr/bin/apt-get", "install", "-y", "libatomic1"]]
-        plan = {**with_sudo(actions, "Install the library."), "kind": "libatomic"}
+                   ["/usr/bin/apt-get", "install", "-y", "bubblewrap"]]
+        plan = {**with_sudo(actions, "Install bubblewrap."), "kind": "bubblewrap", "target": "bubblewrap"}
         code = code_for(plan)
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
@@ -575,8 +609,9 @@ class LifecyclePlanTest(unittest.TestCase):
             self.check_refusal(op, marker)
 
     def test_interactive_recovery_preserves_prompts_and_only_fixed_reasons(self):
-        for op, options in (("portable-recover", {}), ("repair-service", {}), ("recover-transaction", {}),
-                            ("reinstall", {}), ("resume-removal", {}), ("portable-restore", {}),
+        for op, options in (("portable-recover", dict(reference="a" * 64)), ("repair-service", {}),
+                            ("recover-transaction", dict(reference="a" * 64)),
+                            ("portable-restore", {}),
                             ("reinstall", dict(reference="a"*64, choice="reuse")),
                             ("resume-removal", dict(reference="a"*64, mode="keep"))):
             for marker in ("docker-operation", "recovery-changed", "private-marker"):
@@ -588,19 +623,24 @@ class LifecyclePlanTest(unittest.TestCase):
 
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         source = state / "private-marker.zip"
-        source.write_bytes(b"fixture")
+        external = operation in ("portable-inspect", "portable-restore")
+        if external:
+            self.make_reviewed_zip(source)
+            options = {**options, "source": str(source)}
+        if operation == "portable-restore":
+            options["destination_reference"] = "a" * 64
         plan = privilege.managed_plan(state, "nonce", operation, **options)
         code = privilege.code_for(plan)
         record = state / f"privilege-{code}.json"
         privilege.write_record(record, {"status": "pending", "plan": plan})
-        external = operation in ("portable-inspect", "portable-restore")
+        content = source.read_bytes() if external else None
 
         def child(args, **kwargs):
             if args == [SUDO, "-k"]:
                 return result()
             self.assertIn(operation, args)
             if external:
-                self.assertEqual(kwargs["stdin"].read(), b"fixture")
+                self.assertEqual(kwargs["stdin"].read(), content)
             else:
                 self.assertIsNone(kwargs.get("stdin"))
             if options.get("mode") != "keep":
@@ -611,8 +651,9 @@ class LifecyclePlanTest(unittest.TestCase):
         with (patch("builtins.open", mock_open()), patch("builtins.print") as terminal,
               patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
               patch("signal.signal"), patch.object(privilege, "verify_policy"),
+              patch.object(privilege.backup_envelope, "read_key", return_value={"id": CombinedBackupTest.summary["keyId"]}),
               patch.object(subprocess, "run", side_effect=child) as run,
-              patch("builtins.input", side_effect=[str(source), ""] if external else [""])):
+              patch("builtins.input", side_effect=[""])):
             self.assertEqual(privilege.run(state, code), 1)
             self.assertEqual(run.call_args.args[0], [SUDO, "-k"])
         expected = marker if marker != "private-marker" else "administrator-step"
@@ -668,25 +709,47 @@ class LifecyclePlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.plan("inspect-cloud")
 
+    @staticmethod
+    def make_reviewed_zip(path):
+        # This fixture exercises review and the runner's argument binding. The protected reader is mocked.
+        with ZipFile(path, "w") as archived:
+            archived.writestr("about.json", json.dumps(CombinedBackupTest.summary))
+            archived.writestr("data.zip.gpg", b"test transport bytes")
+
     def test_portable_review_describes_the_authorized_destination(self):
+        source = self.state / "review.zip"
+        self.make_reviewed_zip(source)
         for operation, wording in (
             ("portable-inspect", "destination Agent"),
-            ("portable-restore", "review the official Agent in the terminal"),
+            ("portable-restore", "recorded Agent"),
             ("portable-export", "recorded Agent"),
-            ("portable-create", "recorded Agent"),
         ):
             with self.subTest(operation=operation):
-                plan = self.plan(operation, reference=None, backup="b" * 32 if operation == "portable-export" else None)
+                plan = self.plan(operation, reference="a" * 64 if operation == "portable-export" else None,
+                                 backup="b" * 32 if operation == "portable-export" else None,
+                                 source=str(source) if operation in {"portable-inspect", "portable-restore"} else None,
+                                 destination_reference="a" * 64 if operation == "portable-restore" else None)
                 self.assertIn(wording, plan["settings"][0])
                 self.assertNotIn("@sha256:", plan["settings"][0])
+        from test_guided_setup import agent_candidate
+
+        agent = agent_candidate()
+        plan = self.plan("portable-restore", reference=None, source=str(source), agent=agent)
+        self.assertEqual(plan["agent"], agent)
+        self.assertIn("Use the reviewed Agent release.", plan["settings"])
 
     def test_portable_operations_never_pass_owner_path_to_the_privileged_entry(self):
         import sys
         from hcm.privilege import export_portable
         for operation, backup in (("portable-create", None), ("portable-export", "b" * 32)):
-            plan = self.plan(operation, reference=None, backup=backup)
+            with (patch("hcm.privilege.retained_status", return_value="retained"),
+                  patch("hcm.managed_service.UNIT_PATH", self.state / "missing.service"),
+                  patch("hcm.inventory.managed_installation", return_value="Missing")):
+                plan = self.plan(operation, backup=backup)
             self.assertNotIn(str(self.state), " ".join(plan["actions"][0]))
-            self.assertEqual("--stop-reviewed" in plan["actions"][0], operation == "portable-create")
+            self.assertIn("--reference", plan["actions"][0])
+            with self.assertRaisesRegex(ValueError, "Choose|Review"):
+                self.plan(operation, reference=None, backup=backup)
         with self.assertRaises(ValueError):
             self.plan("portable-export", reference=None, backup="/tmp/external.zip")
         script = "import hashlib,sys; data=b'fixture'; print(hashlib.sha256(data).hexdigest(),flush=True); sys.stdout.buffer.write(data)"
@@ -703,8 +766,8 @@ class LifecyclePlanTest(unittest.TestCase):
 
     def test_modes_are_explicit_and_paths_are_never_accepted(self):
         from hcm.managed_service import CODE
-        action = self.plan("remove-managed", mode="delete")["actions"][0]
-        self.assertEqual(action[2:], [str(CODE / "hcm/managed_service.py"), "remove-managed", "a" * 64, "--mode", "delete"])
+        action = self.plan("remove-managed", mode="keep")["actions"][0]
+        self.assertEqual(action[2:], [str(CODE / "hcm/managed_service.py"), "remove-managed", "a" * 64, "--mode", "keep"])
         for operation, options in (("remove-managed", {"mode": ""}), ("remove-managed", {"mode": "all"}),
                                    ("uninstall-update", {}), ("uninstall-update", {"mode": "backup"}),
                                    ("resume-removal", {"mode": "purge"}), ("recover-update", {"mode": "delete"}),
@@ -712,12 +775,10 @@ class LifecyclePlanTest(unittest.TestCase):
                                    ("remove-managed", {"mode": "delete", "reference": "short"})):
             with self.subTest(operation=operation, options=options), self.assertRaises(ValueError):
                 self.plan(operation, **options)
-        self.assertNotIn("--mode", self.plan("remove-managed")["actions"][0])
-
-    def test_warning_names_the_temporary_archive_only_for_a_cancelled_update(self):
-        temporary = "temporary backup for this cancelled update"
-        self.assertNotIn(temporary, self.plan("remove-managed", mode="delete")["warnings"][0])
-        self.assertIn(temporary, self.plan("uninstall-update", mode="delete")["warnings"][0])
+        with self.assertRaises(ValueError):
+            self.plan("remove-managed")
+        with self.assertRaises(ValueError):
+            self.plan("uninstall-update", mode="delete")
 
     @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
     def test_results_keep_hints_accurate_and_never_claim_a_failed_removal(self):
@@ -725,11 +786,9 @@ class LifecyclePlanTest(unittest.TestCase):
         from hcm import privilege
         for operation, options, rc, stderr, stdout, expected, hint in (
                 ("install", {"reference": None}, 1, "HCM-FAILURE:setup-conflict\n", "", "failed", None),
-                ("remove-managed", {"mode": "delete"}, 1, "HCM-FAILURE:removal-changed\n", "", "failed", None),
-                ("remove-managed", {"mode": "delete"}, 1, "HCM-FAILURE:removal-incomplete\n", "", "failed", "removing"),
+                ("remove-managed", {"mode": "keep"}, 1, "HCM-FAILURE:removal-changed\n", "", "failed", None),
                 ("remove-managed", {"mode": "keep"}, 0, "", "HCM-KEPT:" + "b" * 64 + "\n", "verified", "retained"),
                 ("remove-managed", {"mode": "keep"}, 1, "HCM-FAILURE:removal-incomplete\n", "", "failed", "removing"),
-                ("remove-managed", {"mode": "backup"}, 0, "", "", "verified", "retained"),
                 ("inspect-recovery", {"reference": None}, 0, "", '{"state": "removing", "mode": "delete"}', "verified", "removing")):
             with self.subTest(operation=operation, rc=rc, stderr=stderr):
                 (self.state / "managed-retained.json").unlink(missing_ok=True)
@@ -764,11 +823,11 @@ class LifecyclePlanTest(unittest.TestCase):
     def test_failed_desktop_retirement_retries_only_that_step(self):
         import base64
         from hcm import privilege
-        from hcm.desktop_client import desktop_lock, package_name, register_desktop_entries
+        from hcm.desktop_client import DESKTOP_PACKAGES, desktop_lock, package_name, register_desktop_entries
         register_desktop_entries()
         entries = self.state / "data/applications"
         self.assertEqual(len(list(entries.glob("hcm-hermes-*.desktop"))), 2)
-        packages = self.state / "desktop-packages"
+        packages = self.state / DESKTOP_PACKAGES
         packages.mkdir(mode=0o700)
         arch = {"x86_64": "x86_64", "aarch64": "arm64"}[os.uname().machine]
         data = b"synthetic"
@@ -801,26 +860,22 @@ class LifecyclePlanTest(unittest.TestCase):
             return json.loads(record.read_text()), commands
 
         opened = desktop_lock(self.state, "local")
-        saved, _ = run(self.plan("remove-managed", mode="backup"), during=opened.__enter__)
+        saved, _ = run(self.plan("remove-managed", mode="keep"), during=opened.__enter__)
         opened.__exit__(None, None, None)
         self.assertEqual((saved["status"], saved["failure"]), ("failed", "client-retirement"))
         self.assertEqual(cached.read_bytes(), data)
         self.assertTrue((packages / "current.json").exists())
         self.assertEqual(len(list(entries.glob("hcm-hermes-*.desktop"))), 2)
 
-        saved, _ = run(self.plan("inspect-recovery", None), stdout='{"state": "removed", "mode": "backup"}')
+        saved, _ = run(self.plan("inspect-recovery", None), stdout='{"state": "legacy-removed", "mode": "keep", "remaining": []}')
         self.assertTrue(saved["recovery"]["clientPending"])
 
-        retry = self.plan("resume-removal", mode="backup")
+        retry = self.plan("resume-removal", mode="keep")
         receipt = packages / "current.json"
         saved, _ = run(retry, during=lambda: receipt.write_bytes(b"{"))
         self.assertEqual((saved["status"], saved["failure"]), ("failed", "client-retirement"))
         self.assertEqual(receipt.read_bytes(), b"{")
-        deletion = self.plan("resume-removal", mode="delete")
-        self.assertIn("Preserve the unverified Desktop receipt and cached AppImages", " ".join(deletion["warnings"]))
-        self.assertIn("Both Hermes environments", " ".join(deletion["warnings"]))
-        self.assertNotIn("Keep the AppImages and both Hermes environments", " ".join(deletion["warnings"]))
-        retry = self.plan("resume-removal", mode="backup")
+        retry = self.plan("resume-removal", mode="keep")
         self.assertTrue(any("Preserve the unverified Desktop receipt" in warning for warning in retry["warnings"]))
         saved, commands = run(retry)
         self.assertEqual(saved["status"], "verified", saved)
@@ -839,39 +894,3 @@ class LifecyclePlanTest(unittest.TestCase):
         self.assertTrue(marker.exists())
         recovery_hints(self.state, updating=False)
         self.assertFalse(marker.exists())
-
-
-class WslRestoreTest(unittest.TestCase):
-    def test_restore_uses_only_recorded_content_and_refuses_drift(self):
-        import hashlib
-        import json
-        from pathlib import Path
-        import tempfile
-        from types import SimpleNamespace
-
-        from hcm.privilege import wsl_restore_plan
-
-        with tempfile.TemporaryDirectory() as directory:
-            state = Path(directory)
-            config = state / "wsl.conf"
-            original = "[boot]\nsystemd=false\n"
-            changed = "[boot]\nsystemd=true\n"
-            config.write_text(changed)
-            code = "a" * 64
-            journal = state / f"privilege-{code}.json"
-            journal.write_text(json.dumps({
-                "status": "restart required", "kind": "wsl", "backup": None,
-                "original_hash": hashlib.sha256(original.encode()).hexdigest(),
-                "result_hash": hashlib.sha256(changed.encode()).hexdigest(),
-            }))
-            journal.chmod(0o600)
-            nonce = "b" * 32
-            with (patch("hcm.privilege.os.uname", return_value=SimpleNamespace(release="fixture-WSL2")),
-                  patch("hcm.privilege.Path", side_effect=lambda path: config if path == "/etc/wsl.conf" else Path(path)),
-                  patch("hcm.privilege.observed_wsl_config", side_effect=config.read_text)):
-                plan = wsl_restore_plan(state, nonce)
-                self.assertEqual(plan["actions"], [["/usr/bin/rm", "--", str(config)]])
-                self.assertEqual(plan["source_code"], code)
-                config.write_text(changed + "# owner edit")
-                with self.assertRaises(ValueError):
-                    wsl_restore_plan(state, nonce)

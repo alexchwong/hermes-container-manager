@@ -7,9 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from hcm.dispatch import recover_interrupted
-from hcm import dispatch, profile_management
 from hcm.managed_profiles import remove_keys
-from hcm.profile_management import safe_tree
 from hcm.services import GATEWAY_UNIT
 
 
@@ -55,48 +53,3 @@ class AgentFilesTest(unittest.TestCase):
             recover_interrupted(home, state)
             self.assertEqual(config.read_text(), before)
             self.assertEqual(json.loads(operation.read_text())["status"], "restored")
-
-    def test_recursive_profile_target_refuses_symbolic_links(self):
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            profile = home / "selected"
-            profile.mkdir()
-            unrelated = home / "elsewhere"
-            unrelated.mkdir()
-            link = profile / "link"
-            link.symlink_to(unrelated, target_is_directory=True)
-            with self.assertRaisesRegex(ValueError, "symlink"):
-                safe_tree(home, profile)
-
-    def test_recursive_profile_target_refuses_gguf_files(self):
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            profile = home / "selected"
-            profile.mkdir()
-            (profile / "fixture.gguf").write_text("fixture")
-            with self.assertRaisesRegex(ValueError, "model data"):
-                safe_tree(home, profile)
-
-    def test_retired_edits_leave_units_and_profiles_alone(self):
-        with tempfile.TemporaryDirectory() as directory, patch("subprocess.run") as command:
-            home = Path(directory)
-            unit = home / GATEWAY_UNIT
-            unit.write_text("owner")
-            profile = home / "profile"
-            profile.mkdir()
-            record = home / "result.json"
-            with self.assertRaisesRegex(ValueError, "retired"):
-                dispatch.preview(home, [])
-            with self.assertRaisesRegex(ValueError, "retired"):
-                profile_management.preview(home, home, "delete", {})
-            for module, plan in [(dispatch, {"units": [GATEWAY_UNIT], "names": []}),
-                                 (profile_management, {"action": "delete", "defaultGateway": True,
-                                                       "profile": str(profile)})]:
-                module.run(home, home, plan, record)
-                self.assertEqual(json.loads(record.read_text())["status"], "failed")
-                self.assertEqual(list(profile.iterdir()), [])
-                self.assertEqual(unit.read_text(), "owner")
-            with profile_management.paused_profile(home, profile, {"action": "sandbox-prepare"}, []):
-                pass
-            self.assertTrue((profile / "gateway.parked").is_file())
-            command.assert_not_called()

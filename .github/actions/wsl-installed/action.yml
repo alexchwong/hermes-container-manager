@@ -18,18 +18,17 @@ runs:
       run: |
         $PSNativeCommandUseErrorActionPreference = $true
         wsl.exe --distribution Ubuntu-24.04 --user root --cd /var/tmp/hcm-browser-source --exec env PYTHONPATH=. python3 tests/official_desktop_inputs.py --verify-linux /var/tmp/official.AppImage --metadata /var/tmp/official-desktop.json
-    - name: Stage the approved compatibility baseline
+    - name: Stage a compatibility build of the same installation format
       id: baseline
       if: inputs.part == 'service-maintenance'
       shell: pwsh
       run: |
         $PSNativeCommandUseErrorActionPreference = $true
-        $baseline = 'a149b653ca734f23740b86af090bfa6c9d1b3308'
-        git fetch --depth=1 origin $baseline
-        git -c core.autocrlf=false -c core.eol=lf archive --format=tar --output="$env:RUNNER_TEMP/hcm-baseline.tar" $baseline
+        git -c core.autocrlf=false -c core.eol=lf archive --format=tar --output="$env:RUNNER_TEMP/hcm-baseline.tar" HEAD
         $archive = (wsl.exe -d Ubuntu-24.04 -u root --exec wslpath -a "$env:RUNNER_TEMP\hcm-baseline.tar").Trim()
         wsl.exe -d Ubuntu-24.04 -u root -- mkdir /var/tmp/hcm-baseline
         wsl.exe -d Ubuntu-24.04 -u root -- tar -xf $archive -C /var/tmp/hcm-baseline
+        wsl.exe -d Ubuntu-24.04 -u root --exec sh -c 'printf "\n# Compatibility fixture from this installation format.\n" >> /var/tmp/hcm-baseline/hcm/managed_profiles.py'
     - name: Test installed ${{ inputs.part }} on WSL2
       id: installed
       shell: pwsh

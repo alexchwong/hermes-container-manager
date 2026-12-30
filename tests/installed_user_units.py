@@ -1,11 +1,10 @@
-"""Retire actual HCM user automation in the disposable upgrade account."""
+"""Verify installed provider startup and preserve retired user units."""
 import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
 
-from hcm import maintenance, models, provider_startup
+from hcm import inventory, maintenance, models, provider_startup
 from hcm.managed_service import server_key
 
 
@@ -74,61 +73,33 @@ def main():
     def systemd(*args):
         subprocess.run(["systemctl", "--user", *args], check=True, timeout=30)
 
-    def review():
-        return maintenance.preview(home, state, {"action": "retire-model-units"})
-
-    def refused():
-        try:
-            review()
-        except ValueError:
-            return
-        raise AssertionError("Unexpected startup file accepted")
-
-    sentinel = state / "unreviewed-hook"
-    foreign = f"[Service]\nType=oneshot\nExecStart=/usr/bin/true\nExecStop=/usr/bin/touch {sentinel}\n"
     independent = folder / "independent-model.service"
-    independent.write_text(foreign)
-    service = folder / models.SERVICE
-    assert not service.exists()
-    service.write_text(foreign)
-    service.chmod(0o600)
-    systemd("daemon-reload")
-    refused()
-    assert service.read_text() == foreign
-    for name, raw in models.unit_files(state).items():
-        path = folder / name
-        path.write_text(raw)
-        path.chmod(0o600)
-        assert path.lstat().st_nlink == 1 and path.lstat().st_uid == os.getuid()
-    override = folder / (models.SERVICE + ".d") / "override.conf"
-    override.parent.mkdir()
-    override.write_text(f"[Service]\nExecStop=/usr/bin/touch {sentinel}\n")
-    systemd("daemon-reload")
-    refused()
-    override.unlink()
-    systemd("daemon-reload")
-    # Enable the oneshot without starting it. Only the real timer needs to run.
-    systemd("enable", models.SERVICE, models.TIMER)
-    systemd("start", models.TIMER)
-    try:
-        before = review()
-    except ValueError:
-        for name in (models.SERVICE, models.WATCHDOG, models.TIMER):
-            systemd("show", "--all", "--property=LoadState,ActiveState,UnitFileState,MainPID,ControlPID,NeedDaemonReload", name)
-        raise
-    assert before["units"][models.TIMER]["active"] == "active"
-    assert all(before["units"][key]["link"] for key in (models.SERVICE, models.TIMER))
-    record = state / "retire-automation.json"
-    maintenance.run(home, state, before, record)
-    result = json.loads(record.read_text())
-    assert result["status"] == "verified", result["message"]
-    after = review()
-    for name, row in after["units"].items():
-        assert row["active"] == "inactive" and row["link"] is None
-        assert row["digest"] == before["units"][name]["digest"]
-    assert not sentinel.exists() and independent.read_text() == foreign
+    independent.write_text("[Service]\nType=oneshot\nExecStart=/usr/bin/true\n")
+    for legacy in (False, True):
+        files = [independent]
+        for name, raw in models.unit_files(state, legacy=legacy).items():
+            path = folder / name
+            path.write_text(raw)
+            path.chmod(0o600)
+            files.append(path)
+        systemd("daemon-reload")
+        systemd("enable", models.SERVICE, models.TIMER)
+        links = [folder / group / name for group, name in
+                 (("default.target.wants", models.SERVICE), ("timers.target.wants", models.TIMER))]
+        content = [path.read_bytes() for path in files]
+        targets = [path.readlink() for path in links]
+        try:
+            maintenance.preview(home, state, {"action": "retire-model-units"})
+        except ValueError as error:
+            assert "Unknown maintenance operation" in str(error)
+        else:
+            raise AssertionError("Retired automation action still offered")
+        scanned = inventory.scan(home, state, "Native Ubuntu")
+        assert not scanned["parts"]["units"]["paths"]
+        assert [path.read_bytes() for path in files] == content
+        assert [path.readlink() for path in links] == targets
     provider_units(home, systemd)
-    print("PASS real user timer and startup disabled, foreign units and stop overrides refused")
+    print("PASS retired user unit files and startup links preserved")
 
 
 if __name__ == "__main__":

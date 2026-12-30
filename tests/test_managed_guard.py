@@ -195,11 +195,11 @@ class MaintenanceTest(unittest.TestCase):
 
     def test_review_uses_fixed_installed_entry_point(self):
         ref = guard.reference(self.boundary)
-        plan = managed_plan(self.state, "a" * 32, "backup", ref)
+        plan = managed_plan(self.state, "a" * 32, "recheck", ref)
         self.assertEqual(plan, current_plan(self.state, plan))
         for unsafe in ("../path", None, "3" * 65):
             with self.assertRaises(ValueError):
-                managed_plan(self.state, "a" * 32, "backup", unsafe)
+                managed_plan(self.state, "a" * 32, "recheck", unsafe)
 
     def test_recovery_keeps_exact_role_specific_profile_inventory(self):
         from installed_lifecycle import Lifecycle
@@ -238,6 +238,11 @@ class MaintenanceTest(unittest.TestCase):
         from hcm.managed_service import dispatch_policy, dispatch_target
         runtime = Mock()
         runtime.profiles.return_value = {"default": [1], "research": [2]}
+        self.boundary["image"] = "test-image"
+        self.boundary["roles"] = {"cloud": "cloud-id", "local": "local-id"}
+        runs = {role: {"Id": identity, "State": {"Pid": 17, "StartedAt": "first", "Running": True, "Paused": False}}
+                for role, identity in self.boundary["roles"].items()}
+        runtime.role.side_effect = lambda role, _: runs[role]
         target = self.state / "local/config.yaml"
         target.parent.mkdir()
         target.write_text('{"terminal":{"backend":"local"},"kanban":{"dispatch_profiles":[]}}')
@@ -253,6 +258,11 @@ class MaintenanceTest(unittest.TestCase):
             self.assertEqual(result["kanban"]["dispatch_profiles"], ["research"])
             self.assertEqual(result["terminal"], {"backend": "local"})
             self.assertEqual(review("local", [])[1]["kanban"]["dispatch_profiles"], [])
+            for role in runs:
+                with patch.dict(runs[role]["State"], {"Pid": 18, "StartedAt": "next"}), self.assertRaises(PermissionError):
+                    review("local", ["research"])
+            with patch.dict(runs["local"]["State"], {"activeWorkers": 80}):
+                self.assertEqual(review("local", ["research"])[1]["kanban"]["dispatch_profiles"], ["research"])
             with self.assertRaises(PermissionError):
                 review("cloud", ["research"])
             with self.assertRaises(ValueError):
@@ -270,11 +280,11 @@ class MaintenanceTest(unittest.TestCase):
         from hcm import managed_profiles
         from unittest.mock import Mock
         runtime = Mock(installation="test")
-        identities = {"research": [1, 2]}
-        runtime.profiles.return_value = identities
         runtime.volume.return_value = self.state
         path = self.state / "profiles/research/.env"
         path.parent.mkdir(parents=True)
+        identities = {"research": backup.identity(path.parent)}
+        runtime.profiles.return_value = identities
         path.write_text("REMOVE=synthetic\nKEEP=another\n")
         with patch.object(managed_profiles, "AGENT", (os.getuid(), os.getgid())):
             entry = managed_profiles.review(runtime, None, "cloud", identities, "research", "test-key")
@@ -305,15 +315,24 @@ class MaintenanceTest(unittest.TestCase):
         profile = self.state / "home/profiles/research"
         profile.mkdir(parents=True)
         (profile / "state").write_text("private")
-        ids = {"default": [], "research": [0, profile.stat().st_ino]}
+        ids = {"default": [], "research": backup.identity(profile)}
         runtime.profiles.return_value = ids
         for name, allowed in (("default", []), ("research", ["research"])):
             with self.assertRaises(ValueError):
-                managed_profiles.removable(runtime, None, "local", ids, name, self.boundary, allowed)
+                managed_profiles.removal_review(runtime, None, "local", ids, name, self.boundary, allowed)
         saved = backup.snapshot(self.state, {"local-home": runtime.volume.return_value}, self.boundary)
-        _, ref = managed_profiles.removable(runtime, None, "local", ids, "research", self.boundary, [])
+        _, ref, _ = managed_profiles.removal_review(runtime, None, "local", ids, "research", self.boundary, [])
         with self.assertRaises(ValueError):
             managed_profiles.remove(runtime, None, "cloud", "research", self.boundary, [], ref, saved)
+        target = profile / "state"
+        before = target.stat()
+        target.write_text("changed")
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with self.assertRaises(ValueError):
+            managed_profiles.remove(runtime, None, "local", "research", self.boundary, [], ref, saved)
+        self.assertEqual(target.read_text(), "changed")
+        target.write_text("private")
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
         self.assertTrue(profile.exists())
         managed_profiles.remove(runtime, None, "local", "research", self.boundary, [], ref, saved)
         self.assertFalse(profile.exists())

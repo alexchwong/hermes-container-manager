@@ -10,8 +10,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
 
-from hcm import discovery, folders, inventory, models, privilege
-from hcm.workspace import Workspace
+from hcm import discovery, inventory, models, privilege
 
 
 class InventoryTest(unittest.TestCase):
@@ -20,85 +19,7 @@ class InventoryTest(unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.home = Path(root.name).resolve()
         self.state = self.home / "state"
-        self.ws = Workspace(self.home, self.state)
-
-    @unittest.skipIf(os.getuid() == 0, "Ordinary terminal owner required")
-    def test_dependency_drift_before_and_after_final_package_check(self):
-        from unittest.mock import mock_open
-
-        for kind, package in privilege.REMOVAL_TARGETS.items():
-            for stage in ("after preview", "last preflight", "late"):
-                with tempfile.TemporaryDirectory() as d:
-                    state = Path(d)
-                    target = state / "test-ssh-configuration"
-                    target.touch()
-
-                    def response(rc=0, text=""):
-                        return SimpleNamespace(returncode=rc, stdout=text, stderr="")
-
-                    actions = []
-                    sim = []
-
-                    def invoke(args, **kwargs):
-                        if args[0] == privilege.DPKG:
-                            return response(
-                                0, "install installed amd64\n" if "Architecture" in args[2] else "deinstall installed"
-                            )
-                        if args[0] == privilege.APT:
-                            sim.append(args)
-                            changed = (stage == "after preview" and len(sim) > 1) or (
-                                stage == "last preflight" and len(sim) > 2
-                            )
-                            return response(
-                                0, f"Remv {package} [test]\n" + ("Remv inert-dependent [test]\n" if changed else "")
-                            )
-                        if args[:3] == [privilege.SUDO, "-n", "--"]:
-                            actions.append(args[3:])
-                            return response(int(args[3] == privilege.DPKG_REMOVE[0]))
-                        if args == [privilege.SUDO, "-k"]:
-                            return response()
-                        raise AssertionError(args)
-
-                    with (
-                        patch.object(privilege, "invoke", side_effect=invoke),
-                        patch.object(privilege, "verify_policy") as policy,
-                        patch.object(privilege.ssh_setup, "DROP_IN", target),
-                        patch.object(privilege.ssh_setup, "managed_port", return_value=2222),
-                        patch.object(privilege.os, "uname", return_value=SimpleNamespace(release="WSL2")),
-                        patch("signal.signal"),
-                        patch("shutil.which", return_value=None),
-                        patch("pwd.getpwuid", return_value=SimpleNamespace(pw_dir=str(state), pw_name="fixture")),
-                        patch("subprocess.run", side_effect=AssertionError("no commands")),
-                    ):
-                        assert len(privilege.ssh_remove_plan(False, "fixture")["actions"]) == 2
-                        plan = (
-                            privilege.ssh_remove_plan(True, "fixture")
-                            if kind == "ssh-remove"
-                            else dict(privilege.prerequisite_plan(kind), nonce="fixture")
-                        )
-                        code = privilege.code_for(plan)
-                        record = state / f"privilege-{code}.json"
-                        privilege.write_record(record, {"status": "pending", "plan": plan})
-                        with (
-                            patch("sys.stdin") as stdin,
-                            patch("sys.stdout") as stdout,
-                            patch("builtins.open", mock_open()),
-                            patch("builtins.input"),
-                        ):
-                            stdin.isatty.return_value = stdout.isatty.return_value = True
-                            rc = privilege.run(state, code)
-                    saved = json.loads(record.read_text())
-                    self.assertNotEqual(rc, 0)
-                    self.assertTrue(target.exists())
-                    if stage != "late":
-                        self.assertFalse(actions)
-                        continue
-                    self.assertEqual(policy.call_count, 2 if kind == "ssh-remove" else 1)
-                    self.assertEqual(actions[-1], [*privilege.DPKG_REMOVE, package + ":amd64"])
-                    self.assertEqual(len(saved["completed"]), 2 if kind == "ssh-remove" else 0)
-                    self.assertIn("Installed state: installed. Selection: deinstall.", saved["message"])
-                    if kind == "ssh-remove":
-                        self.assertIn("Reopen SSH setup", saved["message"])
+        self.state.mkdir(mode=0o700)
 
     def test_docker_install_uses_same_absence_checks_as_inventory(self):
         evidence = {"packageStates": dict.fromkeys(discovery.DOCKER_PACKAGES, "absent"),
@@ -162,22 +83,6 @@ class InventoryTest(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(discovery.docker_container_counts(value))
 
-    @patch("hcm.privilege.invoke")
-    def test_explicit_package_removal_binds_architecture_and_declines_other_changes(self, invoke):
-        for package in privilege.REMOVAL_TARGETS.values():
-            with self.subTest(package=package):
-                installed = Mock(returncode=0, stdout="install installed amd64\n")
-                invoke.side_effect = [installed, Mock(returncode=0, stdout=f"Remv {package} [1]\n")]
-                action = privilege.isolated_package_removal(package)
-                self.assertEqual(action[:-1], privilege.DPKG_REMOVE)
-                self.assertEqual(action[-1], package + ":amd64")
-                self.assertTrue(privilege.destructive_step(action))
-                invoke.side_effect = [installed, Mock(returncode=0, stdout=f"Remv {package} [1]\nRemv unrelated [1]\n")]
-                with self.assertRaises(ValueError):
-                    privilege.isolated_package_removal(package)
-        with self.assertRaises(ValueError):
-            privilege.isolated_package_removal("docker.io")
-
     @unittest.skipIf(os.getuid() == 0, "The privileged launcher requires an ordinary user")
     def test_saved_docker_removal_refuses_in_terminal(self):
         for replace in (False, True):
@@ -195,38 +100,6 @@ class InventoryTest(unittest.TestCase):
                 self.assertIn(privilege.DOCKER_REMOVAL_RETIRED, result.stdout)
                 self.assertEqual(json.loads(path.read_text()), original)
                 self.assertFalse((self.state / f"claim-{code}").exists())
-
-    def test_package_manager_limits_removal_to_one_reviewed_target(self):
-        architecture = subprocess.check_output(["/usr/bin/dpkg", "--print-architecture"], text=True).strip()
-        database, root = self.home / "dpkg-fixture", self.home / "root-fixture"
-        for directory in (database / "updates", database / "info", database / "triggers", root):
-            directory.mkdir(parents=True)
-        command = [privilege.DPKG_REMOVE[0], f"--admindir={database}", f"--instdir={root}",
-                   f"--log={self.home / 'dpkg.log'}", "--force-not-root", *privilege.DPKG_REMOVE[1:]]
-
-        def record(name, dependency=""):
-            return (f"Package: {name}\nStatus: install ok installed\nArchitecture: {architecture}\nVersion: 1\n"
-                    f"Maintainer: Fixture <fixture@example.invalid>\nDescription: inert test data\n{dependency}\n")
-
-        def state(name):
-            return subprocess.check_output([privilege.DPKG, f"--admindir={database}", "--show",
-                                            "--showformat=${db:Status-Status}", name], text=True)
-
-        for package in privilege.REMOVAL_TARGETS.values():
-            with self.subTest(package=package):
-                for name in (package, "hcm-unrelated-fixture"):
-                    (database / "info" / (name + ".list")).touch()
-                status = database / "status"
-                status.write_text(record(package) + record("hcm-unrelated-fixture", f"Depends: {package}\n"))
-                refused = subprocess.run([*command, package + ":" + architecture], capture_output=True, text=True)
-                self.assertNotEqual(refused.returncode, 0)
-                self.assertIn("dependency problems", refused.stderr)
-                self.assertEqual(state(package), "installed")
-                self.assertEqual(state("hcm-unrelated-fixture"), "installed")
-                status.write_text(record(package) + record("hcm-unrelated-fixture"))
-                removed = subprocess.run([*command, package + ":" + architecture], capture_output=True, text=True)
-                self.assertEqual(removed.returncode, 0, removed.stderr)
-                self.assertEqual(state("hcm-unrelated-fixture"), "installed")
 
     def test_partial_install_requires_safe_directory_and_absent_unit(self):
         from hcm import managed_service
@@ -367,8 +240,8 @@ class InventoryTest(unittest.TestCase):
         scopes = parts["units"]["scopes"]
         self.assertEqual(scopes["system"]["units"][0]["state"], "active")
         self.assertEqual(scopes["system"]["units"][1]["load"], "not-found")
-        self.assertEqual(scopes["user"]["units"][0]["state"], "inactive")
-        self.assertEqual(scopes["user"]["units"][1]["subState"], "waiting")
+        self.assertEqual(scopes["user"]["units"], [])
+        self.assertEqual(parts["units"]["paths"], [])
         self.assertEqual(parts["studio"]["runtime"], "unknown")
         with patch.object(discovery, "query", return_value=""):
             loads = {}
@@ -409,78 +282,3 @@ class InventoryTest(unittest.TestCase):
         for changes in ({"recordedAt": time.time() - 7200}, {"distro": "Debian"}):
             self.file("state/windows-status.json", json.dumps({**payload, **changes}))
             self.assertEqual(inventory.windows(self.state)["studio"]["status"], "Unknown")
-
-    def test_inference_separate_from_execution_and_no_url_secrets(self):
-        for name, model, expected in (
-            ("default", {"provider": "lmstudio"}, "Local"),
-            ("onhost", {"provider": "openai-codex"}, "Cloud"),
-            ("cloud", {"provider": "custom", "base_url": "http://localhost:1234/v1"}, "Local"),
-            ("mystery", {"provider": "custom", "base_url": "https://remote.invalid/secret"}, "Unknown"),
-            ("override", {"provider": "lmstudio", "base_url": "https://remote.invalid"}, "Unknown"),
-        ):
-            base = ".hermes" if name == "default" else f".hermes/profiles/{name}"
-            self.file(base + "/config.yaml", json.dumps({"model": model, "terminal": {"backend": "local"}}))
-            seen = folders.inventory(self.home, self.state)
-            agent = next(p for p in seen["agents"] if p["name"] == name)
-            self.assertEqual(agent["execution"], "Host")
-            self.assertEqual(agent["locality"], expected)
-            self.assertNotIn("secret", json.dumps(seen))
-        self.assertFalse((self.home / "hermes-work").exists())
-        self.file(".hermes/profiles/remote/config.yaml", '{"model":{"provider":"anthropic"}}')
-        seen = folders.inventory(self.home, self.state)
-        self.assertEqual(next(p for p in seen["agents"] if p["name"] == "remote")["locality"], "Cloud")
-        self.assertNotIn("secret", json.dumps(seen))
-        self.assertFalse((self.home / "hermes-work").exists())
-
-    def test_managed_folder_mapping_is_confined_and_revalidated(self):
-        workspace = self.home / "hermes-work"
-        self.ws.apply(self.ws.preview(str(workspace)), "fixture")
-        self.file(".hermes/profiles/agent/config.yaml", '{"model":{"provider":"openai-codex"}}')
-        self.file(
-            "state/agent-agent.json",
-            json.dumps({"name": "agent", "mode": "cloud", "status": "verified", "workspace": str(workspace)}),
-        )
-        target = workspace / "cloud-agents/agent"
-        target.mkdir(mode=0o700)
-
-        def inspect(leaf):
-            saved = {"folder": str(target), "input": leaf, "output": "out"}
-            record = self.file("state/folders-agent.json", json.dumps(saved))
-            agent = folders.inventory(self.home, self.state)["agents"][0]
-            self.assertEqual(record.read_text(), json.dumps(saved))
-            return agent
-
-        for bad in ("../outside", "out", "/", ".ssh", "foo/bar", ""):
-            agent = inspect(bad)
-            self.assertEqual((agent["input"], agent["output"]), ("input", "output"))
-            self.assertFalse(agent["ready"])
-        self.assertEqual(list(target.iterdir()), [])
-        (target / "out").mkdir(mode=0o700)
-        (target / "in").symlink_to(self.home, target_is_directory=True)
-        self.assertFalse(inspect("in")["ready"])
-        (target / "in").unlink()
-        (target / "in").mkdir(mode=0o700)
-        keep = self.file("hermes-work/cloud-agents/agent/in/keep.txt", "retained")
-        agent = inspect("in")
-        self.assertTrue(agent["ready"])
-        self.assertEqual((agent["input"], agent["output"]), ("in", "out"))
-        self.assertFalse(inspect("other")["ready"])
-        self.assertFalse((target / "other").exists())
-        self.assertEqual((target / "out").stat().st_mode & 0o777, 0o700)
-        self.assertEqual(keep.read_text(), "retained")
-        self.assertEqual(keep.stat().st_mode & 0o777, 0o600)
-
-    @patch("hcm.privilege.invoke")
-    def test_package_refresh_is_allowlisted_and_isolated(self, invoke):
-        installed = Mock(returncode=0, stdout="installed 12.1")
-        isolated = Mock(returncode=0, stdout="Inst libatomic1 [12.1] (12.1 Ubuntu:24.04)")
-        invoke.side_effect = [installed, isolated, installed, isolated]
-        plan = privilege.prerequisite_plan("reinstall-libatomic")
-        self.assertIn("--no-remove", plan["actions"][0])
-        self.assertIn("libatomic1=12.1", plan["actions"][0])
-        self.assertEqual(privilege.current_plan(self.state, {**plan, "nonce": "x"}), {**plan, "nonce": "x"})
-        invoke.side_effect = [installed, Mock(returncode=0, stdout="Remv unrelated\nInst libatomic1")]
-        with self.assertRaises(ValueError):
-            privilege.prerequisite_plan("update-libatomic")
-        with self.assertRaises(ValueError):
-            privilege.prerequisite_plan("update-unrelated")

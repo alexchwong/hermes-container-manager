@@ -14,6 +14,8 @@ from unittest.mock import Mock, patch
 from hcm import managed_runtime as runtime, managed_service as service, privilege, protected_engine as engine
 
 
+FIXTURE_IMAGE = "docker.io/nousresearch/hermes-agent@sha256:" + "a" * 64
+
 class CloudStatusTest(unittest.TestCase):
     def test_withdrawal_invalidates_saved_review_without_editing_configuration(self):
         controller = runtime.ManagedDocker(1000, "a" * 32)
@@ -78,20 +80,22 @@ class CloudPickerTest(unittest.TestCase):
         self.config = self.root / "config.yaml"
         self.config.write_text('{"terminal":{"backend":"local"},"auth":{"codex_login_flow":"browser"}}')
         self.enterContext(patch.dict(os.environ, SUDO_UID="1000"))
+        self.enterContext(patch.object(service, "service_version", return_value="current"))
         self.enterContext(patch("sys.stdin.isatty", return_value=True))
         self.enterContext(patch("builtins.print"))
         for key, value in {"CODE": Path(service.__file__).parent.parent, "STATE": self.root}.items():
             self.enterContext(patch.object(service, key, value))
         for key, value in {"owner_configuration": {"owner": 1000, "installation": "a" * 32},
                            "policy_paths": {"cloud": self.config}, "pending_maintenance": False,
-                           "cloud_setup_reference": "reviewed", "installed_files": []}.items():
+                           "cloud_setup_reference": "reviewed", "environment_run_reference": "runs",
+                           "installed_files": []}.items():
             self.enterContext(patch.object(service, key, return_value=value))
         self.restart = self.enterContext(patch.object(service, "start_after_review"))
         guard = self.enterContext(patch.object(service.managed_guard, "Guard")).return_value
         guard.blocked = False
         self.enterContext(patch.object(service.managed_guard, "inventory", return_value=guard.expected))
-        self.runtime = self.enterContext(patch.object(runtime, "ManagedDocker")).return_value
-        self.runtime.image_reference = runtime.IMAGE
+        self.runtime = self.enterContext(patch.object(service, "runtime_for")).return_value
+        self.runtime.image_reference = FIXTURE_IMAGE
         self.runtime.network.return_value = "a" * 64
         self.runtime.cloud_home.return_value = self.home
         self.runtime.cloud_provider.return_value = (("updated",), "configured", "codex_saved")
@@ -119,7 +123,7 @@ class CloudPickerTest(unittest.TestCase):
                     self.assertEqual(args[args.index("--cap-drop") + 1], "ALL")
                     self.assertIn("no-new-privileges", args)
                     self.assertIn("--read-only", args)
-                    self.assertEqual(args[-3:], [runtime.GATEWAY, runtime.IMAGE, "model"])
+                    self.assertEqual(args[-3:], [runtime.GATEWAY, FIXTURE_IMAGE, "model"])
                     mounts = [args[i+1] for i, arg in enumerate(args) if arg == "--mount"]
                     self.assertEqual(len(mounts), 2)
                     self.assertEqual(mounts[0], f"type=bind,src={self.home},dst=/opt/data")
@@ -138,7 +142,7 @@ class CloudPickerTest(unittest.TestCase):
         self.assertEqual(self.restart.call_count, 2)
 
     def test_no_online_picker_for_blocked_or_stale_review(self):
-        with self.assertRaises(PermissionError):
+        with self.assertRaises(engine.EngineRefused):
             service.configure_cloud("stale", online=True)
         self.run_command.assert_not_called()
         self.runtime.cloud_provider.return_value = ((), "blocked", "model")
@@ -208,7 +212,7 @@ class StagedProviderTest(unittest.TestCase):
         self.enterContext(patch.object(service.managed_profiles, "AGENT", runtime.AGENT))
         self.enterContext(patch.object(runtime, "verify_daemon", return_value=self.root))
         self.agent = Mock(owner=1000, installation="a"*32)
-        self.agent.image_reference = runtime.IMAGE
+        self.agent.image_reference = FIXTURE_IMAGE
         self.agent.profiles.return_value = {"default": [1, 2, 3]}
         self.agent.volume.return_value = self.home
         self.agent.network.return_value = "f"*64

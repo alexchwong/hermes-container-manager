@@ -167,7 +167,7 @@ def exercise(owner, state, role="local", *, received=None):
             path.chmod(0o700)
         fixture = bundle / "AppRun"
         other = "cloud" if role == "local" else "local"
-        preferences = state / "desktop-data"
+        preferences = state / "desktop-data-v1"
         other_state = preferences / other / "preferences.json"
         prior = other_state.read_bytes() if other_state.exists() else None
         zoom = 0.1 if role == "local" else -0.1

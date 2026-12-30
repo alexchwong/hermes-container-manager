@@ -9,10 +9,11 @@ import tempfile
 
 from hcm.managed_inference import cloud_provider_state, local_choices, server_policy
 from hcm.cloud_boundary import PRIVATE
-from hcm.managed_runtime import CLOUD_ENDPOINT_CHECK, CLOUD_REVIEW, IMAGE, PRIVATE_PATH_CHECK, private_servers
+from hcm import agent_release
+from hcm.managed_runtime import CLOUD_ENDPOINT_CHECK, CLOUD_REVIEW, PRIVATE_PATH_CHECK, private_servers
 
 
-def check_paths(image=IMAGE, *, timeout=55):
+def check_paths(image, *, timeout=55):
     # No bind mounts, installed home, or user settings. Send only per-profile synthetic paths.
     paths = ["auth.json", "auth.json.corrupt", ".netrc", "cert.pem", "home/notes.txt", "docs/reading.txt"]
     paths += ["proxy_token", ".cargo/credentials.toml", ".config/rclone/rclone.conf", "tools/token.json"]
@@ -31,7 +32,7 @@ def check_paths(image=IMAGE, *, timeout=55):
     print("PASS isolated Hermes credential predicates", flush=True)
 
 
-def check_providers(image=IMAGE, *, timeout=55, reuse=False):
+def check_providers(image, *, timeout=55, reuse=False):
     with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
         root = Path(directory)
         home, policy = root / "home", root / "policy"
@@ -180,9 +181,10 @@ def check_providers(image=IMAGE, *, timeout=55, reuse=False):
 if __name__ == "__main__":
     from image_storage import preflight
 
-    preflight()
-    image = os.environ.get("HCM_TEST_HERMES_IMAGE", IMAGE)
-    if os.environ.get("GITHUB_ACTIONS") and image != IMAGE:
-        raise SystemExit("GitHub Actions requires the pinned Hermes image.")
+    official = agent_release.discover()["image"]
+    image = os.environ.get("HCM_TEST_HERMES_IMAGE", official)
+    if os.environ.get("GITHUB_ACTIONS") and image != official:
+        raise SystemExit("GitHub Actions requires the reviewed official Hermes Agent release.")
+    preflight(image=image)
     check_paths(image)
     check_providers(image)

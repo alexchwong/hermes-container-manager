@@ -963,7 +963,7 @@ class LinkLease:
 
 # The reviewed executable is in a home hidden from the service. Check it
 # and exec the same descriptor as the ordinary owner in the transient unit.
-LINK_COMMAND = """
+LINK_EXECUTABLE = """
 import hashlib, os, stat, sys
 path = os.path.join(os.environ["HOME"], ".lmstudio/bin/lms")
 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -972,29 +972,51 @@ if (not os.getuid() or os.path.realpath(path) != path or not stat.S_ISREG(info.s
         or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o6022):
     sys.exit(1)
 with os.fdopen(fd, 'rb', closefd=False) as source:
-    if hashlib.file_digest(source, 'sha256').hexdigest() != sys.argv[1]:
-        sys.exit(1)
+    digest = hashlib.file_digest(source, 'sha256').hexdigest()
+"""
+
+LINK_COMMAND = LINK_EXECUTABLE + """
+if digest != sys.argv[1]:
+    sys.exit(1)
 os.set_inheritable(fd, True)
 os.execve(fd, [path, "link", "status", "--json", "--port", sys.argv[2]], os.environ)
 """
 
 
-def linux_link_disabled(target, digest, deadline):
+def link_unit(owner, seconds):
     import pwd
+
+    home = pwd.getpwuid(owner).pw_dir
+    return ["/usr/bin/systemd-run", "--quiet", "--pipe", "--wait", "--collect", f"--uid={owner}",
+            "--property=NoNewPrivileges=yes", "--property=CapabilityBoundingSet=",
+            "--property=ProtectSystem=strict", "--property=ProtectHome=read-only",
+            "--property=TimeoutStopSec=500ms", f"--property=RuntimeMaxSec={int(seconds * 1000)}ms",
+            f"--setenv=HOME={home}", "/usr/bin/python3", "-I", "-c"]
+
+
+def observed_link_digest(owner):
+    """Read the same owner CLI as the Link probe without running the executable."""
+    if not owner:
+        return None
+    try:
+        digest = subprocess.check_output(
+            [*link_unit(owner, 3), LINK_EXECUTABLE + "print(digest)\n"], timeout=4,
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True).strip()
+    except (OSError, KeyError, subprocess.SubprocessError):
+        return None
+    return digest if re.fullmatch("[a-f0-9]{64}", digest) else None
+
+
+def linux_link_disabled(target, digest, deadline):
     peer = target.loopback
     peer.verify_binding()
     owner = peer.process.stat().st_uid
     if not owner or not re.fullmatch("[a-f0-9]{64}", digest):
         return False
-    home = pwd.getpwuid(owner).pw_dir
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return False
-    command = ["/usr/bin/systemd-run", "--quiet", "--pipe", "--wait", "--collect", f"--uid={owner}",
-               "--property=NoNewPrivileges=yes", "--property=CapabilityBoundingSet=",
-               "--property=ProtectSystem=strict", "--property=ProtectHome=read-only",
-               "--property=TimeoutStopSec=500ms", f"--property=RuntimeMaxSec={int(remaining * 1000)}ms",
-               f"--setenv=HOME={home}", "/usr/bin/python3", "-I", "-c", LINK_COMMAND, digest, str(peer.port)]
+    command = [*link_unit(owner, remaining), LINK_COMMAND, digest, str(peer.port)]
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         try:
             data = bytearray()

@@ -3,6 +3,8 @@ import hashlib
 import json
 import re
 
+from hcm.agent_release import SUPPORTED_VERSION, VERSION_REQUIRED
+
 RELEASE = r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}"
 HERMES_ASSETS = "hermes-assets.nousresearch.com"
 
@@ -14,6 +16,9 @@ def windows_desktop_package(release, arch, read):
     tag = release["tag_name"]
     if arch not in ("x64", "arm64") or not re.fullmatch(rf"v{RELEASE}", tag):
         raise ValueError(refused)
+    version = tag.removeprefix("v")
+    if not SUPPORTED_VERSION.fullmatch(version):
+        raise ValueError(VERSION_REQUIRED)
     ref = json.loads(read("api.github.com", project + "/git/ref/tags/" + tag))["object"]
     if ref["type"] != "tag" or not re.fullmatch(r"[a-f0-9]{40}", ref["sha"]):
         raise ValueError(refused)
@@ -21,7 +26,6 @@ def windows_desktop_package(release, arch, read):
     if annotation["tag"] != tag or annotation["object"]["type"] != "commit":
         raise ValueError(refused)
     receipt = json.loads(annotation["message"])
-    version = tag.removeprefix("v")
     archive = receipt["archive"]
     if (receipt["schema"] != 1 or receipt["releaseId"] != release["id"] or receipt["version"] != version
             or receipt["commit"] != annotation["object"]["sha"] or archive != f"releases/tag/{receipt['claimTag']}/"

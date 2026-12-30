@@ -94,15 +94,21 @@ def personal_hint(runtime, root, role, identities, name):
         return None
 
 
+def credential_reference(runtime, role, name, identity, key, contents):
+    scope = managed_guard.reference([runtime.installation, role, name, identity, contents])
+    return hmac.new(key.encode(), scope.encode(), hashlib.sha256).hexdigest()
+
+
 def review(runtime, root, role, identities, name, key):
     path = profile_directory(runtime, root, role, name, identities)
     with descriptor(path, DIRECTORY) as directory:
+        if runtime_identity(directory) != identities[name]:
+            raise ValueError("The named profile changed. Review the current profile and saved keys again.")
         contents = read_credentials(directory)
     names = keys_in(contents)
     if len(names) > 128 or any(len(item) > 128 for item in names):
         raise ValueError("The profile has too many credential entries. Review obsolete keys in the profile’s credential manager before retrying.")
-    scope = managed_guard.reference([runtime.installation, role, name, identities[name], contents])
-    reference = hmac.new(key.encode(), scope.encode(), hashlib.sha256).hexdigest()
+    reference = credential_reference(runtime, role, name, identities[name], key, contents)
     return {"name": name, "keys": names, "reference": reference}
 
 
@@ -111,7 +117,8 @@ def clear(runtime, root, role, name, key, reviewed, selected):
     path = profile_directory(runtime, root, role, name, identities)
     with descriptor(path, DIRECTORY) as directory:
         before = read_credentials(directory)
-        if review(runtime, root, role, identities, name, key)["reference"] != reviewed:
+        if (runtime_identity(directory) != identities[name]
+                or credential_reference(runtime, role, name, identities[name], key, before) != reviewed):
             raise ValueError("Review the changed credential file.")
         if not selected or not all(isinstance(item, str) for item in selected):
             raise ValueError("Select credentials to remove.")
@@ -138,26 +145,32 @@ def clear(runtime, root, role, name, key, reviewed, selected):
             raise ValueError("The credential edit could not be verified. Keep the profile inactive and compare the private backup and current credential file before continuing.")
 
 
-def removable(runtime, root, role, identities, name, expected, allowed):
+def removal_review(runtime, root, role, identities, name, expected, allowed):
+    from hcm.managed_backup import tree_digest
+
     if name == "default" or name in allowed:
         raise ValueError("Keep the default profile and remove other profiles from dispatch before deletion.")
     path = profile_directory(runtime, root, role, name, identities)
-    return path, managed_guard.reference([expected, role, name, identities[name], "remove"])
+    with descriptor(path, DIRECTORY) as target:
+        if runtime_identity(target) != identities[name]:
+            raise ValueError("The selected profile changed.")
+        contents = tree_digest(target)
+    return path, managed_guard.reference([expected, role, name, identities[name], contents, "remove"]), contents
 
 
 def remove(runtime, root, role, name, expected, allowed, reviewed, backup):
     import shutil
     from hcm.managed_backup import tree_digest
     identities = runtime.profiles(root, role)
-    path, reference = removable(runtime, root, role, identities, name, expected, allowed)
+    path, reference, contents = removal_review(runtime, root, role, identities, name, expected, allowed)
     if reviewed != reference or not shutil.rmtree.avoids_symlink_attacks:
         raise ValueError("The profile identity changed or safe removal is unavailable. Preserve the profile and create a fresh verified backup before considering removal.")
     stored = backup / (role + "-home") / "profiles" / name
-    if tree_digest(path) != tree_digest(stored):
+    if contents != tree_digest(stored):
         raise ValueError("The private profile backup no longer matches. Preserve the profile and create a fresh verified backup before considering removal.")
     with descriptor(path.parent, DIRECTORY) as parent:
         with descriptor(name, DIRECTORY, parent) as target:
-            if os.fstat(target).st_ino != identities[name][1]:
+            if runtime_identity(target) != identities[name] or tree_digest(target) != contents:
                 raise ValueError("The profile changed before removal. Refresh Agents and review the current profile and key names before confirming a new change.")
         shutil.rmtree(name, dir_fd=parent)
         os.fsync(parent)

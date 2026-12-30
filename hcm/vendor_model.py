@@ -7,6 +7,7 @@ from http.client import HTTPConnection, HTTPException
 import json
 import os
 import re
+import secrets
 import select
 import socket
 import ssl
@@ -26,6 +27,10 @@ def valid_boot(value):
 
 class ModelRefused(ValueError):
     """A request or model service is outside the approved connection."""
+
+
+class PairingChanged(ModelRefused):
+    """The reviewed Windows helper is no longer current."""
 
 
 class ApprovalChanged(ModelRefused):
@@ -332,6 +337,7 @@ class WindowsHelper:
         self.port = port
         self.lock = threading.Condition()
         self.code = None
+        self.pairing = None
         self.expires = None
         self.listener = None
         self.idle = []
@@ -339,42 +345,52 @@ class WindowsHelper:
         self.active = set()
         self.problem = None
 
-    def hold(self, code, *, seconds=None):
-        """Listen for the one window that showed this code. A new code replaces the last."""
+    def hold(self, code, *, seconds=None, reviewed=None):
+        """Listen for the window that showed this code, replacing a reviewed connection or an idle wait."""
         match = PAIRING.fullmatch(code or "")
         if not match:
             raise ModelRefused("Paste the whole pairing code from the Windows helper window.")
-        self.release()
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind(("127.0.0.1", self.port))
-            listener.listen(16)
-        except OSError as error:
-            listener.close()
-            self.problem = "port"
-            raise ModelRefused(f"Another program in Ubuntu uses port {self.port}, which the Windows helper needs. "
-                               f"Find it with: ss -ltnp 'sport = :{self.port}'. Stop it, then pair again.") from error
         with self.lock:
-            self.problem = None
-            self.code, self.listener = match.groups(), listener
-            self.expires = time.monotonic() + seconds if seconds else None
-        threading.Thread(target=self.accept, args=(listener, self.code), daemon=True).start()
-
-    def release(self):
-        """Stop listening and end every connection at once."""
-        with self.lock:
-            listener, self.listener, self.code, self.expires = self.listener, None, None, None
-            sockets, self.idle = [*self.idle, *self.active], []
-            self.lock.notify_all()
-        if listener:
+            state, current = self.status()
+            if state == "connected" and current != reviewed:
+                raise PairingChanged("A different Windows helper is connected. Review its current status.")
+            self.release()
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                listener.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            listener.close()
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind(("127.0.0.1", self.port))
+                listener.listen(16)
+            except OSError as error:
+                listener.close()
+                self.problem = "port"
+                raise ModelRefused(f"Another program in Ubuntu uses port {self.port}, which the Windows helper needs. "
+                                   f"Find it with: ss -ltnp 'sport = :{self.port}'. Stop it, then pair again.") from error
+            self.problem = None
+            self.code, self.listener, self.pairing = match.groups(), listener, secrets.token_hex(32)
+            self.expires = time.monotonic() + seconds if seconds else None
+            threading.Thread(target=self.accept, args=(listener, self.code, self.pairing), daemon=True).start()
+            return self.pairing
+
+    def release(self, wait=None, *, pairing=None):
+        """Stop listening and end every connection for the named pairing."""
+        with self.lock:
+            if (wait is not None and wait != (self.listener, self.expires)
+                    or pairing is not None and pairing != self.pairing):
+                return False
+            listener, self.listener, self.code, self.expires = self.listener, None, None, None
+            self.pairing = None
+            sockets, self.idle = [*self.idle, *self.active], []
+            self.active.clear()
+            if listener:
+                try:
+                    listener.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                listener.close()
+            self.lock.notify_all()
         for sock in sockets:
             self.drop(sock)
+        return True
 
     @staticmethod
     def drop(sock):
@@ -384,7 +400,7 @@ class WindowsHelper:
             pass
         sock.close()
 
-    def accept(self, listener, code):
+    def accept(self, listener, code, pairing):
         while True:
             try:
                 raw, _ = listener.accept()
@@ -392,15 +408,15 @@ class WindowsHelper:
                 return
             with self.lock:
                 # A stranger can fill these places. That can only cause a refusal.
-                refused = self.code != code or self.checking >= 12 or len(self.idle) >= 12
+                refused = self.pairing != pairing or self.checking >= 12 or len(self.idle) >= 12
                 if not refused:
                     self.checking += 1
             if refused:
                 raw.close()
                 continue
-            threading.Thread(target=self.authenticate, args=(raw, code), daemon=True).start()
+            threading.Thread(target=self.authenticate, args=(raw, code, pairing), daemon=True).start()
 
-    def authenticate(self, raw, code):
+    def authenticate(self, raw, code, pairing):
         sock = None
         try:
             raw.settimeout(5)
@@ -417,7 +433,7 @@ class WindowsHelper:
             if read_line(sock, 5) != b"ready":
                 raise ModelRefused("Unexpected answer.")
             with self.lock:
-                if self.code != code:
+                if self.pairing != pairing:
                     raise ModelRefused("Replaced.")
                 self.expires = None
                 self.idle.append(sock)
@@ -440,19 +456,22 @@ class WindowsHelper:
                 self.idle.remove(sock)
                 self.drop(sock)
 
-    def state(self):
+    def status(self, attempt=None):
         """closed: no code. waiting: a code is held. connected: its window has proved itself."""
-        with self.lock:
-            if self.expires and time.monotonic() > self.expires:
-                expired = True
-            else:
-                expired = False
-                self.prune()
-                state = "closed" if self.code is None else "connected" if self.idle or self.active else "waiting"
-        if expired:
-            self.release()
-            return "closed"
-        return state
+        while True:
+            with self.lock:
+                if attempt is not None and self.pairing != attempt:
+                    return "closed", None
+                if not self.expires or time.monotonic() <= self.expires:
+                    self.prune()
+                    if self.idle or self.active:
+                        return "connected", self.pairing
+                    return ("closed" if self.code is None else "waiting"), None
+                wait = (self.listener, self.expires)
+            self.release(wait)
+
+    def state(self):
+        return self.status()[0]
 
     @contextmanager
     def session(self, seconds=4):
@@ -798,9 +817,12 @@ class HelperControl:
                         self.carry(client, helper, request["length"])
                     return
                 if operation == "pair":
-                    self.helper.hold(request["code"], seconds=HELPER_WAIT)
+                    result = self.helper.hold(request["code"], seconds=HELPER_WAIT, reviewed=request.get("reviewed"))
                 elif operation == "unpair":
-                    self.forget()
+                    pairing = request["pairing"]
+                    if not isinstance(pairing, str) or not re.fullmatch(r"[0-9a-f]{64}", pairing) or not self.forget(pairing):
+                        raise PairingChanged("The Windows helper changed. Review its current status.")
+                    result = "closed"
                 elif operation == "owned-startups":
                     client.sendall(json.dumps({"result": self.helper.owned_startups()}).encode() + b"\n")
                     return
@@ -812,8 +834,11 @@ class HelperControl:
                     result = self.helper.disable_cloud(request["server"], request["deadline"])
                     client.sendall(json.dumps({"result": result}).encode() + b"\n")
                     return
-                elif operation in ("settle", "settle-ready") and self.settle and not request:
-                    result = self.settle(preview=True) if operation == "settle-ready" else self.settle()
+                elif operation in ("settle", "settle-ready") and self.settle and set(request) == {"attempt"}:
+                    attempt = request["attempt"]
+                    if not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{64}", attempt):
+                        raise PairingChanged("The Windows helper changed. Review its current status.")
+                    result = self.settle(preview=operation == "settle-ready", attempt=attempt)
                     client.sendall(json.dumps({"result": result}).encode() + b"\n")
                     return
                 elif operation == "evidence":
@@ -827,14 +852,16 @@ class HelperControl:
                 elif operation == "report":
                     client.sendall(json.dumps({"result": self.helper.report(request["ports"])}).encode() + b"\n")
                     return
-                elif operation != "state":
+                elif operation == "state":
+                    with self.helper.lock:
+                        result, _ = self.helper.status(request.get("attempt"))
+                        if result == "connected":
+                            self.remember()
+                else:
                     raise ModelRefused("Unknown helper operation.")
-                state = self.helper.state()
-                if state == "connected":
-                    self.remember()
-                client.sendall(json.dumps({"result": state}).encode() + b"\n")
+                client.sendall(json.dumps({"result": result}).encode() + b"\n")
             except (OSError, ValueError, KeyError, TypeError) as error:
-                kind = "closed" if isinstance(error, HelperClosed) else "refused"
+                kind = "closed" if isinstance(error, HelperClosed) else "changed" if isinstance(error, PairingChanged) else "refused"
                 text = str(error) if isinstance(error, ModelRefused) else "The Windows helper connection failed. Try again."
                 try:
                     client.sendall(json.dumps({"error": kind, "message": text}).encode() + b"\n")
@@ -872,21 +899,22 @@ class HelperClient:
             sock.sendall(json.dumps({"operation": operation, **fields}).encode() + b"\n")
             answer = json.loads(read_line(sock, seconds))
             if "error" in answer:
-                raise (HelperClosed if answer["error"] == "closed" else ModelRefused)(answer["message"])
+                errors = {"closed": HelperClosed, "changed": PairingChanged}
+                raise errors.get(answer["error"], ModelRefused)(answer["message"])
             yield sock, answer["result"]
 
     def simple(self, operation, **fields):
         with self.ask(operation, **fields) as (_, result):
             return result
 
-    def state(self):
-        return self.simple("state")
+    def state(self, attempt=None):
+        return self.simple("state", attempt=attempt)
 
-    def pair(self, code):
-        return self.simple("pair", code=code)
+    def pair(self, code, reviewed=None):
+        return self.simple("pair", code=code, reviewed=reviewed)
 
-    def unpair(self):
-        return self.simple("unpair")
+    def unpair(self, pairing):
+        return self.simple("unpair", pairing=pairing)
 
     def owned_startups(self):
         return self.simple("owned-startups")

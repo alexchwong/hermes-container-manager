@@ -1,12 +1,13 @@
 """Owner File Browser transport over the protected service's Unix socket."""
 from contextlib import ExitStack, contextmanager, nullcontext
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler
 import hmac
 import io
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 from socketserver import ThreadingMixIn, UnixStreamServer
@@ -17,6 +18,7 @@ import time
 from urllib.parse import parse_qs, quote, urlsplit
 
 from hcm.publication import signature
+from hcm.protected_engine import INSTALLATION_FORMAT, OLDER_INSTALLATION
 from hcm.store_files import MoveDeadline, MAX_ARCHIVE, MAX_UPLOAD, FileCommitUncertain, FileConflict, FileRequestError, UploadReviewRequired, components
 
 
@@ -32,6 +34,10 @@ MOVE_CAPABILITIES = ("move-v1", "txt-preview", "write-results-v1", "download-sou
 
 class FileServiceUnavailable(OSError):
     """The request could not be submitted to the protected service."""
+
+
+class OlderFileService(FileServiceUnavailable):
+    """The authenticated service does not use the supported installation format."""
 
 
 def unique_dict(pairs):
@@ -84,7 +90,8 @@ def secret_header(headers, name):
 
 def file_request(method, target):
     route = urlsplit(target)
-    allowed = {"GET": {"/status", "/provider-startup", "/list", "/preview", "/download", "/folder-zip"}, "POST": {"/review", *BODY_LIMITS}}
+    allowed = {"GET": {"/format", "/status", "/restore-review", "/profile-removal", "/provider-startup",
+                       "/list", "/preview", "/download", "/folder-zip"}, "POST": {"/review", *BODY_LIMITS}}
     if (not target.startswith("/") or route.scheme or route.netloc or route.fragment
             or route.path not in allowed.get(method, ())):
         raise ValueError("Unknown file operation. Reopen the File Browser and select the file again.")
@@ -181,16 +188,31 @@ class FileClient:
         except (OSError, ValueError) as error:
             raise FileServiceUnavailable from error
         headers = {"X-HCM-Service-Key": credential, "X-HCM-Session": session}
-        if length is not None:
-            headers["Content-Length"] = str(length)
-        if approval:
-            headers["X-HCM-Upload-Approval"] = approval
         with_connection = UnixConnection(self.path, self.service_uid)
         try:
             try:
                 with_connection.connect()
             except (OSError, ValueError) as error:
                 raise FileServiceUnavailable from error
+            # Negotiate on the same connection as the action. A restart must
+            # never reconnect the request to a service that has not replied.
+            with_connection.auto_open = False
+            try:
+                with_connection.request("GET", "/format?store=safe&path=", headers=headers)
+                with with_connection.getresponse() as response:
+                    if response.status == 403:
+                        raise FileServiceUnavailable
+                    if response.status != 200 or response.will_close or not 0 < (response.length or 0) <= 64:
+                        raise OlderFileService(OLDER_INSTALLATION)
+                    reported = json.load(response)
+                    if reported != {"format": INSTALLATION_FORMAT} or type(reported["format"]) is not int:
+                        raise OlderFileService(OLDER_INSTALLATION)
+            except (HTTPException, ValueError) as error:
+                raise FileServiceUnavailable from error
+            if length is not None:
+                headers["Content-Length"] = str(length)
+            if approval:
+                headers["X-HCM-Upload-Approval"] = approval
             with_connection.request(method, target, RequestBody(body, length) if body is not None else None, headers)
             with with_connection.getresponse() as response:
                 yield response
@@ -205,7 +227,7 @@ class FileBroker(ThreadingMixIn, UnixStreamServer):
 
     def __init__(self, path, owner, token, stores, preflight, quiesce, file_owner,
                  status=None, supervise=None, mutation_lock=None, reserved=None, gated=None, lifecycle=None,
-                 transfer_lock=nullcontext, provider_startup=None):
+                 transfer_lock=nullcontext, provider_startup=None, restore_review=None, profile_removal=None):
         if owner <= 0 or len(token) != 43 or not token.isascii() or set(stores) != STORES:
             raise ValueError("Invalid file service configuration. Open HCM as the original owner and verify protected service setup in Agents.")
         self.path = path
@@ -217,6 +239,8 @@ class FileBroker(ThreadingMixIn, UnixStreamServer):
         self.file_owner = file_owner
         self.status = status
         self.provider_startup = provider_startup
+        self.restore_review = restore_review
+        self.profile_removal = profile_removal
         self.supervise = supervise
         self.next_check = 0.0
         self.tickets = {}
@@ -293,6 +317,8 @@ class FileBroker(ThreadingMixIn, UnixStreamServer):
 
 
 class FileHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def setup(self):
         self.request.settimeout(15)
         super().setup()
@@ -300,16 +326,16 @@ class FileHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def finish_headers(self, status, size, mime):
+    def finish_headers(self, status, size, mime, *, keep_alive=False):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(size))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
+        self.send_header("Connection", "keep-alive" if keep_alive else "close")
 
-    def reply(self, status, value):
+    def reply(self, status, value, *, keep_alive=False):
         payload = json.dumps(value).encode("utf-8")
-        self.finish_headers(status, len(payload), "application/json")
+        self.finish_headers(status, len(payload), "application/json", keep_alive=keep_alive)
         self.end_headers()
         self.wfile.write(payload)
 
@@ -323,6 +349,11 @@ class FileHandler(BaseHTTPRequestHandler):
         access = ExitStack()
         try:
             operation, store, relative = file_request(self.command, self.path)
+            if operation == "/format":
+                if store != "safe" or relative:
+                    raise ValueError("Check the protected service format.")
+                self.reply(200, {"format": INSTALLATION_FORMAT}, keep_alive=True)
+                return
             source = self.rfile
             if operation == "/upload":
                 length = body_size(self.headers, MAX_UPLOAD)
@@ -340,6 +371,18 @@ class FileHandler(BaseHTTPRequestHandler):
                 raise PermissionError("The managed boundary requires review. Stop transfers and review the protected environment in Agents before continuing.")
             if service.gated():
                 raise FileRequestError("A service update is still being verified. Wait for it to finish, or check the recovery records in Agents.")
+            if operation == "/restore-review":
+                if store != "safe" or relative or service.restore_review is None:
+                    raise ValueError("Check the installed service before reviewing the restore destination.")
+                self.reply(200, service.restore_review())
+                return
+            if operation == "/profile-removal":
+                role, _, name = relative.partition("/")
+                if (store != "safe" or service.profile_removal is None or role not in ("cloud", "local")
+                        or not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", name) or name == "default"):
+                    raise ValueError("Choose a non-default managed profile for removal.")
+                self.reply(200, service.profile_removal(role, name))
+                return
             if operation == "/provider-startup":
                 if store != "safe" or not service.provider_startup:
                     raise ValueError("Check the installed service before reviewing provider startup.")

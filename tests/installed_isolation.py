@@ -11,6 +11,7 @@ import socket
 import subprocess
 import tarfile
 import tempfile
+import zipfile
 
 from installed_lifecycle import CODE, PROTECTED, PYTHON, SERVICE, Lifecycle
 
@@ -111,7 +112,7 @@ import hashlib, os, sys
 from pathlib import Path
 from hcm import desktop_client as desktop
 state = Path(sys.argv[1])
-directory = state / "desktop-packages"
+directory = state / desktop.DESKTOP_PACKAGES
 owner = directory / "owner.txt"
 def observe(event, args):
     if event == "subprocess.Popen" and os.path.basename(args[0]) == "docker":
@@ -345,29 +346,23 @@ class Exercise(Lifecycle):
         finally:
             path.unlink()
 
-    def newer_work(self, marker, snapshot, *, restore):
-        newer = self.guard.private_record(PROTECTED / self.service.AGENT_PREDECESSOR)
-        saved = PROTECTED / "backups" / newer["snapshot"] / "local-home" / marker.name
-        # Model a reader that cannot parse the newer document. Decline replacement.
+    def newer_work(self, marker, archive):
         try:
             json.loads(marker.read_text())
         except json.JSONDecodeError:
-            pass
+            assert marker.read_bytes() == b"synthetic newer work"
         else:
             raise AssertionError("The incompatible-reader fixture unexpectedly succeeded")
-        with tempfile.TemporaryDirectory(dir=PROTECTED) as directory:
-            targets = {key: Path(directory) / key for key in (*self.runtime.VOLUMES, "installation")}
-            self.backup.stage_recovery(saved.parent.parent, newer["boundary"], targets)
-            assert (targets["local-home"] / marker.name).read_bytes() == b"synthetic newer work"
-        assert marker.read_bytes() == saved.read_bytes() == b"synthetic newer work" and not saved.samefile(marker)
-        self.boundary("declined replacement after synthetic reader failure")
-        if restore:
-            choice, = [row for row in self.status()["backups"] if row["backup"] == snapshot]
-            self.call("restore", choice["reference"], "--backup", snapshot, package=CODE)
-            assert not marker.exists() and saved.read_bytes() == b"synthetic newer work"
-            self.boundary("separate pre-upgrade snapshot restore")
-        else:
-            marker.unlink()
+        self.boundary("preserved newer work after Agent rollback")
+        newer = self.create_portable()["id"]
+        saved, _ = self.backup.portable_record(PROTECTED, newer)
+        self.restore_portable(archive)
+        assert not marker.exists()
+        self.boundary("separately approved pre-upgrade backup restore")
+        self.restore_portable(saved)
+        assert marker.read_bytes() == b"synthetic newer work"
+        marker.unlink()
+        self.delete_storage("delete-backup", newer)
 
     def fresh(self):
         before = self.guard.private_record(PROTECTED / "boundary.json")
@@ -390,24 +385,22 @@ class Exercise(Lifecycle):
         self.boundary("warm reinstall")
         self.call("remove-managed", review, "--mode", "keep", package=CODE, failure="removal-changed")
         self.boundary("stale uninstall after reinstallation")
-        original = self.backups()
-        self.call("backup", self.status()["reference"], package=CODE)
-        snapshot, = self.backups() - original
-        self.boundary("private backup")
-        choice, = [row for row in self.status()["backups"] if row["backup"] == snapshot]
-        args = ("restore", choice["reference"], "--backup", snapshot)
-        saved = PROTECTED / "backups" / snapshot / "local-home/role-work"
-        stat = saved.stat()
-        assert saved.read_text() == "local"
+        identifier = self.create_portable()["id"]
+        archive, _ = self.backup.portable_record(PROTECTED, identifier)
+        self.boundary("encrypted portable backup")
         marker = self.home("local") / "role-work"
         marker.write_text("newer")
-        saved.write_text("broken")
-        self.call(*args, package=CODE, failure="backup-changed")
+        with tempfile.TemporaryDirectory() as folder:
+            corrupt = Path(folder) / "corrupt.zip"
+            with zipfile.ZipFile(archive) as original, zipfile.ZipFile(corrupt, "w") as changed:
+                changed.writestr("about.json", original.read("about.json"))
+                payload = bytearray(original.read("data.zip.gpg"))
+                payload[len(payload) // 2] ^= 1
+                changed.writestr("data.zip.gpg", payload)
+            self.restore_portable(corrupt, failure="archive-rejected")
         assert marker.read_text() == "newer"
-        self.boundary("corrupt snapshot refused")
-        saved.write_text("local")
-        os.utime(saved, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        self.call(*args, package=CODE)
+        self.boundary("corrupt portable backup refused")
+        self.restore_portable(archive)
         assert marker.read_text() == "local" and (self.home("cloud") / "role-work").read_text() == "cloud"
         self.boundary("reviewed older restore")
 
@@ -419,20 +412,19 @@ class Exercise(Lifecycle):
         self.unrelated()
         self.absent("before install")
         fresh = part == "lifecycle-fresh"
-        receipt = agent_release.discover() if fresh else None
-        options = ["--choice", "fresh", "--agent", json.dumps(receipt)] if fresh else []
+        receipt = agent_release.discover()
+        options = ["--choice", "fresh", "--agent", json.dumps(receipt)]
         self.call("install", self.state, *options)
         config = self.guard.private_record(PROTECTED / "owner.json")
         assert config.get("agent") == receipt
-        ref = receipt["image"] if receipt else self.runtime.IMAGE
+        ref = receipt["image"]
         image = self.remember(ref)
         driver = self.docker("info", "--format", "{{.Driver}} {{json .DriverStatus}}").strip()
         store = "containerd" if "io.containerd.snapshotter.v1" in driver else "classic"
         assert store == os.environ.get("HCM_TEST_IMAGE_STORE", store)
-        if receipt:
-            assert image == (ref.split("@")[1] if store == "containerd" else receipt["configDigest"])
+        assert image == (ref.split("@")[1] if store == "containerd" else receipt["configDigest"])
         print("Installed", agent_release.host_platform(), store, driver, ref, image,
-              receipt["version"] if receipt else "legacy", flush=True)
+              receipt["version"], flush=True)
         self.docker("image", "tag", ref, "qualification/shared")
         assert self.remember("qualification/shared") == image
         self.status()
@@ -441,7 +433,7 @@ class Exercise(Lifecycle):
             path.write_text(role)
             os.chown(path, *self.runtime.AGENT)
         self.seed_safe()
-        self.boundary("fresh official install" if fresh else "legacy install", pulls=1)
+        self.boundary("fresh official install", pulls=1)
         if fresh:
             self.fresh()
         else:

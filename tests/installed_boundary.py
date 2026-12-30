@@ -116,6 +116,11 @@ def protection_loss(owner, cloud, port, command, activate, status):
 def exercise(owner, cloud, command, activate, status, image, *, paired=False, routing=False):
     """Block, approval, use, withdrawal, service loss and a killed setup terminal."""
     operation = lambda name: command(owner, name, status(owner)["providerReference"])
+    def server_action(name, approved):
+        rows = status(owner)["privateServers"]["entries"]
+        row, = [row for row in rows if row["address"] == proof.SERVER and row["port"] == proof.PORT
+                and row["approved"] == approved]
+        return command(owner, name, row["reference"])
     assert len(tables()) == 1, "The installed service holds no single Cloud table."
     home = Path(managed_runtime.inspect("volume", "hcm-cloud-home")["Mountpoint"])
     config = home / "config.yaml"
@@ -138,7 +143,7 @@ def exercise(owner, cloud, command, activate, status, image, *, paired=False, ro
         activate(owner, "cloud")
         if not (paired or routing):
             for name, address, receiver in (("this computer", gateway, host), ("another computer", proof.SERVER, remote)):
-                control = managed_runtime.run_engine("run", "--rm", "--network", "bridge", "--entrypoint", PYTHON, managed_runtime.IMAGE, "-I", "-c",
+                control = managed_runtime.run_engine("run", "--rm", "--network", "bridge", "--entrypoint", PYTHON, image, "-I", "-c",
                                                      CONNECT, address, str(proof.PORT), "control", timeout=60).decode().strip()
                 found = reach(cloud, address, proof.PORT, "cloud")
                 time.sleep(.3)
@@ -150,11 +155,12 @@ def exercise(owner, cloud, command, activate, status, image, *, paired=False, ro
         replace_private(config, json.dumps({"model": {"provider": "custom", "default": "m", "base_url":
                                                       f"http://{proof.SERVER}:{proof.PORT}/v1"}}).encode(), 0o600, managed_runtime.AGENT)
         proof_until(lambda: status(owner)["privateServers"]["needApproval"] == 1, "The new private server was not noticed.")
-        assert proof.SERVER not in json.dumps(status(owner)), "A private address left the service."
+        assert any(row["address"] == proof.SERVER and row["port"] == proof.PORT and row["reference"]
+                   for row in status(owner)["privateServers"]["entries"])
         assert reach(cloud, proof.SERVER, proof.PORT, "unapproved") != "connected"
         activate(owner, "cloud", endpoint="unreachable")
-        code, text = terminal(operation("cloud-approve-servers"), [("Type approve", "approve")])
-        assert code == 0 and f"{proof.SERVER}:{proof.PORT} is approved. It answered as llama.cpp" in text, (code, text[-600:])
+        code, text = terminal(server_action("cloud-approve-servers", False), [])
+        assert code == 0 and "The approved server answered as llama.cpp" in text, (code, text[-600:])
         assert not managed_runtime.inspect("container", cloud)["State"]["Running"], "Approval started Cloud."
         if paired:
             proof_until(lambda: status(owner, "local")["actionReference"], "Helper did not return after approval.", 90)
@@ -208,7 +214,7 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), 5) as stream:
             print("PASS paired helper reconnected after the stall", flush=True)
             activate(owner, "cloud")
             proof_until(lambda: not status(owner)["exposureNotice"], "Reconnected report did not clear.")
-        code, text = terminal(operation("cloud-withdraw-servers"), [("Type withdraw", "withdraw")])
+        code, text = terminal(server_action("cloud-withdraw-servers", True), [])
         assert code == 0, text[-600:]
         activate(owner, "cloud")
         assert reach(cloud, proof.SERVER, proof.PORT, "withdrawn") != "connected" and not remote.got("withdrawn") and not remote.got("unapproved")
@@ -305,7 +311,7 @@ def windows_helper(owner, command, bind, confirm, activate, status, roles, serve
         key, = confirmed_windows_keys(current, 1, "windows-ollama")
         installed_assign(owner, {key: "cloud"})
     assert managed_guard.private_record(managed_service.MODEL_ROUTE)["servers"][key]["authority"]["role"] == "cloud"
-    exercise(owner, roles["cloud"], command, activate, status, managed_runtime.IMAGE, paired=True)
+    exercise(owner, roles["cloud"], command, activate, status, managed_service.owner_configuration()["agent"]["image"], paired=True)
     installed_assign(owner, {key: "neither"})
     proof_until(lambda: status(owner, "local")["actionReference"], "Helper did not return after withdrawal.", 90)
     activate(owner, "cloud")

@@ -11,7 +11,7 @@ runs:
         . "$RUNNER_TEMP/ui/bin/activate"
         pip install playwright==1.57.0 PyYAML
         python -m playwright install --with-deps chromium
-    - name: Exercise UI, actions, transfers and model loading
+    - name: Exercise Managed Hermes, File System and Storage & Backups
       id: journeys
       shell: bash -e {0}
       run: |
@@ -19,11 +19,7 @@ runs:
         sha256sum "$RUNNER_TEMP/browser.zip"
         python3 -m zipfile -e "$RUNNER_TEMP/browser.zip" "$RUNNER_TEMP/browser"
         export PYTHONPATH="$RUNNER_TEMP/browser"
-        status=0
-        for suite in ui actions files model_loading; do
-          "$RUNNER_TEMP/ui/bin/python" "tests/browser_$suite.py" || status=1
-        done
-        exit "$status"
+        "$RUNNER_TEMP/ui/bin/python" tests/browser_manager.py
     - name: Record inner step conclusions for failure diagnostics
       if: always()
       shell: bash

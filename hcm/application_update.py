@@ -22,7 +22,8 @@ from hcm.store_files import DIRECTORY
 PROJECT = "alexchwong/hermes-container-manager"
 PACKAGE = "hermes-config-manager.zip"
 MAX_PACKAGE = 16 * 1024**2
-REQUIRED = {"VERSION", "hermes-config-manager", "hcm/server.py", "hcm/app.js", "hcm/index.html", "hcm/style.css"}
+REQUIRED = {"VERSION", "hermes-config-manager", "hcm/server.py", "hcm/manager.html", "hcm/manager.js",
+            "hcm/manager.css", "hcm/manager_base.css", "hcm/manager_assignments.js"}
 ROOT_FILES = REQUIRED | {"README.md", "NEWS.md", "LICENSE", "hermes-config-manager-windows.ps1"}
 
 

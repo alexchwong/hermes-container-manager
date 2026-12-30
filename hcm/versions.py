@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 
+from hcm.agent_release import SUPPORTED_VERSION, VERSION_REQUIRED
 from hcm.confinement import private_text
 
 
@@ -110,6 +111,8 @@ def linux_desktop_package(arch, metadata):
     version = field(metadata, "", "version")
     if arch not in ("x86_64", "arm64") or not re.fullmatch(RELEASE, version):
         raise ValueError(failure)
+    if not SUPPORTED_VERSION.fullmatch(version):
+        raise ValueError(VERSION_REQUIRED)
     filename = f"HermesBundled-{version}-linux-{arch}.AppImage"
     url = field(files[0], r" *(?:- )?", "url")
     origin = f"https://{HERMES_ASSETS}"
@@ -139,6 +142,8 @@ class DesktopSuperseded(ValueError):
 
 def linux_desktop_repair_release(version):
     """Only the approved official feed can authorize a same-version repair."""
+    if not isinstance(version, str) or not SUPPORTED_VERSION.fullmatch(version):
+        raise ValueError(VERSION_REQUIRED)
     package = linux_desktop_release()
     if package["version"] != version:
         if comparison("hermes", version, package["version"]) == "Newer version available":

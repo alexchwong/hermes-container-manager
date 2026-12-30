@@ -5,8 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from hcm.managed_runtime import (
-    GATEWAY, POLICY, LABEL, RuntimeRefused, ManagedDocker, ROLES, VOLUMES,
-    installed_agent_version, platform_image, role_environment,
+    GATEWAY, GATEWAY_ARGS, POLICY, LABEL, RuntimeRefused, ManagedDocker, ROLES, VOLUMES,
+    installed_agent_version, role_environment,
 )
 
 
@@ -66,7 +66,8 @@ class RuntimeInspectionTest(unittest.TestCase):
             self.assertIsNone(installed_agent_version(container))
 
     def test_role_creation_keeps_safe_and_docker_socket_out_of_cloud(self):
-        controller = ManagedDocker(1000, "a" * 32)
+        image = "docker.io/nousresearch/hermes-agent@sha256:" + "b" * 64
+        controller = ManagedDocker(1000, "a" * 32, identity={"image": image})
         for role, network, volumes in (
             ("cloud", ROLES["cloud"]["network"], {"cloud-home": ("/opt/data", True), "library": ("/library", True)}),
             ("local", "none", {"local-home": ("/opt/data", True), "copy": ("/copy", False), "safe": ("/safe", True)}),
@@ -93,7 +94,8 @@ class RuntimeInspectionTest(unittest.TestCase):
         local = ROLES["local"]
         runtime = {
             "Image": image,
-            "Config": {"User": "10000:10000", "Env": ["HOME=/opt/data", "HERMES_WRITE_SAFE_ROOT=/opt/data:/safe/files"], "Entrypoint": [GATEWAY], "Cmd": ["gateway", "run"], "Labels": {LABEL: controller.installation}},
+            "Config": {"User": "10000:10000", "Env": role_environment("local"), "Entrypoint": [GATEWAY],
+                       "Cmd": GATEWAY_ARGS, "Labels": {LABEL: controller.installation}},
             "NetworkSettings": {"Networks": {"none": {}}},
             "HostConfig": {
                 "NetworkMode": "none", "ReadonlyRootfs": True, "IpcMode": "private",
@@ -113,14 +115,9 @@ class RuntimeInspectionTest(unittest.TestCase):
         alternative = deepcopy(runtime)
         manifest_id = "sha256:" + "c" * 64
         alternative["Image"] = manifest_id
-        alternative["Config"]["Image"] = platform_image()
-        with patch("hcm.managed_runtime.inspect", return_value=alternative), \
-             patch.object(controller, "compatible_platform_image", return_value=manifest_id) as verify:
-            self.assertEqual(controller.role("local", image), alternative)
-            verify.assert_called_once_with(image, None)
-            alternative["Config"]["Image"] = "unapproved:latest"
-            with self.assertRaises(RuntimeRefused):
-                controller.role("local", image)
+        alternative["Config"]["Image"] = "docker.io/nousresearch/hermes-agent@sha256:" + "e" * 64
+        with patch("hcm.managed_runtime.inspect", return_value=alternative), self.assertRaises(RuntimeRefused):
+            controller.role("local", image)
 
         wrong = []
         for section, key, value in [("Config", "User", "root"), ("Config", "Env", ["HERMES_WRITE_SAFE_ROOT=/opt/data:/library/files"]), ("HostConfig", "CapAdd", ["CAP_CHOWN"]),
@@ -148,7 +145,7 @@ class RuntimeInspectionTest(unittest.TestCase):
                 controller.role("local", image)
 
         cloud = deepcopy(runtime)
-        cloud["Config"]["Env"] = role_environment("cloud", native=False)
+        cloud["Config"]["Env"] = role_environment("cloud")
         cloud["NetworkSettings"]["Networks"] = {ROLES["cloud"]["network"]: {"NetworkID": "d" * 64}}
         cloud["HostConfig"]["NetworkMode"] = ROLES["cloud"]["network"]
         cloud["Mounts"] = [{"Type": "volume", "Name": VOLUMES[name], "Destination": destination, "RW": write}
@@ -156,7 +153,7 @@ class RuntimeInspectionTest(unittest.TestCase):
         cloud["Mounts"].append({"Type": "bind", "Source": str(POLICY / "cloud"), "Destination": "/etc/hermes", "RW": False})
         with patch("hcm.managed_runtime.inspect", side_effect=lambda kind, name: cloud if kind == "container" else {"Config": {}}), \
              patch.object(controller, "network", return_value="d" * 64):
-            for servers, accepted in ((None, True), ([], True), (["9.9.9.9", "149.112.112.112"], True),
+            for servers, accepted in ((None, False), ([], False), (["9.9.9.9", "149.112.112.112"], True),
                                       (["192.168.1.1"], False), (["9.9.9.9"], False)):
                 cloud["HostConfig"]["Dns"] = servers
                 with self.subTest(servers=servers):

@@ -16,8 +16,7 @@ RECOVERY_PARTS = {"installed-ubuntu": RECOVERY, "installed-wsl": RECOVERY + ("wi
 MATRICES = {job: PARTS + parts for job, parts in RECOVERY_PARTS.items()}
 MATRICES["installed-wsl"] += ("windows-startup",)
 MATRICES["sudo-policy"] = ("24.04", "26.04")
-LONG = {"browser", "worker", "desktop", "ubuntu-installers", "wsl-installers", "ubuntu-popup",
-        "ssh-activation", "legacy-gateway-removal"} | {
+LONG = {"browser", "worker", "desktop", "ubuntu-installers", "wsl-installers", "ubuntu-popup"} | {
     f"{job}:{part}" for job, parts in MATRICES.items() for part in parts}
 PROVIDERS = {job for provider in ("studio", "ollama", "llama-cpp")
              for job in ("linux-" + provider, "windows-" + provider + "-wsl")}

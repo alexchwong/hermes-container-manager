@@ -63,85 +63,6 @@ def detected_assets(home, state):
             "userGateways": gateway_names(user=True) or [], "recoveries": hermes_assets.recoveries(state)}
 
 
-def retirement(home, state):
-    """Recognise only the original HCM user units in the current installation."""
-    refused = ("Cannot verify the retired startup files or workload. Inspect systemctl --user status "
-               "and the unit files and overrides. Stop independent processes in their own application.")
-    marker = state / "model-daemon.json"
-    if os.path.lexists(marker):
-        owner = json.loads(confinement.private_text(marker, 8192))
-        if not isinstance(owner, dict) or type(owner.get("pid")) is not int or owner["pid"] < 2:
-            raise ValueError(refused)
-        from hcm.managed_inference import process_start
-        if process_start(owner["pid"]) is not None:
-            raise ValueError(refused)
-    units = {}
-    for name, target in ((models.TIMER, "timers"), (models.WATCHDOG, None), (models.SERVICE, "default")):
-        path = models.unit_path(home, name)
-        if not os.path.lexists(path):
-            if query(USER_SYSTEMCTL + ["show", "-p", "LoadState", "--value", name]) != "not-found":
-                raise ValueError(refused)
-            continue
-        entry = path.lstat()
-        if (entry.st_nlink != 1 or entry.st_mode & 0o022 or path.parent.stat().st_uid != os.getuid()
-                or path.parent.stat().st_mode & 0o022):
-            raise ValueError(refused)
-        raw = confinement.private_text(path, 16384)
-        if raw not in (models.unit_files(state)[name], models.unit_files(state, legacy=True)[name]):
-            raise ValueError(refused)
-        props = "LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,UnitFileState,MainPID,ControlPID"
-        report = query(USER_SYSTEMCTL + ["show", "--all", "--property=" + props, name])
-        fields = dict(line.split("=", 1) for line in (report or "").splitlines() if "=" in line)
-        active = fields.get("ActiveState")
-        enabled = fields.get("UnitFileState")
-        if (fields.get("FragmentPath") != str(path) or fields.get("LoadState") != "loaded"
-                or fields.get("DropInPaths") != "" or fields.get("NeedDaemonReload") != "no"
-                or active not in {"active", "inactive"}
-                or name == models.WATCHDOG and active != "inactive"
-                or name != models.TIMER and (fields.get("MainPID"), fields.get("ControlPID")) != ("0", "0")):
-            raise ValueError(refused)
-        link = None
-        if target:
-            expected = path.parent / (target + ".target.wants") / name
-            if os.path.lexists(expected):
-                if (expected.parent.resolve() != expected.parent or not expected.is_symlink()
-                        or expected.parent.stat().st_uid != os.getuid() or expected.parent.stat().st_mode & 0o022
-                        or expected.lstat().st_nlink != 1
-                        or expected.lstat().st_uid != os.getuid() or Path(os.path.abspath(expected.parent / os.readlink(expected))) != path):
-                    raise ValueError(refused)
-                link = str(expected)
-            if enabled != ("enabled" if link else "disabled"):
-                raise ValueError(refused)
-        elif enabled != "static":
-            raise ValueError(refused)
-        units[name] = dict(path=str(path), identity=[entry.st_dev, entry.st_ino], link=link,
-                           active=active, digest=hashlib.sha256(raw.encode()).hexdigest())
-    if not units:
-        raise ValueError("No HCM model startup files remain. Rescan the installation.")
-    return units
-
-
-def retire_units(home, state, plan, completed):
-    # Never use disable --now: it can remove unrelated aliases. Recheck each
-    # unit after suppressing the timer, before invoking any stop hook.
-    for name in (models.TIMER, models.WATCHDOG, models.SERVICE):
-        if name not in plan["units"]:
-            continue
-        expected = plan["units"][name]
-        if retirement(home, state).get(name) != expected:
-            raise ValueError("Model startup changed. Review remaining user units before retrying.")
-        if expected["active"] == "active":
-            models.call(USER_SYSTEMCTL + ["stop", name])
-            if retirement(home, state)[name] != {**expected, "active": "inactive"}:
-                raise ValueError("Could not verify the stop. Inspect the remaining user units.")
-        if expected["link"]:
-            Path(expected["link"]).unlink()
-            models.call(USER_SYSTEMCTL + ["daemon-reload"])
-        if retirement(home, state)[name] != {**expected, "active": "inactive", "link": None}:
-            raise ValueError("Check the remaining startup links and user service status.")
-        completed.append(name)
-
-
 def preview(home, state, request):
     action = request.get("action")
     if not isinstance(action, str):
@@ -210,10 +131,6 @@ def preview(home, state, request):
         return {"action": action, "files": [str(target)], "unit": unit, "before": hashlib.sha256(raw.encode()).hexdigest(),
                 "argv": [USER_SYSTEMCTL + ["daemon-reload"]],
                 "effect": "Back up and remove the stopped user gateway unit. Preserve Hermes configuration and linger."}
-    if action == "retire-model-units":
-        units = retirement(home, state)
-        return {"action": action, "units": units, "settings": list(units),
-                "effect": "Stop and disable the listed HCM user automation permanently. Preserve independent software and models."}
     raise ValueError("Unknown maintenance operation. Reload HCM and select an available maintenance action.")
 
 
@@ -303,8 +220,6 @@ def run(home, state, plan, record):
             from hcm.provider_startup import change_user
             change_user(home, state, plan)
             completed.append("Provider startup enabled" if plan["enable"] else "Provider startup disabled")
-        elif action == "retire-model-units":
-            retire_units(home, state, plan, completed)
         result.update(status="verified", message="Maintenance completed. " + ", ".join(completed))
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
         if type(error) is ValueError:

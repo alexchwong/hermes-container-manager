@@ -3,12 +3,14 @@
 Every scenario uses synthetic data, real Docker volumes and the packaged entry point.
 """
 import argparse
-import itertools
+from contextlib import contextmanager
+import io
 import json
 import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -52,7 +54,7 @@ else:
     interrupt(managed_backup, "exchange_generation")
     for name in ("move_record", "exchange", "sync_state"):
         interrupt(managed_service, name)
-managed_service.maintain(sys.argv[3], update=sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] not in {"backup", "delete"} \\
+managed_service.maintain(sys.argv[3], update=sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] != "keep" \\
     else managed_service.uninstall(sys.argv[3], sys.argv[4])
 """
 CUT_PREPARATION = """
@@ -90,8 +92,8 @@ for step in range(2):
 """
 
 
-def seed_schedule(runtime):
-    # Generate the real database using the same pin. No source mount or account.
+def seed_schedule(runtime, image):
+    # Generate the real database using the reviewed image, without a source mount or account.
     code = """
 import sys
 from pathlib import Path
@@ -108,15 +110,15 @@ print("DATABASE" + JOBS_FILE.read_bytes().hex())
                               "--user", "10000:10000", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                               "--tmpfs", "/opt/data:uid=10000,gid=10000,mode=0700", "--tmpfs", "/tmp",
                               "--env", "HOME=/opt/data", "--entrypoint", "/opt/hermes/.venv/bin/python",
-                              runtime.IMAGE, "-I", "-c", code, timeout=60)
+                              image, "-I", "-c", code, timeout=60)
     row, = [line for line in data.decode().splitlines() if line.startswith("DATABASE")]
     return bytes.fromhex(row[8:])
 
 
-def independent_source(parent, archive):
+def independent_source(parent, archive, owner, key, image):
     """Produce only a portable ZIP, with neither Docker volumes nor installed owner metadata."""
     from contextlib import ExitStack
-    from hcm import managed_backup, managed_folders, managed_guard, managed_runtime, store_files
+    from hcm import backup_envelope, managed_backup, managed_folders, managed_guard, managed_runtime, store_files
 
     def reference(*parts):
         return managed_guard.reference(parts)
@@ -125,7 +127,7 @@ def independent_source(parent, archive):
     roots = {source: parent / source for source in managed_backup.PORTABLE_SOURCES}
     for path in roots.values():
         path.mkdir(mode=0o700)
-    database = seed_schedule(managed_runtime)
+    database = seed_schedule(managed_runtime, image)
     with ExitStack() as stack:
         for store, role in managed_folders.ROLES.items():
             home, folder = roots[role + "-home"], roots[store]
@@ -159,8 +161,12 @@ def independent_source(parent, archive):
             profiles[role] = {"default": managed_backup.identity(home)}
             assignments[role + "/default"] = {"profile": profiles[role]["default"],
                                                "folder": managed_backup.identity(folder / "default")}
-        with archive.open("xb") as output:
-            managed_backup.portable_zip(output, roots, profiles, stores, assignments, parent)
+        summary = {"format": backup_envelope.FORMAT, "id": secrets.token_hex(16), "created": int(time.time()),
+                   "owner": owner, "versions": {"hcm": None, "agent": None, "desktop": None}, "keyId": key["id"]}
+        with archive.open("xb") as output, (parent / "payload.zip").open("x+b") as payload:
+            manifest, _ = managed_backup.portable_zip(payload, roots, profiles, stores, assignments, parent,
+                                                       runtime=image, summary=summary)
+            backup_envelope.pack(output, payload, manifest["about"], key, parent)
 
 
 # Interrupt the child after the third actual rename, before checkpointing it.
@@ -224,19 +230,28 @@ elif sys.argv[2] == "restore":
     managed_backup.restore_homes = refuse
     run = lambda: managed_service.maintain(sys.argv[3], update=sys.argv[4])
 elif sys.argv[2] == "backup":
-    write = managed_backup.write_archive
     def refuse(*args, **kwargs):
-        write(*args, **kwargs)
         raise OSError(28, "synthetic full disk")
-    managed_backup.write_archive = refuse
-    run = lambda: managed_service.uninstall(sys.argv[3], sys.argv[4])
+    managed_backup.create_portable = refuse
+    import time
+    run = lambda: managed_service.portable_backup(reference=sys.argv[3], stop_binding=sys.argv[4],
+                                                   review_until=int(time.monotonic()) + 300)
 else:
-    managed_runtime.ManagedDocker.volume_gone = lambda *args, **kwargs: False
+    advance = managed_service.advance
+    def refuse(record, name, done, action):
+        if name == "service":
+            raise OSError(5, "synthetic protected service removal failure")
+        return advance(record, name, done, action)
+    managed_service.advance = refuse
     run = lambda: managed_service.uninstall(sys.argv[3], sys.argv[4])
 try:
     run()
 except protected_engine.EngineRefused as error:
     print(error.code)
+except OSError as error:
+    if sys.argv[2] != "backup" or error.errno != 28:
+        raise
+    print("disk-full")
 """
 STATUS = """
 import json, secrets, sys
@@ -353,6 +368,75 @@ class Lifecycle:
     def records(self):
         return json.loads(self.call("inspect-recovery"))
 
+    def delete_storage(self, scope, backup=None):
+        inspected = json.loads(self.call("inspect-storage"))
+        reference = inspected["deletionReferences"][scope]
+        if backup is not None:
+            reference = reference[backup]
+        args = ("--backup", backup) if backup is not None else ()
+        return self.call(scope, "--reference", reference, *args)
+
+    def ensure_backup_key(self):
+        code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from hcm.backup_envelope import ensure_key
+state = Path(sys.argv[2])
+state.mkdir(mode=0o700, parents=True, exist_ok=True)
+ensure_key(Path.home())
+"""
+        subprocess.run(["runuser", "-u", self.owner.pw_name, "--", PYTHON, "-I", "-c", code,
+                        self.package, self.state], check=True, timeout=30)
+        return self.backup.owner_backup_key(self.owner.pw_uid)
+
+    def create_portable(self, *, transfer=None):
+        self.ensure_backup_key()
+        if self.service.RETAINED.exists():
+            args = ["--reference", self.records()["reference"]]
+        else:
+            status = self.status()
+            args = ["--reference", status["uninstall"]["reference"], "--stop-binding", status["backupStop"]["binding"]]
+        expiry = ["--review-until", int(time.monotonic()) + 600]
+        if transfer is None:
+            return json.loads(self.call("portable-create", *args, *expiry))
+        self.approve_private(["portable-create-export", *args, *expiry], [], output=transfer)
+
+    def restore_portable(self, archive, *, cut=False, failure=None):
+        with archive.open("rb") as source:
+            digest = self.backup.file_digest(source.fileno())
+            summary = self.service.backup_envelope.read_summary(source)
+        args = ["portable-restore", self.state, "--archive-digest", digest,
+                "--summary-reference", self.guard.reference(summary), "--key-selection", secrets.token_hex(16)]
+        records = self.records()
+        if records.get("resume") == "portable-restore":
+            args += ["--reference", records["reference"]]
+        elif records["state"] == "absent":
+            args += ["--agent", json.dumps(self.service.agent_release.discover())]
+        else:
+            if self.service.RETAINED.exists():
+                runtime = self.service.runtime_for(self.service.owner_configuration())
+                reference = self.service.retained_restore_review(runtime, self.volumes.parent,
+                                                                 self.service.retention_record())
+            else:
+                code = """
+import json, secrets, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from hcm.managed_files import FileClient
+with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&path=", secrets.token_urlsafe(32)) as reply:
+    assert reply.status == 200, reply.status
+    print(json.load(reply)["reference"])
+"""
+                reference = subprocess.check_output(["runuser", "-u", self.owner.pw_name, "--", PYTHON,
+                                                     "-I", "-c", code, self.package, self.state],
+                                                    text=True, timeout=120).strip()
+            args += ["--destination-reference", reference]
+        self.approve_private(args, [], archive, cut=cut, failure=failure)
+
+    def recover_portable(self):
+        self.call("portable-recover", self.state, "--reference", self.records()["reference"])
+
     def active(self):
         return subprocess.run(["systemctl", "is-active", "--quiet", SERVICE]).returncode == 0
 
@@ -439,9 +523,12 @@ class Lifecycle:
 
     def update_review(self, target):
         code = ("import sys; sys.path.insert(0, sys.argv[1]); from hcm import managed_guard as g, managed_service as s; "
-                "print(g.reference(s.digests(s.payload())))")
-        digest = subprocess.run([PYTHON, "-I", "-c", code, str(target)], check=True, text=True, capture_output=True).stdout.strip()
-        return digest, self.guard.reference(self.guard.private_record(PROTECTED / "boundary.json"))
+                "boundary = g.private_record(s.STATE / 'boundary.json'); "
+                "runs = s.environment_run_reference(s.runtime_for(s.owner_configuration()), boundary); "
+                "print(g.reference(s.digests(s.payload())), s.service_update_reference(boundary, runs))")
+        digest, reference = subprocess.run([PYTHON, "-I", "-c", code, str(target)], check=True, text=True,
+                                           capture_output=True).stdout.split()
+        return digest, reference
 
     def policies(self):
         return {str(path.relative_to(PROTECTED)): path.read_bytes()
@@ -462,7 +549,7 @@ class Lifecycle:
         """A refused uninstall removes nothing, whatever stopped it."""
         homes = self.homes() if compare else None
         result = subprocess.run([PYTHON, "-I", str(CODE / "hcm/managed_service.py"), "remove-managed", reference,
-                                 "--mode", "delete"], env=env or self.env, text=True, capture_output=True, timeout=1200)
+                                 "--mode", "keep"], env=env or self.env, text=True, capture_output=True, timeout=1200)
         assert result.returncode, (label, "was accepted")
         assert (not compare or self.homes() == homes) and not (PROTECTED / "retained.json").exists(), label
         code = [line.split(":", 1)[1] for line in result.stderr.splitlines() if line.startswith("HCM-FAILURE:")]
@@ -518,7 +605,7 @@ class Lifecycle:
         root.mkdir(mode=0o700)
         try:
             result = subprocess.run([PYTHON, "-I", str(CODE / "hcm/managed_service.py"), "remove-managed", reference,
-                                     "--mode", "delete"], env=self.env, text=True, capture_output=True, timeout=1200)
+                                     "--mode", "keep"], env=self.env, text=True, capture_output=True, timeout=1200)
             assert result.returncode and aside.is_dir() and not (PROTECTED / "retained.json").exists()
         finally:
             root.rmdir()
@@ -565,205 +652,196 @@ class Lifecycle:
         return guides
 
     def profiles(self):
-        """R6: default and named profiles adopt their own folders, fresh or restored."""
+        """Default and named profiles retain their assigned folders through reuse."""
         guides = self.seed_documents()
-        for mode in ("delete", "backup"):
-            self.call("remove-managed", self.status()["uninstall"]["reference"], "--mode", mode, package=CODE)
-            self.reinstall("fresh" if mode == "delete" else self.records()["archives"][0]["id"])
-            self.adopted(guides)
-        print("PASS fresh and restored profiles adopted their own folders with dispatch off", flush=True)
+        self.call("remove-managed", self.status()["uninstall"]["reference"], "--mode", "keep", package=CODE)
+        self.reinstall("reuse")
+        self.adopted(guides)
+        print("PASS retained profiles reused their assigned folders with dispatch off", flush=True)
 
     def incomplete_removal(self):
-        """Docker reporting leftovers must never count as removal."""
-        self.seed()
-        reference = self.status()["uninstall"]["reference"]
-        documents = self.documents()
-        assert self.injected("leftover", reference, "delete") == "removal-leftover"
-        found = self.records()
-        assert found["state"] == "removing" and found["remaining"], found
-        self.call("reinstall", self.state, "--choice", "fresh", "--reference", found["reference"], failure="recovery-changed")
-        # A new volume under a removed name must never widen the reviewed removal.
-        gone = [name for name in ("hcm-cloud-home", "hcm-local-home", "hcm-library-copy")
-                if name not in self.docker("volume", "ls", "--format", "{{.Name}}").split()]
-        if gone:
-            self.docker("volume", "create", gone[0])
-            (self.volumes / gone[0] / "_data/theirs").write_text("theirs")
-            result = subprocess.run([PYTHON, "-I", str(self.package / "hcm/managed_service.py"), "resume-removal",
-                                     found["reference"], "--mode", "delete"], env=self.env, capture_output=True, timeout=1200)
-            assert result.returncode and (self.volumes / gone[0] / "_data/theirs").read_text() == "theirs"
-            self.docker("volume", "rm", gone[0])
-            found = self.records()
-        self.call("resume-removal", found["reference"], "--mode", "delete")
-        self.removed()
-        assert self.documents() == documents
-        self.reinstall("fresh")
-        print("PASS leftover storage kept the uninstall incomplete until verified", flush=True)
+        """The browser resumes an exact kept-data removal after an interrupted package step."""
+        from playwright.sync_api import expect
 
-    def archived_runtime(self):
-        """A stopped runtime left by an image migration must be removed with the rest."""
-        current = json.loads(self.docker("inspect", "hcm-cloud-hermes"))[0]
-        name = "hcm-previous-" + "c" * 32 + "-cloud"
-        mounts = []
-        for entry in current["Mounts"]:
-            source = entry["Name"] if entry["Type"] == "volume" else entry["Source"]
-            mounts += ["--mount", f"type={entry['Type']},src={source},dst={entry['Destination']}"
-                       + ("" if entry["RW"] else ",readonly")]
-        labels = [f"--label={key}={value}" for key, value in current["Config"]["Labels"].items()]
-        self.docker("create", "--name", name, *labels, *mounts, current["Config"]["Image"], "true")
+        self.seed()
+        before = self.homes(), self.documents(), self.backups()
+        reference = self.status()["uninstall"]["reference"]
+        assert self.injected("leftover", reference, "keep") == "removal-incomplete"
+        found = self.records()
+        assert found["state"] == "legacy-removing" and found["remaining"], found
+        self.call("resume-removal", "0" * 64, "--mode", "keep", failure="recovery-changed")
+        with self.approved_page() as page:
+            page.get_by_role("button", name="Review recovery", exact=True).first.click()
+            page.get_by_role("button", name="Resume removal", exact=True).click()
+            expect(page.get_by_role("heading", name="Managed Hermes is uninstalled")).to_be_visible(timeout=180000)
+        self.reinstall("reuse")
+        assert (self.homes(), self.documents(), self.backups()) == before
 
     def failed_backup(self):
-        """A backup that cannot be completed removes nothing."""
+        """A portable backup that cannot be published keeps the installation intact."""
         self.seed()
-        reference = self.status()["uninstall"]["reference"]
-        homes, kept = self.homes(), self.backups()
-        assert self.injected("backup", reference, "backup") == "removal-unstarted"
-        assert self.homes() == homes and self.backups() == kept and not (PROTECTED / "retained.json").exists()
-        self.restart()
+        self.ensure_backup_key()
+        status = self.status()
+        before = self.homes(), self.backups()
+        assert self.injected("backup", status["uninstall"]["reference"], status["backupStop"]["binding"]) == "disk-full"
+        assert (self.homes(), self.backups()) == before and not (PROTECTED / "retained.json").exists()
         self.status()
-        print("PASS a failed backup kept both homes and allowed a restart", flush=True)
+
+    @contextmanager
+    def approved_page(self):
+        """Exercise the normal browser, sudo and terminal with a disposable owner."""
+        import pty
+        import select
+        import signal
+        import threading
+
+        from playwright.sync_api import sync_playwright
+
+        name = self.owner.pw_name
+        assert name == "hcm-browser-owner" and self.package.parent == Path("/var/tmp/hcm-installed-browser")
+        password = secrets.token_urlsafe(24)
+        subprocess.run(["chpasswd"], input=f"{name}:{password}\n", text=True, check=True)
+        subprocess.run(["usermod", "-aG", "sudo", name], check=True)
+        def launch():
+            pid, screen = pty.fork()
+            if not pid:
+                launcher = str(self.package / "hermes-config-manager")
+                os.execvp("runuser", ["runuser", "-u", name, "--", "env", "HCM_UI=manager",
+                                     "DISPLAY=" + os.environ.get("DISPLAY", ":99"), launcher, "--no-open"])
+            return pid, screen
+
+        pid, screen = launch()
+        address = []
+        ready = threading.Event()
+
+        def accept_passwords():
+            buffer = b""
+            while True:
+                try:
+                    if not select.select([screen], [], [], 1)[0]:
+                        continue
+                    data = os.read(screen, 4096)
+                    if not data:
+                        return
+                    buffer = (buffer + data)[-16384:]
+                    match = re.search(rb"http://127\.0\.0\.1:[0-9]+/#[A-Za-z0-9_-]{43}(?=\r?\n)", buffer)
+                    if match and not address:
+                        address.append(match[0].decode())
+                        ready.set()
+                    if re.search(rb"\[sudo(?:\] password for [^:\r\n]+|: [^\r\n]+\] Password):\s*$", buffer):
+                        os.write(screen, (password + "\n").encode())
+                        buffer = b""
+                    elif b"Press Enter to close this window." in buffer:
+                        os.write(screen, b"\n")
+                        buffer = b""
+                except OSError:
+                    return
+
+        reader = threading.Thread(target=accept_passwords, daemon=True)
+        reader.start()
+        try:
+            assert ready.wait(30), "The packaged app did not publish a private loopback URL"
+            with sync_playwright() as playwright, playwright.chromium.launch(executable_path=shutil.which("chromium")) as browser:
+                page = browser.new_page()
+                page.set_default_timeout(60000)
+                page.goto(address[0])
+                yield page
+        finally:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            os.waitpid(pid, 0)
+            os.close(screen)
+            reader.join(2)
+            subprocess.run(["gpasswd", "-d", name, "sudo"], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["passwd", "-l", name], check=True, stdout=subprocess.DEVNULL)
 
     def interface(self):
-        """C1: both choices through the packaged Components page."""
-        from playwright.sync_api import expect, sync_playwright
+        """Uninstall and reuse the retained volumes through the packaged main page."""
+        from playwright.sync_api import expect
 
-        launcher = self.package / "hermes-config-manager"
-        app = subprocess.Popen(["runuser", "-u", self.owner.pw_name, "--", "env", "HCM_UI=preserved", "DISPLAY=" + os.environ.get("DISPLAY", ":99"),
-                                str(launcher), "--no-open"], stdout=subprocess.PIPE, text=True)
-        try:
-            address = next(line.strip() for line in app.stdout if line.startswith("http://127.0.0.1:"))
-            with sync_playwright() as playwright, playwright.chromium.launch(executable_path=shutil.which("chromium")) as browser:
-                for mode, label in (("delete", "Uninstall and delete data"), ("backup", "Uninstall and back up data")):
-                    self.seed()
-                    self.status()
-                    homes, documents, kept = self.homes(), self.documents(), self.backups()
-                    page = browser.new_page()
-                    page.set_default_timeout(60000)
+        self.status()
+        homes, kept = self.homes(), self.backups()
+        with self.approved_page() as page:
+            def button(name):
+                return page.get_by_role("button", name=name, exact=True)
 
-                    def button(name):
-                        return page.get_by_role("button", name=name, exact=True)
+            page.locator("#managed-advanced summary").click()
+            button("Uninstall Managed Hermes").click()
+            expect(page.get_by_role("heading", name="Managed Hermes is uninstalled")).to_be_visible(timeout=180000)
+            assert not self.active() and self.backups() == kept and self.homes() == homes
+            button("Reinstall Hermes").click()
+            outcome = page.locator("#outcome").get_by_text(re.compile("Reinstalled"))
+            review = button("Review reinstall")
+            expect(outcome.or_(review)).to_be_visible(timeout=180000)
+            if review.is_visible():
+                review.click()
+            expect(outcome).to_be_visible(timeout=180000)
+        assert self.active() and self.backups() == kept and self.homes() == homes
+        print("PASS browser uninstall and reinstall kept both homes and the existing backups", flush=True)
 
-                    def review():
-                        page.goto(address)
-                        button("Components").click()
-                        page.locator(".hc-list button").filter(has_text="Managed Hermes").first.click()
-                        button("Uninstall both environments").click()
-                        try:
-                            expect(button("Uninstall and back up data")).to_be_visible(timeout=60000)
-                        except AssertionError:
-                            print("Page messages:", page.locator(".hc-error, .hc-banner, .hc-progress").all_inner_texts(), flush=True)
-                            raise
+    def browser_restore(self, identifier, *, replacing):
+        from playwright.sync_api import expect
 
-                    review()
-                    button("Uninstall and delete data").click()
-                    button("Cancel").click()
-                    expect(page.get_by_role("alertdialog")).to_have_count(0)
-                    assert self.active() and self.homes() == homes and self.backups() == kept
-                    review()
-                    before = set(self.state.glob("privilege-*.json"))
-                    button(label).click()
-                    if mode == "delete":
-                        assert set(self.state.glob("privilege-*.json")) == before, "the first click started work"
-                        button("Delete permanently").click()
-                    for _ in range(100):
-                        created = set(self.state.glob("privilege-*.json")) - before
-                        if created:
-                            break
-                        time.sleep(.2)
-                    assert created, "no protected plan was created"
-                    record = created.pop()
-                    action = json.loads(record.read_text())["plan"]["actions"][0]
-                    assert action[-2:] == ["--mode", mode] and self.homes() == homes, action
-                    # The test host has no sudo password for this owner. Run the exact reviewed action.
-                    subprocess.run(["pkill", "-f", record.stem.removeprefix("privilege-")], check=False)
-                    page.close()
-                    subprocess.run(action, env=self.env, check=True, timeout=1200)
-                    self.removed()
-                    assert self.documents() == documents
-                    added = self.backups() - kept
-                    assert bool(added) == (mode == "backup"), added
-                    archives = self.records()["archives"]
-                    self.reinstall(archives[0]["id"] if mode == "backup" else "fresh")
-                    assert mode == "delete" or self.homes() == homes
-        finally:
-            app.terminate()
-            app.wait(timeout=30)
-        print("PASS both uninstall choices ran from Components and Cancel changed nothing", flush=True)
+        with self.approved_page() as page:
+            page.get_by_role("button", name="Storage & Backups", exact=True).click()
+            page.get_by_role("button", name="Check storage", exact=True).click()
+            article = page.locator("article").filter(has=page.get_by_role("heading", name=re.compile(identifier[:8])))
+            label = "Replace current data from backup" if replacing else "Restore"
+            with page.expect_request(lambda request: request.url.endswith("/api/managed/plan") and
+                                     request.post_data_json.get("operation") == "portable-restore") as plan:
+                article.get_by_role("button", name=label, exact=True).click()
+            assert plan.value.post_data_json["backup"] == identifier
+            if replacing:
+                page.locator("dialog[open] [data-confirm]").click()
+            expect(page.locator("#outcome")).to_contain_text("Restore returned", timeout=300000)
+
+    def browser_delete(self, label, identifier=None):
+        from playwright.sync_api import expect
+
+        with self.approved_page() as page:
+            page.get_by_role("button", name="Storage & Backups", exact=True).click()
+            page.get_by_role("button", name="Check storage", exact=True).click()
+            if identifier:
+                selected = page.locator("article").filter(has=page.get_by_role("heading", name=re.compile(identifier[:8])))
+            else:
+                selected = page.locator("#storage-danger")
+                selected.locator("summary").click()
+            before = self.backups()
+            selected.get_by_role("button", name=label, exact=True).click()
+            dialog = page.locator("dialog[open]")
+            expect(dialog).to_be_visible()
+            assert self.backups() == before
+            dialog.get_by_role("button", name="Permanently delete", exact=True).click()
+            expect(page.locator("#outcome")).to_contain_text(re.compile(r"verified|deleted", re.I), timeout=300000)
 
     def removal(self):
-        """R4-R8: refusals, both choices, leftovers and interruptions."""
-        self.leftovers()
-        image = self.docker("inspect", "--format", "{{.Image}}", "hcm-cloud-hermes").strip()
-        unrelated = "hcm-test-unrelated"
-        self.docker("volume", "create", unrelated)
-        (self.volumes / unrelated / "_data/keep").write_text("keep")
-        documents, homes = self.documents(), self.homes()
-        self.docker("create", "--name", "hcm-test-holder", "--volume", "hcm-cloud-home:/data", image, "true")
-        assert self.status()["uninstall"]["reference"] is None
-        self.docker("rm", "hcm-test-holder")
-        self.archived_runtime()
-        review = self.status()["uninstall"]
-        assert review["archivedRuntimes"] == 1, review
-        self.call("remove-managed", "0" * 64, "--mode", "delete", package=CODE, failure="removal-changed")
-        assert self.active() and self.homes() == homes
-        permanent = self.backups()
-
-        self.call("remove-managed", review["reference"], "--mode", "delete", package=CODE)
-        self.removed()
-        assert self.documents() == documents and (self.volumes / unrelated / "_data/keep").read_text() == "keep"
-        assert self.backups() == permanent
-        self.call("install", self.state, failure="recovery-changed")
-        self.reinstall("fresh")
-        assert not (self.home("cloud") / ".env").exists() and self.documents() == documents
-        print("PASS deletion removed every eligible generation and runtime, kept documents and reinstalled fresh", flush=True)
-
-        # WSL2 runners are several times slower. Ubuntu covers every point.
+        """Interrupt kept-data removal without dropping files or allowing an unreviewed retry."""
+        self.seed()
         sampled = "microsoft" in os.uname().release.lower()
-        for mode, events in (("delete", (2, 4, 14, 17, 22) if sampled else itertools.count(1)), ("backup", (3, 12))):
-            for event in events:
-                self.seed()
-                reference = self.status()["uninstall"]["reference"]
-                homes, documents = self.homes(), self.documents()
-                if not self.crash(event, reference, mode, CODE):
-                    assert mode == "delete" and event > 10, (mode, event)
-                    self.removed()
-                    self.reinstall("fresh")
-                    print(f"  deletion completed before interruption point {event}", flush=True)
-                    break
-                if not (PROTECTED / "retained.json").exists():
-                    # Lost before the intent was recorded: nothing changed and nothing is blocked.
-                    assert self.homes() == homes
-                    self.restart()
-                    continue
+        for event in (2, 4, 9, 14, 19) if sampled else range(1, 25):
+            reference = self.status()["uninstall"]["reference"]
+            before = self.homes(), self.documents(), self.backups()
+            interrupted = self.crash(event, reference, "keep", CODE)
+            if not (PROTECTED / "retained.json").exists():
+                assert interrupted
+                self.restart()
+            else:
                 found = self.records()
-                assert subprocess.run(["systemctl", "start", SERVICE], capture_output=True).returncode, "started while incomplete"
-                if found["state"] == "removed":
-                    self.removed()
-                    self.reinstall("fresh" if mode == "delete" else found["archives"][0]["id"])
-                    continue
-                # The unit file can already be gone, which systemctl reports as an error.
-                subprocess.run(["systemctl", "stop", SERVICE], check=False)
-                other = "backup" if mode == "delete" else "delete"
-                self.call("resume-removal", found["reference"], "--mode", other, failure="recovery-changed")
-                if found["state"] == "unstarted":
-                    self.call("resume-removal", found["reference"], "--mode", mode, failure="removal-unstarted")
-                    assert self.homes() == homes
-                    subprocess.run(["systemctl", "reset-failed", SERVICE], check=False)
-                    subprocess.run(["systemctl", "start", SERVICE], check=True, timeout=190)
-                    continue
-                assert found["state"] == "removing", found
-                if not found["remaining"]:
-                    # Every step finished, but the final record was lost. Only that record is left.
-                    steps = self.guard.private_record(PROTECTED / "retained.json")["steps"]
-                    assert set(steps.values()) == {"done"}, steps
-                self.call("resume-removal", found["reference"], "--mode", mode)
-                self.removed()
-                assert self.documents() == documents
-                self.reinstall("fresh" if mode == "delete" else self.records()["archives"][0]["id"])
-                assert mode == "delete" or self.homes() == homes
-        print("PASS interrupted uninstalls stayed blocked and resumed only their recorded work", flush=True)
-        assert self.documents() == documents
-        assert (self.volumes / unrelated / "_data/keep").read_text() == "keep"
-        self.docker("volume", "rm", unrelated)
+                if found["phase"] == "prepare":
+                    self.call("resume-removal", found["reference"], "--mode", "keep", failure="removal-unstarted")
+                    self.restart()
+                else:
+                    if found["state"] == "legacy-removing":
+                        assert interrupted
+                        self.call("resume-removal", "0" * 64, "--mode", "keep", failure="recovery-changed")
+                        self.call("resume-removal", found["reference"], "--mode", "keep")
+                    self.reinstall("reuse")
+            assert (self.homes(), self.documents(), self.backups()) == before
+            if not interrupted:
+                break
+        print("PASS interrupted kept-data removal used only its current review and preserved all bytes", flush=True)
 
     def archive(self, **changes):
         roots = {name + "-home": self.home(name) for name in ("cloud", "local")}
@@ -895,7 +973,7 @@ class Lifecycle:
             pulls = []
             for cut in (*before_commit, "agent-after"):
                 since = datetime.now(timezone.utc).isoformat()
-                self.approve_private(args(operation, target), ["SWITCH"], cut=cut)
+                self.approve_private(args(operation, target), [], cut=cut)
                 if exercise:
                     cold = bool(target and target["image"] not in exercise.refs)
                     if target:
@@ -907,11 +985,11 @@ class Lifecycle:
                 assert not self.active()
                 recovery = ["agent-recover", "--reference", interrupted["reference"]]
                 if cut == "agent-between":
-                    self.approve_private(recovery, ["RECOVER"], cut="agent-between")
+                    self.approve_private(recovery, [], cut="agent-between")
                     assert self.records() == interrupted and not self.active()
                     if exercise:
                         exercise.boundary("interrupted recovery", interrupted=True)
-                self.approve_private(recovery, ["RECOVER"])
+                self.approve_private(recovery, [])
                 assert self.active() and self.records()["state"] == "installed"
                 assert all(not row["running"] for row in self.status()["environments"])
                 if cut != "agent-after":
@@ -926,66 +1004,61 @@ class Lifecycle:
             assert sum(pulls if target is None else pulls[1:]) == 0, (operation, pulls)
             return sum(pulls)
 
-        assert "agent" not in self.guard.private_record(config), "Begin with the verified legacy installation"
-        if exercise:
-            stale = args("agent-upgrade", latest)
-            exercise.refusals(stale)
+        initial = self.guard.private_record(config)["agent"]
+        assert initial == latest, "Begin with an official, current Agent"
         original_documents = self.documents()
-        for start in (None, previous):
-            if start:
-                self.approve_private(args("agent-upgrade", start), ["SWITCH"], fixture="agent-historical")
-                assert self.guard.private_record(config)["agent"] == start
-                if exercise:
-                    exercise.remember(start["image"])
-                    exercise.boundary("earlier official start", pulls=1)
-                    exercise.refuse(stale, "protected-service")
-            prior_owner = config.read_bytes()
-            prior_boundary = self.guard.private_record(boundary)
-            prior_reference = start["image"] if start else self.runtime.IMAGE
-            prior_image = self.docker("image", "inspect", "--format", "{{.Id}}", prior_reference)
-            # Cover each protected-file cut across both starts within the public API budget.
-            upgrade_cuts = ("agent-between", "agent-boundary") if start else ("agent-before",)
-            upgrade_pulls = switch_with_recovery("agent-upgrade", upgrade_cuts, latest)
-            if start:
-                assert upgrade_pulls == 0, upgrade_pulls
-            assert self.guard.private_record(config)["agent"] == latest
-            expected_id = latest["image"].split("@", 1)[1] if store == "containerd" else latest["configDigest"]
-            assert self.guard.private_record(boundary)["image"] == expected_id
-            snapshot = self.guard.private_record(PROTECTED / self.service.AGENT_PREDECESSOR)["snapshot"]
-            marker = self.home("local") / "after-agent-upgrade"
-            marker.write_text("synthetic newer work")
-            os.chown(marker, *self.runtime.AGENT)
-            rollback_pulls = switch_with_recovery("agent-rollback", ("agent-before", "agent-between", "agent-boundary"))
-            status = self.status()
-            assert config.read_bytes() == prior_owner
-            assert marker.read_text() == "synthetic newer work"
-            assert any(item["backup"] == snapshot for item in status["backups"])
-            assert self.documents() == original_documents
-            assert self.docker("image", "inspect", "--format", "{{.Id}}", prior_reference) == prior_image
-            assert self.docker("image", "inspect", "--format", "{{.Id}}", latest["image"]).strip() == expected_id
-            for role, identity in self.guard.private_record(boundary)["roles"].items():
-                installed = json.loads(self.docker("container", "inspect", identity))[0]
-                mounts = installed["Mounts"]
-                assert all(not row["Destination"].endswith("/docker.sock") for row in mounts)
-                assert not installed["HostConfig"]["Privileged"]
-                if role == "cloud":
-                    assert not any(row.get("Name") == self.runtime.VOLUMES["safe"] for row in mounts)
-                else:
-                    assert installed["HostConfig"]["NetworkMode"] == "none"
-                    assert any(row.get("Name") == self.runtime.VOLUMES["copy"] and not row["RW"] for row in mounts)
-            print("PASS Agent switch recovery and rollback", "official" if start else "legacy",
-                  latest["platform"], prior_reference, prior_boundary["image"], latest["image"], expected_id,
-                  "upgrade pulls", upgrade_pulls, "rollback pulls", rollback_pulls, flush=True)
-            if exercise:
-                exercise.newer_work(marker, snapshot, restore=bool(start))
+        self.approve_private(args("agent-upgrade", previous), [], fixture="agent-historical")
+        assert self.guard.private_record(config)["agent"] == previous
+        if exercise:
+            exercise.remember(previous["image"])
+            exercise.boundary("earlier official start", pulls=1)
+            exercise.refusals(args("agent-upgrade", latest))
+        saved = self.create_portable()["id"]
+        archive, _ = self.backup.portable_record(PROTECTED, saved)
+        prior_owner = config.read_bytes()
+        prior_boundary = self.guard.private_record(boundary)
+        prior_reference = previous["image"]
+        prior_image = self.docker("image", "inspect", "--format", "{{.Id}}", prior_reference)
+        cuts = ("agent-before", "agent-between", "agent-boundary")
+        upgrade_pulls = switch_with_recovery("agent-upgrade", cuts, latest)
+        assert upgrade_pulls == 0, upgrade_pulls
+        assert self.guard.private_record(config)["agent"] == latest
+        expected_id = latest["image"].split("@", 1)[1] if store == "containerd" else latest["configDigest"]
+        assert self.guard.private_record(boundary)["image"] == expected_id
+        marker = self.home("local") / "after-agent-upgrade"
+        marker.write_text("synthetic newer work")
+        os.chown(marker, *self.runtime.AGENT)
+        rollback_pulls = switch_with_recovery("agent-rollback", ("agent-before", "agent-between", "agent-boundary"))
+        self.status()
+        assert config.read_bytes() == prior_owner
+        assert marker.read_text() == "synthetic newer work"
+        assert not list((PROTECTED / "maintenance-copies").glob("*"))
+        assert self.documents() == original_documents
+        assert self.docker("image", "inspect", "--format", "{{.Id}}", prior_reference) == prior_image
+        assert self.docker("image", "inspect", "--format", "{{.Id}}", latest["image"]).strip() == expected_id
+        for role, identity in self.guard.private_record(boundary)["roles"].items():
+            installed = json.loads(self.docker("container", "inspect", identity))[0]
+            mounts = installed["Mounts"]
+            assert all(not row["Destination"].endswith("/docker.sock") for row in mounts)
+            assert not installed["HostConfig"]["Privileged"]
+            if role == "cloud":
+                assert not any(row.get("Name") == self.runtime.VOLUMES["safe"] for row in mounts)
             else:
-                marker.unlink()
+                assert installed["HostConfig"]["NetworkMode"] == "none"
+                assert any(row.get("Name") == self.runtime.VOLUMES["copy"] and not row["RW"] for row in mounts)
+        print("PASS official Agent switch recovery and rollback",
+              latest["platform"], prior_reference, prior_boundary["image"], latest["image"], expected_id,
+              "upgrade pulls", upgrade_pulls, "rollback pulls", rollback_pulls, flush=True)
+        if exercise:
+            exercise.newer_work(marker, archive)
+        else:
+            marker.unlink()
 
         # Return to the same verified newer Agent saved by the completed upgrade.
         # The installed target and reuse are observable without another vendor lookup.
         switch = self.status()["agentSwitch"]
         assert switch["previousVersion"] == latest["version"] and switch["previousRelation"] == "newer"
-        self.approve_private(args("agent-rollback"), ["SWITCH"])
+        self.approve_private(args("agent-rollback"), [])
         assert self.guard.private_record(config)["agent"] == latest
         if exercise:
             exercise.boundary("return to newer Agent")
@@ -994,7 +1067,7 @@ class Lifecycle:
         self.call("remove-managed", self.status()["uninstall"]["reference"], "--mode", "keep", package=CODE)
         if exercise:
             exercise.absent("uninstall before purge")
-        self.approve_private(["delete-retained"], ["DELETE"])
+        self.delete_storage("delete-retained")
         assert self.records()["detailState"] == "backups-only"
         if exercise:
             exercise.absent("purge")
@@ -1011,9 +1084,10 @@ class Lifecycle:
         assert not PROTECTED.exists() and not CODE.exists()
         from image_storage import preflight
         preflight()
+        key = self.ensure_backup_key()
         with tempfile.TemporaryDirectory() as destination:
             archive = Path(destination) / "transfer.zip"
-            source_image = self.runtime.IMAGE
+            source_image = self.service.agent_release.discover()["image"]
 
             def source_image_present():
                 return subprocess.run(["docker", "image", "inspect", source_image],
@@ -1026,7 +1100,7 @@ class Lifecycle:
                 self.docker("image", "pull", source_image)
             try:
                 with tempfile.TemporaryDirectory() as source:
-                    independent_source(Path(source), archive)
+                    independent_source(Path(source), archive, self.owner.pw_name, key, source_image)
                 assert not Path(source).exists()
             finally:
                 if fixture_owned:
@@ -1035,14 +1109,13 @@ class Lifecycle:
                 assert not source_image_present(), "The destination must classify with its reviewed Agent"
             with archive.open("rb") as data:
                 digest = self.backup.file_digest(data.fileno())
-            operation = ["portable-restore", self.state]
             since = self.event_time()
-            self.approve_private(operation, ["AGENT", "RESTORE"], archive, cut="prepare")
+            self.restore_portable(archive, cut="prepare")
             self.check_image_transfers(since, "prepare clean portable restore", allowed=1)
             assert not self.active() and self.records()["phase"] == "preparing"
             self.call("install", self.state, failure="setup-maintenance")
             since = self.event_time()
-            self.approve_private(operation, [], archive)
+            self.restore_portable(archive)
             self.check_image_transfers(since, "resume clean portable restore")
             status = self.status()
             config = self.service.owner_configuration()
@@ -1061,43 +1134,6 @@ class Lifecycle:
             with archive.open("rb") as data:
                 assert self.backup.file_digest(data.fileno()) == digest
             assert self.records()["state"] == "installed" and not self.backups()
-
-    def cancel_keep_review(self, reference):
-        """Exercise the packaged default and leave the actual removal to the service test."""
-        from playwright.sync_api import expect, sync_playwright
-
-        launcher = self.package / "hermes-config-manager"
-        app = subprocess.Popen(["runuser", "-u", self.owner.pw_name, "--", "env", "-u", "HCM_UI",
-                                "DISPLAY=:99", str(launcher), "--no-open"], stdout=subprocess.PIPE, text=True)
-        try:
-            address = next(line.strip() for line in app.stdout if line.startswith("http://127.0.0.1:"))
-            with sync_playwright() as pw, pw.chromium.launch(executable_path=shutil.which("chromium")) as browser:
-                page = browser.new_page()
-                page.set_default_timeout(60000)
-                plans, applies = [], []
-
-                def observe(request):
-                    if request.url.endswith("/managed/plan"):
-                        plans.append(request.post_data_json)
-                    if request.url.endswith("/apply"):
-                        applies.append(True)
-
-                page.on("request", observe)
-                # Keep release traffic outside this installed cancellation test.
-                page.route("**/versions/check", lambda route: route.abort())
-                page.goto(address)
-                page.locator("#managed-advanced summary").click()
-                page.get_by_role("button", name="Uninstall Managed Hermes", exact=True).click()
-                dialog = page.get_by_role("dialog")
-                dialog.get_by_role("button", name="Cancel", exact=True).click()
-                expect(dialog).to_have_count(0)
-                expect(page.locator("#outcome")).to_contain_text("Cancelled")
-                assert plans == [dict(operation="remove-managed", removalMode="keep", reference=reference)]
-                assert not applies
-        finally:
-            app.terminate()
-            app.wait(timeout=30)
-        print("PASS packaged default keep review cancelled without apply", flush=True)
 
     def dispatch_round_trip(self):
         # Existing installation, original owner and a distinct Cloud profile.
@@ -1144,7 +1180,7 @@ class Lifecycle:
                 path.write_text(role)
                 os.chown(path, *self.runtime.AGENT)
         if not portable:
-            self.cancel_keep_review(status["uninstall"]["reference"])
+            self.call("remove-managed", "0" * 64, "--mode", "keep", package=CODE, failure="removal-changed")
             assert self.backups() == before and self.active()
             assert [self.backup.identity(path) for path in roots] == identities
         fresh = self.status()
@@ -1166,56 +1202,66 @@ class Lifecycle:
                 child = cache / ("x" * 64 + str(index))
                 child.touch()
                 os.chown(child, *self.runtime.AGENT)
-            self.approve_private(["portable-create"], ["CREATE"])
+            self.create_portable()
             item, = self.records()["portable"]
             archive, receipt = self.backup.portable_record(PROTECTED, item["id"])
             assert archive.stat().st_size == receipt["size"]
-            assert receipt["losses"]["cloud-home"]["home"] == {"excluded": 6001}
+            assert receipt["summary"]["excluded"] >= 1
             shutil.rmtree(cache)
             import tempfile
             import hashlib
             with tempfile.TemporaryFile() as transfer:
-                self.approve_private(["portable-export", "--backup", item["id"]],
-                                     ["CONTROLS"], output=transfer)
+                self.approve_private(["portable-export", "--backup", item["id"], "--reference", receipt["digest"]],
+                                     [], output=transfer)
                 transfer.seek(0)
                 digest = transfer.readline().strip().decode()
-                assert hashlib.sha256(transfer.read()).hexdigest() == digest
-                with zipfile.ZipFile(transfer) as controls:
-                    for role in ("cloud", "local"):
-                        for group in ("hooks", "plugins"):
-                            suffix = f"{role}-home/{group}/transfer/probe.txt"
-                            member, = [name for name in controls.namelist() if name.endswith(suffix)]
-                            assert controls.read(member) == role.encode()
+                encrypted = transfer.read()
+                assert hashlib.sha256(encrypted).hexdigest() == digest == receipt["digest"]
+                key = self.backup.owner_backup_key(self.owner.pw_uid)
+                with self.service.backup_envelope.unpack(io.BytesIO(encrypted), PROTECTED, key) as (payload, summary):
+                    assert summary == receipt["summary"]
+                    with zipfile.ZipFile(payload) as exported:
+                        manifest = json.loads(exported.read("manifest.json"))
+                        for role in ("cloud", "local"):
+                            for group in ("hooks", "plugins"):
+                                area = f"{role}-home"
+                                path = f"{group}/transfer/probe.txt"
+                                trees = {**manifest["trees"], **manifest.get("inactive", {})}
+                                matches = [f"{prefix}/{index:08d}" for prefix, tree in trees.items()
+                                           if prefix.split("/")[-1] == area
+                                           for index, entry in enumerate(tree) if entry["path"] == path]
+                                assert matches and all(exported.read(member) == role.encode() for member in matches)
         self.reinstall("reuse")
         assert [self.backup.identity(path) for path in roots] == identities
         if portable:
             for role in ("cloud", "local"):
                 (self.home(role) / "transfer-marker").write_text("newer")
             prior = self.policies()
-            for phase, approval in (("prepared", "CANCEL"), ("staging", None)):
-                self.approve_private(["portable-restore", self.state], ["RESTORE"], archive, cut=phase)
+            for phase in ("prepared", "staging"):
+                self.restore_portable(archive, cut=phase)
                 assert not self.active() and self.records()["phase"] == phase
-                self.approve_private(["portable-recover", self.state], [approval] if approval else [])
+                self.recover_portable()
                 assert self.active() and [self.backup.identity(path) for path in roots] == identities
                 assert not any(item["running"] for item in self.status()["environments"])
-            self.approve_private(["portable-restore", self.state], ["RESTORE"], archive, cut=True)
+            self.restore_portable(archive, cut=True)
             journal = self.guard.private_record(PROTECTED / self.service.DATA_JOURNAL)
             assert journal["phase"] == "switching" and len(journal["exchanged"]) == 2
             assert sum(self.backup.identity(path) != old for path, old in zip(roots, identities, strict=True)) == 3
             assert self.records()["resume"] == "portable-recover" and not self.active()
             assert subprocess.run(["systemctl", "start", SERVICE], timeout=190).returncode != 0
             assert not self.active()
-            self.approve_private(["portable-recover", self.state], [])
+            used_reference = self.records()["reference"]
+            self.recover_portable()
             assert [self.backup.identity(path) for path in roots] == identities and self.policies() == prior
             assert all((self.home(role) / "transfer-marker").read_text() == "newer" for role in ("cloud", "local"))
             assert all(not item["running"] for item in self.status()["environments"])
             # A second recovery request must not repeat the switch or stop the healthy service.
             replay = subprocess.run([PYTHON, "-I", str(self.package / "hcm/managed_service.py"),
-                                     "portable-recover", str(self.state)], env=self.env,
+                                     "portable-recover", str(self.state), "--reference", used_reference], env=self.env,
                                     capture_output=True, timeout=30)
             assert replay.returncode != 0 and self.active() and self.records()["state"] == "installed"
             assert not any(list(path.parent.glob(".hcm-*")) for path in roots)
-            self.approve_private(["portable-restore", self.state], ["RESTORE"], archive)
+            self.browser_restore(item["id"], replacing=True)
             assert not (PROTECTED / self.service.DATA_JOURNAL).exists()
             assert all(self.backup.identity(path) != old for path, old in zip(roots, identities, strict=True))
             current = self.status()
@@ -1243,12 +1289,9 @@ class Lifecycle:
             assert not any(item["running"] for item in self.status()["environments"])
             for role in ("cloud", "local"):
                 assert not (self.home(role) / "ran-imported").exists()
-            self.approve_private(["delete-backup", "--backup", item["id"]], ["DELETE"])
-            review = self.status()
+            self.delete_storage("delete-backup", item["id"])
             with tempfile.TemporaryFile() as transfer:
-                self.approve_private(["portable-create-export", "--reference", review["uninstall"]["reference"],
-                                      "--stop-binding", review["backupStop"]["binding"],
-                                      "--review-until", int(time.monotonic()) + 600], ["CREATE"], output=transfer)
+                self.create_portable(transfer=transfer)
                 transfer.seek(0)
                 exported = json.loads(transfer.readline())
                 digest = transfer.readline().strip().decode()
@@ -1264,10 +1307,10 @@ class Lifecycle:
             assert all(receipt[key] == exported[key] for key in ("id", "name", "size", "digest"))
             with second.open("rb") as saved:
                 assert hashlib.file_digest(saved, "sha256").hexdigest() == digest
-            self.approve_private(["portable-restore", self.state], ["RESTORE"], second)
+            self.restore_portable(second)
             for role in ("cloud", "local"):
                 assert not (self.home(role) / "ran-imported").exists()
-            self.approve_private(["delete-backup", "--backup", repeated["id"]], ["DELETE"])
+            self.delete_storage("delete-backup", repeated["id"])
         assert self.backups() == before
         if portable:
             self.check_recovery_install(reviewer=True)
@@ -1290,28 +1333,26 @@ class Lifecycle:
         assert not before
         paths = [self.volumes / volume / "_data" for volume in self.runtime.VOLUMES.values()]
         for role in ("cloud", "local"):
-            marker = self.home(role) / "legacy-marker"
+            marker = self.home(role) / "portable-marker"
             marker.write_text(role)
             os.chown(marker, *self.runtime.AGENT)
-        self.call("remove-managed", self.status()["uninstall"]["reference"], "--mode", "backup", package=CODE)
-        identifier, = [entry["id"] for entry in self.records()["archives"]
-                       if not any(entry["id"] in name for name in before)]
+        identifier = self.create_portable()["id"]
+        self.call("remove-managed", self.status()["uninstall"]["reference"], "--mode", "keep", package=CODE)
         saved = self.backups()
-        self.approve_private(["delete-retained"], ["DELETE"])
+        self.delete_storage("delete-retained")
         record = self.records()
         assert record["detailState"] == "backups-only" and record["state"] == "review-required"
         assert self.backups() == saved and not any(path.exists() for path in paths)
         report = json.loads(self.call("inspect-storage"))
         assert report["detailState"] == "backups-only" and not report["locations"]
-        self.approve_private(["reinstall", self.state, "--choice", identifier, "--reference", record["reference"]],
-                             [])
+        self.browser_restore(identifier, replacing=False)
         assert self.backups() == saved and all(path.exists() for path in paths)
         assert not any(item["running"] for item in self.status()["environments"])
         for role in ("cloud", "local"):
-            marker = self.home(role) / "legacy-marker"
+            marker = self.home(role) / "portable-marker"
             assert marker.read_text() == role
             marker.unlink()
-        self.approve_private(["delete-backup", "--backup", identifier], ["DELETE"])
+        self.browser_delete("Delete", identifier)
         assert self.backups() == before
 
     def purge_survivors(self):
@@ -1339,7 +1380,7 @@ class Lifecycle:
                     sock.bind(str(stale))
                 os.chown(stale, *self.runtime.AGENT)
             assert stale.is_socket()
-            self.approve_private([scope], ["DELETE"])
+            self.browser_delete("Delete retained data" if scope == "delete-retained" else "Delete all managed data")
             assert external.is_file()
             assert all(not path.exists() for path in paths)
             assert self.records()["detailState"] == "backups-only"
@@ -1347,9 +1388,7 @@ class Lifecycle:
         for index, path in enumerate(markers):
             path.write_text(str(index))
             os.chown(path, *self.runtime.AGENT)
-        self.call("backup", self.status()["reference"], package=CODE)
-        snapshot, = self.backups()
-        self.approve_private(["portable-create"], ["STOP", "CREATE"])
+        self.create_portable()
         item, = self.records()["portable"]
         archive, receipt = self.backup.portable_record(PROTECTED, item["id"])
         with tempfile.TemporaryDirectory() as directory:
@@ -1361,20 +1400,15 @@ class Lifecycle:
             self.approve_private(["reinstall", self.state, "--choice", "fresh", "--reference",
                                   self.records()["reference"]], [])
             assert self.backups() == saved and not any(path.exists() for path in markers)
-            boundary = self.guard.private_record(PROTECTED / "boundary.json")
-            record = self.backup.backup_record(PROTECTED, snapshot)
-            review = self.service.restore_review(boundary, snapshot, record)
-            self.call("restore", review, "--backup", snapshot, package=CODE)
-            saved = self.backup.snapshot_dispatch(PROTECTED / "backups" / snapshot, record["boundary"])
-            assert saved == {row["environment"]: row["dispatch"] for row in self.status()["environments"]}
+            self.restore_portable(archive)
             expect_markers()
             purge("delete-retained")
             since = self.event_time()
-            self.approve_private(["portable-restore", self.state], ["RESTORE"], external)
+            self.restore_portable(external)
             self.check_image_transfers(since, "restore portable ZIP with a retained identity")
             expect_markers()
             self.archive()
-            self.approve_private(["delete-backups"], ["DELETE"])
+            self.browser_delete("Delete all backups")
             assert not self.backups()
             expect_markers()
             self.archive()
@@ -1395,49 +1429,18 @@ class Lifecycle:
         return {path: path.read_bytes() for path in [*guides, archive, record]}
 
     def restoration(self):
-        """R4-R7: many ZIPs, exact restore, newer documents and refused archives."""
-        self.seed()
-        self.status()
-        homes = self.homes()
-        first = self.archive()["id"]
-        foreign = self.archive(installation="f" * 32)["id"]
-        (self.home("cloud") / "later").write_text("later")
-        for _ in range(12):
-            self.archive()
-        self.call("remove-managed", self.status()["uninstall"]["reference"], "--mode", "backup", package=CODE)
-        self.removed()
-        safe = self.volumes / "hcm-local-safe/_data/files/newer.txt"
-        safe.write_text("added after the backup")
-        os.chown(safe, *self.runtime.AGENT)
-        documents = self.documents()
-        found = self.records()
-        assert sum(row["compatible"] for row in found["archives"]) >= 14
-        self.call("reinstall", self.state, "--choice", foreign, "--reference", found["reference"], failure="archive-rejected")
-        damaged = next((PROTECTED / "backups").glob(f"hermes-*-{found['archives'][0]['id']}.zip"))
-        with damaged.open("r+b") as stream:
-            stream.seek(damaged.stat().st_size // 2)
-            byte = stream.read(1)
-            stream.seek(-1, os.SEEK_CUR)
-            stream.write(bytes([byte[0] ^ 1]))
-        self.call("reinstall", self.state, "--choice", found["archives"][0]["id"], "--reference", found["reference"], failure="archive-rejected")
-        self.removed()
-        self.call("reinstall", self.state, "--choice", first, "--reference", "0" * 64, failure="recovery-changed")
-        self.removed()
-        with zipfile.ZipFile(next((PROTECTED / "backups").glob(f"hermes-*-{first}.zip"))) as archived:
-            contents = b"".join(archived.read(name) for name in archived.namelist())
-        assert b"added after the backup" not in contents and b"SYNTHETIC_KEY=cloud" in contents
-        # Lose the process part way through a restore, then retry the same choice.
-        code = ("import os, sys; sys.path.insert(0, sys.argv[1]); from hcm import managed_backup as b, managed_service as s; "
-                "from pathlib import Path; b.restore_homes = lambda *a, **k: os._exit(73); "
-                "s.install(Path(sys.argv[2]), reinstall=True, choice=sys.argv[3], reviewed=sys.argv[4])")
-        result = subprocess.run([PYTHON, "-I", "-c", code, str(self.package), str(self.state), first,
-                                 self.records()["reference"]], env=self.env, capture_output=True, text=True, timeout=1200)
-        assert result.returncode == 73, result.stderr
-        self.reinstall(first)
-        assert self.homes() == homes and self.documents() == documents
-        assert (self.home("cloud") / ".env").stat().st_ino == (self.home("cloud") / "same").stat().st_ino
-        assert len(self.status()["uninstall"]["archives"]) == len(found["archives"])
-        print("PASS restored the chosen older ZIP exactly, kept newer documents and refused damaged or foreign ZIPs", flush=True)
+        """Select an exact protected portable ZIP from the main page."""
+        marker = self.home("cloud") / "reviewed-version"
+        marker.write_text("before")
+        os.chown(marker, *self.runtime.AGENT)
+        saved = self.create_portable()["id"]
+        marker.write_text("after")
+        other = self.create_portable()["id"]
+        self.browser_restore(saved, replacing=True)
+        assert marker.read_text() == "before"
+        assert not any(row["running"] for row in self.status()["environments"])
+        self.browser_delete("Delete", saved)
+        self.browser_delete("Delete", other)
 
     def mixed_version_update(self, baseline):
         """Interrupt activation and restore the actual older package and unit."""
@@ -1499,15 +1502,11 @@ class Lifecycle:
         assert self.installed(self.package) and self.active() and self.homes() == homes
         disabled()
         print("PASS retirement survived interruption, service restart, rollback and upgrade", flush=True)
-        # The first upgrade retires the unedited guides HCM seeded. Every other document must survive.
-        library = self.volumes / "hcm-cloud-library/_data/files"
-        guides = {str(library / name / "README.md") for name in profiles["cloud"]}
-        assert all(documents.get(path) == self.runtime.LEGACY_CLOUD_GUIDE for path in guides), "older guides were not seeded"
-        assert self.documents() == {path: data for path, data in documents.items() if path not in guides}, "documents"
+        assert self.documents() == documents, "documents"
         assert self.policies() == policies, "policies"
         assert self.backups() == backups, "backups"
         self.no_update_remains()
-        print("PASS updating the older service kept both homes and retired only its unedited guides", flush=True)
+        print("PASS same-format service update preserved both homes, documents, policies and backups", flush=True)
 
         # A second package transition covers legacy LM Studio independently of
         # llmster retirement. Stop after the grant is closed, before activation.
@@ -1614,16 +1613,6 @@ class Lifecycle:
         self.no_update_remains()
         print("PASS a failed restore kept the recovery data and returned to the previous version", flush=True)
 
-        target, digest, reference = self.update_target()
-        assert self.crash(12, reference, digest, target)
-        self.call("uninstall-update", self.records()["reference"], "--mode", "delete")
-        self.removed()
-        self.no_update_remains()
-        assert self.documents() == documents and similar.read_text() == "unrelated"
-        assert self.backups() == kept
-        self.reinstall("fresh")
-        assert self.documents() == documents and similar.read_text() == "unrelated"
-        print("PASS a cancelled update was deleted with only its own temporary ZIP", flush=True)
         similar.unlink()
 
 
@@ -1650,17 +1639,20 @@ if __name__ == "__main__":
     mode.add_argument("--failure-recovery", action="store_true")
     mode.add_argument("--clean", action="store_true")
     mode.add_argument("--keep", action="store_true")
+    mode.add_argument("--file-transition", action="store_true")
     arguments = parser.parse_args()
     lifecycle = Lifecycle(arguments.owner, arguments.package.resolve(strict=True))
     if arguments.clean:
         timed("Resume a clean restore from an independent source", lifecycle.clean_restore)
+    elif arguments.file_transition:
+        timed("Uninstall and reinstall through the main page", lifecycle.interface)
     elif arguments.keep:
         timed("Keep and reattach the same five volumes", lifecycle.retained_round_trip)
     elif arguments.baseline:
         timed("Interrupt, roll back and complete upgrade", lifecycle.mixed_version_update,
               arguments.baseline.resolve(strict=True))
     elif arguments.upgrade_maintenance or arguments.service_maintenance:
-        timed("Verify uninstall choices and cancellation", lifecycle.interface)
+        timed("Verify browser uninstall and retained reinstall", lifecycle.interface)
         timed("Verify uninstall refusals", lifecycle.refusals)
         timed("Verify profile preservation", lifecycle.profiles)
         if arguments.upgrade_maintenance:  # Manual combined run. CI shares the lifecycle-switch job.
@@ -1668,8 +1660,8 @@ if __name__ == "__main__":
     elif arguments.restore_reinstall or arguments.failure_recovery:
         timed("Keep, restore portable data and delete the reviewed ZIP", lambda: lifecycle.retained_round_trip(portable=True))
     if arguments.deletion_recovery or arguments.failure_recovery:
-        timed("Recover both legacy homes after retained store deletion", lifecycle.backups_only_setup)
-        timed("Recover full and portable backups and verify both bulk deletions", lifecycle.purge_survivors)
+        timed("Restore a portable ZIP after retained storage deletion", lifecycle.backups_only_setup)
+        timed("Recover portable backups and verify both bulk deletions", lifecycle.purge_survivors)
         preserved = timed("Seed profiles, both stores and a prior backup", lifecycle.prepare_recovery)
         for label, check in (("Verify incomplete removal", lifecycle.incomplete_removal),
                              ("Verify failed backup", lifecycle.failed_backup),

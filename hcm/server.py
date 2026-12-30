@@ -12,6 +12,7 @@ import secrets
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -19,19 +20,17 @@ import time
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from hcm import inventory, versions
+from hcm import backup_envelope, inventory, versions
 from hcm import managed_files
-from hcm import maintenance, models, profile_management, services, ssh_setup, vendor
+from hcm import maintenance, models, services, vendor
 from hcm.cloud_boundary import NFT
 from hcm.discovery import asset, diagnostic_report, discover, pending_operations, windows_status, wsl_hardening
-from hcm.privilege import COMBINED_BACKUP, DOCKER_REMOVAL_RETIRED, agent_sandbox_plan, code_for, current_plan, docker_plan, legacy_gateway_plan, managed_plan, plan_change, prerequisite_plan, ssh_plan, ssh_remove_plan, write_record, wsl_plan, wsl_restore_plan
+from hcm.privilege import COMBINED_BACKUP, DOCKER_REMOVAL_RETIRED, code_for, current_plan, docker_plan, managed_plan, plan_change, prerequisite_plan, recovery_details_address, write_record
 from hcm.workspace import Workspace, private_directory
 
 
 LIFECYCLE = {"install", "remove-managed", "resume-removal", "reinstall", "inspect-recovery", "install-after-purge"}
-STORAGE_TERMINAL = {"inspect-storage", "portable-create", COMBINED_BACKUP, "portable-export", "delete-retained", "delete-all",
-                    "delete-backup", "delete-backups"}
-DELETE_CONFIRMATION_SECONDS = 120
+STORAGE_TERMINAL = {"inspect-storage", "portable-create", COMBINED_BACKUP, "portable-export"}
 
 
 def purge_install_candidate(evidence):
@@ -66,6 +65,22 @@ def retention_request(request, job):
     if any(key not in bound or value != bound[key] for key, value in request.items()):
         raise ValueError("The retained data review changed. Check recovery again.")
     return bound
+
+
+def update_recovery_request(request, job):
+    if request.get("operation") != "recover-update" or request.get("choice") is None:
+        return
+    from hcm.confinement import private_text
+
+    try:
+        result = json.loads(private_text(job[1], 512 * 1024))
+        record = result["recovery"]
+        if (result["status"] == "verified" and record["state"] in {"update", "cleanup"}
+                and record["reference"] == request.get("reference") and record["updateAction"] == request["choice"]):
+            return
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    raise ValueError("The update recovery changed. Open Review recovery again.")
 
 
 def kept_layout(installation, marker):
@@ -152,22 +167,26 @@ def sudo_terminal():
     return terminal
 
 
-def choose_desktop_appimage():
+def choose_local_file(label, file_filter, *, otherwise):
     try:
         result = subprocess.run([
-            "/usr/bin/zenity", "--file-selection", "--title=Select Hermes Desktop AppImage",
-            "--file-filter=AppImages | *.AppImage *.appimage", "--file-filter=All files | *",
+            "/usr/bin/zenity", "--file-selection", "--title=Select " + label,
+            "--file-filter=" + file_filter, "--file-filter=All files | *",
         ], capture_output=True, timeout=300)
     except FileNotFoundError:
-        raise ValueError("Install the file chooser with sudo apt install zenity, or choose Download.") from None
+        raise ValueError("Install the file chooser with sudo apt install zenity" + otherwise + ".") from None
     except subprocess.TimeoutExpired:
-        raise ValueError("The file chooser timed out. Select a local AppImage again.") from None
+        raise ValueError("The file chooser timed out. Select " + label + " again.") from None
     if result.returncode == 1:
         return None
     source = os.fsdecode(result.stdout.removesuffix(b"\n"))
     if result.returncode or not Path(source).is_absolute() or not Path(source).is_file():
-        raise ValueError("Check the Ubuntu display and select an accessible local AppImage again.")
+        raise ValueError("Check the Ubuntu display and select an accessible file again.")
     return source
+
+
+def choose_desktop_appimage():
+    return choose_local_file("Hermes Desktop AppImage", "AppImages | *.AppImage *.appimage", otherwise=", or choose Download")
 
 
 WINDOWS_POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -234,9 +253,9 @@ def workflow_status(server):
         if (not status.get("checkedAt") or not status.get("reference")
                 or any(status.get(key) for key in ("incident", "folderIssue", "updateCleanup", "updateVerification"))
                 or {row["environment"] for row in status["environments"]} != {"local", "cloud"}
-                or previous and previous != status["reference"]):
+                or previous and previous != (status["reference"], status.get("serviceUpdateReference"))):
             raise ValueError("Review the managed service, file access and pending recovery before proceeding.")
-        previous = status["reference"]
+        previous = status["reference"], status.get("serviceUpdateReference")
     return status
 
 
@@ -394,7 +413,7 @@ def workflow_plan(server, operation, nonce):
         if parts["hcm"]["eligible"]:
             target = application_update.target(home)
             steps.append({"kind": "hcm", "release": package, "identity": application_update.identity(target),
-                          "rescan": True, "target": str(target),
+                          "releaseReference": code_for(package), "rescan": True, "target": str(target),
                           "effect": "Replace HCM, preserve the previous package, relaunch and rescan. Review service and Desktop separately."})
             return result
     if installation != "Installed" or version not in {"current", "different"}:
@@ -406,11 +425,14 @@ def workflow_plan(server, operation, nonce):
             parts["agent"]["available"] = agent_release.discover()["version"]
         except ValueError:
             parts["agent"]["available"] = None
-    parts["service"].update(eligible=version == "different" and not setup, reference=status["reference"])
+    update_reference = status.get("serviceUpdateReference")
+    parts["service"].update(eligible=version == "different" and not setup, reference=update_reference)
     if version == "different":
         if setup:
             return pause("Review the service upgrade before continuing setup.")
-        steps.append(managed_plan(state, nonce, "update", status["reference"]))
+        if not isinstance(update_reference, str) or not re.fullmatch(r"[a-f0-9]{64}", update_reference):
+            return pause("The current runs could not be verified for an update. Check Managed Hermes and use its matching package.")
+        steps.append(managed_plan(state, nonce, "update", update_reference))
     if setup and desktop["status"] in {"unverified", "damaged"}:
         if desktop["status"] == "unverified":
             return pause("Review Desktop receipt recovery in Managed Hermes before continuing setup.")
@@ -475,10 +497,11 @@ def execute_workflow(server, plan, record):
                 code = code_for(step)
                 target = state / f"privilege-{code}.json"
                 write_record(target, {"status": "pending", "plan": step})
-                terminal = None if plan["operation"] == "setup" else sudo_terminal()
+                terminal = None if plan["operation"] == "setup" and launcher_terminal() else sudo_terminal()
                 process = subprocess.Popen(lifecycle_command(state, code, terminal))
                 server.popup = (process, target)
-                write_record(record, {**pending, "message": "Check the Ubuntu terminal where you started HCM." if terminal is None and launcher_terminal() else "Follow any prompts in the private terminal."})
+                write_record(record, {**pending, "message": "Waiting for administrator approval…",
+                                      "terminal": "launcher" if terminal is None else "window"})
                 process.wait()
             result = json.loads(target.read_text())
             if result["status"] != "verified":
@@ -519,8 +542,10 @@ class LocalServer(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.plans = {}
         self.managed_deadline = 0
-        self.deletion = None
         self.popup = None
+        self.recovery_details = None
+        self.recovery_names = None
+        self.popup_display = None
         self.retained_backup_overview = None
         self.vendor_job = None
         self.desktop = desktop
@@ -534,15 +559,14 @@ class LocalServer(ThreadingHTTPServer):
             self.app_version = (source.parent / "VERSION").read_text().strip()
         except OSError:
             self.app_version = "Unknown"
-        manager = os.environ.get("HCM_UI") != "preserved"
+        preserved = ("index.html", "app.js", "style.css", "assignments.js")
+        manager = os.environ.get("HCM_UI") != "preserved" or not all((source / name).is_file() for name in preserved)
         page, script = ("manager.html", "manager.js") if manager else ("index.html", "app.js")
-        self.assets = {path: ((source / name).read_bytes(), mime) for path, name, mime in (
-            ("/assignments.js", "assignments.js", "text/javascript"),
-            ("/", page, "text/html"), ("/" + script, script, "text/javascript"),
-            ("/style.css", "style.css", "text/css"),
-        )}
-        if manager:
-            self.assets["/manager.css"] = ((source / "manager.css").read_bytes(), "text/css")
+        scripts = (script, "manager_assignments.js" if manager else "assignments.js")
+        styles = ("manager.css", "manager_base.css") if manager else ("style.css",)
+        self.assets = {"/": ((source / page).read_bytes(), "text/html")}
+        for names, mime in ((scripts, "text/javascript"), (styles, "text/css")):
+            self.assets.update({"/" + name: ((source / name).read_bytes(), mime) for name in names})
         self.windows_helper = None
         if "WSL2" in platform:
             try:
@@ -551,6 +575,50 @@ class LocalServer(ThreadingHTTPServer):
                 pass
         super().__init__(("127.0.0.1", 0), Handler)
         self.authority = f"127.0.0.1:{self.server_port}"
+
+    def open_recovery_details(self, record, code=None):
+        if self.recovery_details:
+            self.recovery_details[1].close()
+        self.recovery_details = self.recovery_names = None
+        if code is None:
+            return
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            listener.bind(recovery_details_address(code))
+            listener.listen(4)
+            listener.setblocking(False)
+            self.recovery_details = (record, listener)
+        except OSError:
+            listener.close()
+            raise
+
+    def recovery_for_page(self, record, recovery):
+        issues = recovery.get("restoreIssues", [])
+        if not issues:
+            return recovery
+        with self.lock:
+            if self.recovery_details and self.recovery_details[0] == record:
+                listener = self.recovery_details[1]
+                try:
+                    connection, _ = listener.accept()
+                    with connection:
+                        _, owner, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                        if owner == os.getuid():
+                            connection.settimeout(0.2)
+                            names = json.loads(connection.recv(128 * 1024))
+                            if isinstance(names, list) and len(names) == len(issues) and all(
+                                    name is None or isinstance(name, str) for name in names):
+                                self.recovery_names = (record, names)
+                except (OSError, ValueError):
+                    pass
+            if self.recovery_names and self.recovery_names[0] == record:
+                names = self.recovery_names[1]
+                return {**recovery, "restoreIssues": [{**issue, "file": name} for issue, name in zip(issues, names)]}
+        return recovery
+
+    def server_close(self):
+        self.open_recovery_details(None)
+        super().server_close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -609,6 +677,9 @@ class Handler(BaseHTTPRequestHandler):
                     managed_files.stream(response, self.wfile, size)
                 except (OSError, HTTPException):
                     self.close_connection = True
+        except managed_files.OlderFileService:
+            self.reply(200 if operation == "/status" else 409,
+                       {"error": managed_files.OLDER_INSTALLATION, "outcome": "refused", "installationFormat": "older"})
         except managed_files.FileServiceUnavailable:
             self.reply(503, {"error": "The protected file service is unavailable. Check service setup in Agents, then reopen the store."})
         except (OSError, ValueError, HTTPException):
@@ -661,19 +732,24 @@ class Handler(BaseHTTPRequestHandler):
                     result["message"] = ("The backup or export may have finished. Review recovery and check storage, "
                                          "and inspect the selected destination privately before exporting again.")
             initial_steps = result.get("plan", {}).get("actions", [])
+            portable = result.get("portable")
+            if (not isinstance(portable, dict) or not isinstance(portable.get("id"), str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", portable["id"]) or type(portable.get("exported")) is not bool):
+                portable = None
             self.reply(200, {"status": result["status"], "message": result.get("message", "Terminal is running."),
                              "completedCount": len(result.get("completed", [])),
                              "remainingCount": len(result.get("remaining", initial_steps)),
                              **({"detailState": result["detailState"]} if result["status"] == "verified" and "detailState" in result else {}),
                              **({"removalMode": "keep"} if result.get("status") == "verified"
                                 and result.get("removalMode") == "keep" and result.get("detailState") == "removed" else {}),
-                             **({"portable": result["portable"]} if result["status"] == "verified" and "portable" in result else {}),
+                             **({"portable": {"id": portable["id"], "exported": portable["exported"]}} if portable else {}),
                              **({"backupSetup": result["backupSetup"]} if result["status"] == "verified" and "backupSetup" in result else {}),
                              **({"providers": public_providers(result["providers"])}
                                 if self.path == "/api/managed/result" and result["status"] == "verified"
                                 and "providers" in result else {}),
                              **({"storage": result["storage"]} if result["status"] == "verified" and "storage" in result else {}),
-                             **({"recovery": result["recovery"]} if result["status"] == "verified" and "recovery" in result else {}),
+                             **({"recovery": self.server.recovery_for_page(record, result["recovery"])}
+                                if result["status"] == "verified" and "recovery" in result else {}),
                              **({"failure": result["failure"]} if result["status"] == "failed" and
                                 result.get("failure") in ("backup-rejected", "backup-missing", "backup-changed") else {})})
         elif self.path in ("/api/hermes/result", "/api/hermes-upgrade/result", "/api/service/result", "/api/agents/result", "/api/models/result", "/api/maintenance/result", "/api/studio-upgrade/result", "/api/desktop/result", "/api/hcm-update/result"):
@@ -883,7 +959,8 @@ class Handler(BaseHTTPRequestHandler):
             verify_on_install = (managed_installation == "Incomplete" and desktop["status"] == "absent"
                                  and not post_purge and purge_install_candidate(evidence))
             desktop_display = display_state(os.environ)
-            from hcm.desktop_client import desktop_cache_status
+            from hcm.desktop_client import desktop_cache_status, installed_review, older_desktop_data
+            backups = backup_envelope.saved_summaries(state)
             self.reply(200, {
                 "platform": self.server.platform,
                 "appVersion": self.server.app_version,
@@ -894,7 +971,9 @@ class Handler(BaseHTTPRequestHandler):
                 "desktopVersion": desktop_version,
                 "desktopPath": desktop["path"],
                 "desktopPackageStatus": desktop["status"],
+                "desktopReview": installed_review(state),
                 "desktopCache": desktop_cache_status(state),
+                "olderDesktopData": (not os.path.lexists(state / "older-desktop-notice.json") and older_desktop_data(state)),
                 "desktopMark": installed_mark(state) if desktop_version else None,
                 "clientIsolation": os.access(BWRAP, os.X_OK),
                 "desktopDisplay": desktop_display,
@@ -911,6 +990,11 @@ class Handler(BaseHTTPRequestHandler):
                 "reuseReference": reuse,
                 "postPurgeReference": post_purge,
                 "launcherTerminal": launcher_terminal(),
+                "backupSummaries": backups,
+                "backupKeyReminder": bool(backups) and not (state / "backup-key-reminded.json").exists(),
+                "privilegedWork": (self.server.popup_display[1] if self.server.popup_display and self.server.popup
+                                   and self.server.popup[1] == self.server.popup_display[0]
+                                   and self.server.popup[0].poll() is None else None),
                 "setupExpires": int(1000 * (time.time() + decision["deadline"] - time.monotonic()))
                                 if "deadline" in decision else None,
                 "setupFailure": failure,
@@ -920,8 +1004,7 @@ class Handler(BaseHTTPRequestHandler):
                 "managedRemovalMode": removal_mode,
                 "managedUpdatePending": (state / "managed-update.json").is_file(),
                 "commands": {name: shutil.which(name) for name in ("hermes", "docker", "systemctl")},
-                "defaultPath": str(self.server.workspace.home / "hermes-work"),
-                "pending": self.server.workspace.pending() + pending_operations(self.server.workspace.state),
+                "pending": pending_operations(self.server.workspace.state),
             })
         else:
             self.reply(404, {"error": "Unknown route. Reload the page from the current HCM launch URL."})
@@ -929,7 +1012,6 @@ class Handler(BaseHTTPRequestHandler):
     def check_managed_review(self):
         if time.monotonic() >= self.server.managed_deadline:
             self.server.plans.pop("managed", None)
-            self.server.deletion = None
             raise ValueError("The managed review expired. Review the current plan again.")
 
     def do_POST(self):
@@ -1116,6 +1198,52 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, windows_helper(start=True))
             elif self.path == "/api/desktop/choose":
                 self.reply(200, {"source": choose_desktop_appimage()})
+            elif self.path == "/api/backup/choose":
+                if request:
+                    raise ValueError("Open the file chooser and select one backup.")
+                self.reply(200, {"source": choose_local_file("HCM backup", "ZIP backups | *.zip *.ZIP",
+                                                            otherwise=", or use Check a ZIP in the terminal")})
+            elif self.path == "/api/backup/restore-review":
+                if request:
+                    raise ValueError("Review the current managed installation.")
+                with self.server.file_client.request("GET", "/restore-review?store=safe&path=", self.server.token) as response:
+                    review = json.load(response)
+                    if response.status != 200 or not isinstance(review, dict) or not isinstance(review.get("reference"), str):
+                        raise ValueError("Check that Hermes is closed and review the restore destination again.")
+                self.reply(200, {"reference": review["reference"]})
+            elif self.path == "/api/managed/profile-removal":
+                role, name = request.get("environment"), request.get("profile")
+                if (set(request) != {"environment", "profile"} or role not in ("cloud", "local")
+                        or not isinstance(name, str) or name == "default" or not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", name)):
+                    raise ValueError("Choose a non-default managed profile for removal.")
+                with self.server.file_client.request("GET", f"/profile-removal?store=safe&path={role}/{name}",
+                                                     self.server.token) as response:
+                    review = json.load(response)
+                    if (response.status != 200 or not isinstance(review, dict)
+                            or any(not isinstance(review.get(k), str) or not re.fullmatch(r"[a-f0-9]{64}", review[k])
+                                   for k in ("reference", "serviceUpdateReference"))):
+                        raise ValueError("The profile could not be verified. Stop the affected environment and review the profile again.")
+                self.reply(200, {k: review[k] for k in ("reference", "serviceUpdateReference")})
+            elif self.path == "/api/backup/restore-agent":
+                from hcm import agent_release
+
+                if request or inventory.managed_installation() != "Missing":
+                    raise ValueError("Check the existing installation before choosing an Agent for restore.")
+                self.reply(200, {"agent": agent_release.discover()})
+            elif self.path == "/api/backup/key-reminded":
+                state = self.server.workspace.state
+                if request or not backup_envelope.saved_summaries(state):
+                    raise ValueError("The backup key reminder is available after a backup is saved.")
+                write_record(state / "backup-key-reminded.json", {"shown": True})
+                self.reply(200, {"shown": True})
+            elif self.path == "/api/desktop/older-data-noted":
+                from hcm.desktop_client import older_desktop_data
+
+                state = self.server.workspace.state
+                if request or not older_desktop_data(state):
+                    raise ValueError("Earlier managed Desktop files were not found.")
+                write_record(state / "older-desktop-notice.json", {"shown": True})
+                self.reply(200, {"shown": True})
             elif self.path in {"/api/desktop/cleanup/plan", "/api/desktop/cleanup/apply"}:
                 from hcm.desktop_client import clean_desktop_cache, review_desktop_cache
                 from hcm.privilege import retained_status
@@ -1124,16 +1252,16 @@ class Handler(BaseHTTPRequestHandler):
                 if retained_status(state) == "removing" or inventory.setup_marker(state / "managed-update.json") != "missing":
                     raise ValueError("Finish the pending maintenance before removing unused Desktop packages.")
                 if self.path.endswith("/plan"):
-                    if request:
-                        raise ValueError("Review the currently unused Desktop packages first.")
+                    if set(request) != {"reference"}:
+                        raise ValueError("Check the currently unused Desktop packages first.")
                     review = review_desktop_cache(state)
+                    if request["reference"] != code_for(review):
+                        raise ValueError("The unused Desktop packages changed. Refresh the list before removing any packages.")
                     code = secrets.token_urlsafe(32)
                     self.server.plans.clear()
                     self.server.plans["desktop-cleanup"] = (code, review, time.monotonic() + 600)
-                    self.reply(200, {"code": code, "entries": [
-                        {"digest": item["name"].removesuffix(".AppImage"), "bytes": item["size"]}
-                        for item in review["entries"]
-                    ]})
+                    self.reply(200, {"code": code, "count": len(review["entries"]),
+                                     "bytes": sum(item["size"] for item in review["entries"])})
                 else:
                     approved = self.server.plans.pop("desktop-cleanup", None)
                     if (not approved or set(request) != {"code"} or request["code"] != approved[0]
@@ -1143,17 +1271,19 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path in ("/api/desktop/plan", "/api/desktop/apply"):
                 from hcm.desktop_client import (DESKTOP_RECOVERY_EFFECT, check_install_receipt,
                     desktop_package_expectation, desktop_removal_target, install_package, installed_package_evidence,
-                    malformed_desktop_target)
+                    installed_review, malformed_desktop_target)
                 from hcm.privilege import retained_status
 
                 state = self.server.workspace.state
                 if retained_status(state) == "removing":
                     raise ValueError("Finish the reviewed uninstall before changing Desktop.")
                 if self.path.endswith("/plan") and request == {"operation": "recover"}:
+                    reviewed = installed_review(state)
                     target = desktop_removal_target(state)
-                    if not malformed_desktop_target(target):
+                    if not reviewed or not malformed_desktop_target(target) or installed_review(state) != reviewed:
                         raise ValueError("No safely recoverable Desktop receipt was found. Check the private package directory.")
                     plan = {"operation": "recover", "desktopTarget": target, "effect": DESKTOP_RECOVERY_EFFECT,
+                            "installedReference": reviewed,
                             "installedPackage": installed_package_evidence(state)}
                     code = secrets.token_urlsafe(32)
                     self.server.plans.clear()
@@ -1164,7 +1294,10 @@ class Handler(BaseHTTPRequestHandler):
                     if request.keys() - {"source", "operation"} or (source and (not isinstance(source, str) or
                             len(source) > 4096 or not Path(source).is_absolute())):
                         raise ValueError("Supply an absolute path to a matching official AppImage, or leave it empty to download.")
+                    reviewed = installed_review(state)
                     desktop = installed_package_evidence(state)
+                    if not reviewed:
+                        raise ValueError("Check the current Desktop receipt before changing the package.")
                     if desktop["status"] == "unverified":
                         raise ValueError("Review Desktop receipt recovery before installing or repairing the official package.")
                     repair = request.get("operation") == "repair"
@@ -1192,10 +1325,12 @@ class Handler(BaseHTTPRequestHandler):
                         effect = f"Repair the same Desktop version ({release['version']})."
                     plan = {"release": release, "source": source or None, "targetVersion": release["version"],
                             "operation": operation, "comparison": comparison, "installedPackage": desktop,
+                            "installedReference": reviewed, "releaseReference": code_for(release),
                             "installedVersion": desktop["version"], "sha512": release["sha512"],
                             "url": release["url"], "settings": [f"{release['architecture']} · {release['size']:,} bytes"],
                             "packageReuse": desktop_package_expectation(state, release, source=source),
                             "effect": effect + " Keep the previous package and both Hermes environments."}
+                    check_install_receipt(state, plan)
                     code = code_for(plan)
                     self.server.plans.clear()
                     self.server.plans["desktop"] = (code, plan)
@@ -1247,6 +1382,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         available = offers_hcm(self.server.app_version, package["version"])
                         self.reply(200, {"latest": package["version"], "url": package["url"],
+                                         "reference": code_for(package),
                                          "status": "Update available" if available else "No update available"})
                 elif app == "desktop-linux":
                     if set(request) != {"app"}:
@@ -1260,6 +1396,7 @@ class Handler(BaseHTTPRequestHandler):
 
                         current = installed_package_evidence(self.server.workspace.state)["version"]
                         self.reply(200, {"latest": package["version"], "architecture": package["architecture"],
+                                         "reference": code_for(package),
                                          "url": package["url"], "comparison": versions.comparison("hermes", current, package["version"]),
                                          "status": "Official Linux package identified. Verify package bytes before installation."})
                 elif app == "desktop-windows":
@@ -1351,13 +1488,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.vendor_job = (worker, record)
                     worker.start()
                     self.reply(202, {"status": "pending"})
-            elif self.path.startswith(("/api/workspace/", "/api/agents/")) and self.path not in (
-                    "/api/agents/sandbox-prepare/plan", "/api/agents/sandbox-prepare/apply"):
+            elif self.path.startswith(("/api/workspace/", "/api/agents/")):
                 slot = self.path.split("/")[3] if self.path.startswith("/api/agents/") else "workspace"
                 if slot in ("access", "folders", "credentials", "delete", "modify", "dispatch", "workspace"):
                     self.server.plans.pop(slot, None)
                 self.reply(410, {"error": "Host profile changes are retired. Use the protected stores in Agents."})
             elif self.path == "/api/maintenance/plan":
+                if request.get("action") == "backups":
+                    raise ValueError("Use Storage & Backups to review permanent deletion.")
                 if request.get("action") in ("hermes-update", "hermes-replace", "image", "gateway-repair"):
                     raise ValueError("The selected action has no verified managed target. Independent host installations are preserved. Rescan Agents and select a protected environment.")
                 plan = maintenance.preview(self.server.workspace.home, self.server.workspace.state, request)
@@ -1376,8 +1514,9 @@ class Handler(BaseHTTPRequestHandler):
                 if approved is None or request.get("code") != approved[0]:
                     raise ValueError("Review the maintenance plan before confirming.")
                 code, plan = approved
-                if plan["action"] == "backups" and request.get("confirmation") != "REMOVE BACKUPS":
-                    raise ValueError("Type REMOVE BACKUPS exactly to confirm permanent removal.")
+                if plan["action"] == "backups":
+                    self.server.plans.pop("maintenance")
+                    raise ValueError("Use Storage & Backups to review permanent deletion.")
                 del self.server.plans["maintenance"]
                 if plan["action"] == "provider-startup" and time.monotonic() >= self.server.startup_deadline:
                     raise ValueError("Startup review expired. Check startup settings again.")
@@ -1435,50 +1574,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(202, {"status": "pending"})
             elif self.path == "/api/models/apply":
                 raise ValueError("This plan has retired. Rescan Local providers.")
-            elif self.path == "/api/agents/sandbox-prepare/plan":
-                kind = "sandbox-prepare"
-                home, state = self.server.workspace.home, self.server.workspace.state
-                plan = profile_management.preview(home, state, kind, request)
-                code = code_for(plan)
-                self.server.plans.clear()
-                self.server.plans[kind] = (code, plan)
-                self.reply(200, {"code": code, **plan})
-            elif self.path == "/api/agents/sandbox-prepare/apply":
-                kind = "sandbox-prepare"
-                approved = self.server.plans.get(kind)
-                if approved is None or not hmac.compare_digest(approved[0], str(request.get("code", ""))):
-                    raise ValueError("Review the agent plan before confirming.")
-                code, plan = approved
-                if request.get("confirmation") != plan["name"]:
-                    raise ValueError("Type the profile name exactly to confirm deletion.")
-                del self.server.plans[kind]
-                home, state = self.server.workspace.home, self.server.workspace.state
-                pending = state / f"agent-operation-{code}.json"
-                write_record(pending, {"status": "pending", "plan": plan})
-                task = profile_management.run
-                worker = threading.Thread(target=task, args=(home, state, plan, pending))
-                self.server.vendor_job = (worker, pending)
-                worker.start()
-                self.reply(202, {"status": "pending"})
-            elif self.path == "/api/ssh-key/plan":
-                if "WSL2" not in self.server.platform:
-                    raise ValueError("Windows Desktop keys apply only to WSL2.")
-                home = self.server.workspace.home
-                port = ssh_setup.managed_port(home.owner())
-                plan = ssh_setup.key_plan(home, request.get("key"), port)
-                code = code_for(plan)
-                self.server.plans.clear()
-                self.server.plans["ssh-key"] = (code, plan)
-                self.reply(200, {"code": code, "target": plan["target"], "fingerprint": plan["fingerprint"], "port": port})
-            elif self.path == "/api/ssh-key/apply":
-                approved = self.server.plans.get("ssh-key")
-                if approved is None or request.get("code") != approved[0]:
-                    raise ValueError("Preview the key again before confirming.")
-                code, plan = approved
-                del self.server.plans["ssh-key"]
-                if ssh_setup.managed_port(self.server.workspace.home.owner()) != plan["port"]:
-                    raise ValueError("The active WSL SSH port changed after preview. Refresh SSH settings and preview the key again.")
-                self.reply(200, ssh_setup.apply_key(self.server.workspace.home, self.server.workspace.state, plan, code))
             elif self.path == "/api/service/plan":
                 if request.get("kind") in ("engine", "desktop", "gateway-install", "gateway-start", "gateway-restart", "gateway-repair"):
                     raise ValueError("The selected action requires a verified managed runtime or engine service. Check Docker and complete protected setup in Agents.")
@@ -1500,25 +1595,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.vendor_job = (worker, record)
                 worker.start()
                 self.reply(202, {"status": "pending"})
-            elif self.path == "/api/managed/confirm-delete":
-                # The first action issues a token for this plan. The second consumes it.
-                self.server.deletion = None
-                approved = self.server.plans.get("managed")
-                if set(request) == {"cancel"}:
-                    if approved:
-                        invalidate_setup(self.server, approved[1])
-                    self.server.plans.pop("managed", None)
-                    self.reply(200, {"cancelled": True})
-                    return
-                if (set(request) != {"code"} or approved is None or request["code"] != approved[0]
-                        or approved[1].get("removalMode") != "delete"):
-                    raise ValueError("Review the uninstall again before deleting data.")
-                self.check_managed_review()
-                token = secrets.token_urlsafe(32)
-                self.server.deletion = (token, approved[0], time.monotonic() + DELETE_CONFIRMATION_SECONDS)
-                self.reply(200, {"confirmation": token})
-            elif self.path in ("/api/managed/plan", "/api/docker/plan", "/api/wsl/plan", "/api/wsl-restore/plan",
-                               "/api/ssh/plan", "/api/prerequisite/plan", "/api/agent-sandbox/plan", "/api/ssh-remove/plan", "/api/legacy-gateway-migrate/plan"):
+            elif self.path in ("/api/managed/plan", "/api/docker/plan", "/api/prerequisite/plan"):
                 kind = self.path.split("/")[2]
                 if not (kind == "managed" and request.get("operation") in STORAGE_TERMINAL) and not (
                         kind == "managed" and request.get("operation") in LIFECYCLE and launcher_terminal()):
@@ -1527,11 +1604,11 @@ class Handler(BaseHTTPRequestHandler):
                 if kind == "managed":
                     if request.get("operation") in {"inspect-storage", "inspect-cloud"} and set(request) != {"operation"}:
                         raise ValueError("Inspect without selecting a change.")
-                    if request.get("operation") == COMBINED_BACKUP and (
-                            set(request) not in ({"operation"}, {"operation", "reference"})
-                            or "reference" in request and not isinstance(request["reference"], str)):
+                    if request.get("operation") in {COMBINED_BACKUP, "portable-create"} and (
+                            set(request) != {"operation", "reference"} or not isinstance(request["reference"], str)):
                         raise ValueError("Review the displayed installation. Choose a new ZIP path privately in the terminal.")
                     request = retention_request(request, self.server.popup)
+                    update_recovery_request(request, self.server.popup)
                     if request.get("operation") in ("assign-servers", "windows-startup", "system-startup") and set(request) != {"operation", "reference", "assignments"}:
                         raise ValueError("Review only changed server assignments.")
                     vendor = request.get("modelVendor")
@@ -1547,22 +1624,10 @@ class Handler(BaseHTTPRequestHandler):
                                             request.get("profile"), request.get("keys"), request.get("backup"),
                                             model=request.get("model"), generation=request.get("generation"),
                                             model_vendor=vendor, mode=request.get("removalMode"), choice=request.get("choice"),
-                                            assignments=request.get("assignments"), agent=request.get("agent"))
-                elif kind == "wsl":
-                    plan = wsl_plan(self.server.workspace.state, nonce)
-                elif kind == "wsl-restore":
-                    plan = wsl_restore_plan(self.server.workspace.state, nonce)
-                elif kind == "ssh":
-                    plan = ssh_plan(self.server.workspace.state, nonce, request.get("port", ssh_setup.PORT))
+                                            assignments=request.get("assignments"), agent=request.get("agent"),
+                                            source=request.get("source"), destination_reference=request.get("destinationReference"))
                 elif kind == "docker":
                     plan = {**docker_plan(), "nonce": nonce}
-                elif kind == "legacy-gateway-migrate":
-                    plan = legacy_gateway_plan(self.server.workspace.state, nonce,
-                                               request.get("unit"), request.get("remove", False))
-                elif kind == "ssh-remove":
-                    plan = ssh_remove_plan(request.get("package"), nonce)
-                elif kind == "agent-sandbox":
-                    plan = agent_sandbox_plan(self.server.workspace.state, request.get("name"), nonce)
                 else:
                     requested = request.get("kind")
                     if not isinstance(requested, str):
@@ -1572,11 +1637,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.plans.clear()
                 self.server.plans[kind] = (code, plan)
                 if kind == "managed":
-                    self.server.deletion = None
                     self.server.managed_deadline = review_deadline(plan)
                 self.reply(200, {"code": code, **plan})
-            elif self.path in ("/api/managed/apply", "/api/docker/apply", "/api/wsl/apply", "/api/wsl-restore/apply",
-                               "/api/ssh/apply", "/api/prerequisite/apply", "/api/agent-sandbox/apply", "/api/ssh-remove/apply", "/api/legacy-gateway-migrate/apply"):
+            elif self.path in ("/api/managed/apply", "/api/docker/apply", "/api/prerequisite/apply"):
                 kind = self.path.split("/")[2]
                 approved = self.server.plans.get(kind)
                 if approved is None or request.get("code") != approved[0]:
@@ -1584,30 +1647,17 @@ class Handler(BaseHTTPRequestHandler):
                 if kind == "managed":
                     self.check_managed_review()
                 code, plan = approved
-                deletion, self.server.deletion = self.server.deletion, None
-                if kind == "managed" and plan.get("removalMode") == "delete" and (
-                        deletion is None or deletion[1] != code or time.monotonic() >= deletion[2]
-                        or not hmac.compare_digest(deletion[0].encode(), str(request.get("confirmation", "")).encode())):
+                if kind == "managed" and plan.get("operation") in {"remove-managed", "resume-removal"} and plan.get("removalMode") != "keep":
                     self.server.plans.pop(kind)
-                    raise ValueError("The deletion confirmation expired or was already used. Review the uninstall again.")
-                if kind == "managed" and plan.get("operation") in {"cloud-provider-online", "cloud-add-openrouter"} and request.get("confirmation") != "cloud-online":
-                    raise ValueError("Review and confirm network access for Cloud sign-in.")
+                    raise ValueError("Uninstall keeps the managed data. Use Storage & Backups to review deletion separately.")
+                if kind == "managed" and plan.get("operation") in {"backup", "cloud-add-openrouter"}:
+                    self.server.plans.pop(kind)
+                    raise ValueError("This action has retired. Use the current Managed Hermes and Storage & Backups controls.")
                 if kind == "managed" and plan.get("approval", {}).get("authentication") == "disabled":
                     raise ValueError("This approval is retired. Rescan and review authenticated LM Studio access.")
-                if kind == "managed" and plan.get("operation") == "recheck" and request.get("confirmation") != "REVIEWED":
-                    raise ValueError("Confirm that exposed authorisations have been reviewed.")
-                if kind == "managed" and plan.get("operation") == "remove-profile" and request.get("confirmation") != plan["profile"]:
-                    raise ValueError("Type the exact profile name to confirm removal.")
                 if kind == "managed" and plan.get("operation") in {"restore", "migrate-storage", "migrate-image"}:
-                    confirmation = "RESTORE" if plan["operation"] == "restore" else "MIGRATE"
-                    if request.get("confirmation") != confirmation:
-                        raise ValueError("Type the exact maintenance confirmation.")
-                if kind == "managed" and plan.get("operation") == "remove-managed" and plan.get("removalMode") is None and request.get("confirmation") != "REMOVE":
-                    raise ValueError("Type REMOVE to confirm removal of the reviewed managed software.")
-                if kind == "ssh-remove" and plan["package"] and request.get("confirmation") != "openssh-server":
-                    raise ValueError("Type openssh-server exactly to confirm package removal.")
-                if kind == "agent-sandbox" and request.get("confirmation") != plan["name"]:
-                    raise ValueError("Type the profile name exactly to confirm the sandbox removal.")
+                    self.server.plans.pop(kind)
+                    raise ValueError("This maintenance operation has retired. Use Storage & Backups to review a portable restore.")
                 del self.server.plans[kind]
                 if plan.get("setup"):
                     current = setup_plan(self.server, plan["nonce"], setup_decision(self.server, inventory.managed_installation()))
@@ -1626,20 +1676,26 @@ class Handler(BaseHTTPRequestHandler):
                 record = state / f"privilege-{code}.json"
                 write_record(record, {"status": "pending", "plan": plan})
                 try:
+                    inspect = kind == "managed" and plan.get("operation") == "inspect-recovery"
+                    self.server.open_recovery_details(record, code if inspect else None)
                     process = subprocess.Popen([sys.executable, "-m", "hcm.privilege", str(state), code]
                                                if storage_terminal else lifecycle_command(state, code, terminal))
                 except OSError:
+                    self.server.open_recovery_details(None)
                     if storage_terminal:
                         raise ValueError("Could not start the storage operation in the launcher terminal. Restart HCM from Ubuntu and review again.") from None
                     raise ValueError("Could not launch xterm. Test xterm from your Ubuntu desktop terminal. "
                                      "On WSL2 check WSLg, then review a new plan.") from None
                 managed_started = kind == "managed"
-                if managed_started and plan.get("operation") == COMBINED_BACKUP and plan.get("reference") is None:
+                if managed_started and plan.get("operation") in {COMBINED_BACKUP, "portable-create"} and plan.get("retained"):
                     self.server.retained_backup_overview = (record, popup_overview(self.server))
                 else:
                     self.server.retained_backup_overview = None
                 self.server.popup = (process, record)
-                self.reply(202, {"status": "pending"})
+                display = {"terminal": "launcher" if terminal is None else "window",
+                           "family": kind, "operation": plan.get("operation")}
+                self.server.popup_display = (record, display)
+                self.reply(202, {"status": "pending", **display})
             else:
                 self.reply(404, {"error": "Unknown route. Reload the page from the current HCM launch URL."})
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:

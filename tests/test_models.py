@@ -1,5 +1,4 @@
 """Replay and interruption at the retired model boundaries."""
-import json
 from pathlib import Path
 import subprocess
 import sys
@@ -61,64 +60,19 @@ class Retirement(unittest.TestCase):
             current = dict(role="local", enabled=True, source=source, evidence={"model": "one"})
             self.assertIs(managed_service.retire_binding(current), current)
 
-    def test_user_units(self):
-        active = {models.TIMER, models.SERVICE}
-        hooks = []
-        links = {}
-        for name, contents in models.unit_files(self.state).items():
-            path = models.unit_path(self.home, name)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(contents)
-            if name in active:
-                target = "timers" if name == models.TIMER else "default"
-                links[name] = path.parent / (target + ".target.wants") / name
-                links[name].parent.mkdir()
-                links[name].symlink_to(path)
-
-        fields = dict(LoadState="loaded", MainPID="0", ControlPID="0", DropInPaths="", NeedDaemonReload="no")
-
-        def show(command):
-            name = command[-1]
-            values = dict(fields, FragmentPath=models.unit_path(self.home, name),
-                          ActiveState="active" if name in active else "inactive",
-                          UnitFileState=("static" if name not in links else
-                                         "enabled" if links[name].is_symlink() else "disabled"))
-            return "\n".join(f"{k}={v}" for k, v in values.items())
-
-        def stop(command):
-            if command[-1] != "daemon-reload":
-                self.assertEqual(command[-2], "stop")
-                hooks.append(command[-1])
-                active.remove(command[-1])
-
-        self.enterContext(patch.object(maintenance, "query", show))
-        self.enterContext(patch.object(models, "call", stop))
-        from installed_user_units import private_folder
-
-        folder = models.unit_path(self.home, models.TIMER).parent
-        folder.chmod(0o775)
-        folder.mkdir(mode=0o700, exist_ok=True)
-        with self.assertRaisesRegex(ValueError, "Cannot verify"):
-            maintenance.preview(self.home, self.state, dict(action="retire-model-units"))
-        private_folder(folder)
-        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
-        plan = maintenance.preview(self.home, self.state, dict(action="retire-model-units"))
-        for key, value in (("DropInPaths", "/tmp/unit"), ("MainPID", "456"), ("NeedDaemonReload", "yes")):
-            with patch.dict(fields, {key: value}), self.assertRaises(ValueError):
-                maintenance.retire_units(self.home, self.state, plan, [])
-        service = models.unit_path(self.home, models.SERVICE)
-        original = service.read_text()
-        service.write_text(original + "ExecStop=/bin/false\n")
-        with self.assertRaises(ValueError):
-            maintenance.retire_units(self.home, self.state, plan, [])
-        service.write_text(original)
-        marker = self.state / "model-daemon.json"
-        marker.write_text(json.dumps(dict(pid=9999)))
-        with patch("hcm.managed_inference.process_start", return_value="42"), self.assertRaises(ValueError):
-            maintenance.retire_units(self.home, self.state, plan, [])
-        self.assertFalse(hooks)
-        marker.unlink()
-        maintenance.retire_units(self.home, self.state, plan, [])
-        self.assertEqual(hooks, [models.TIMER, models.SERVICE])
-        self.assertFalse(any(link.is_symlink() for link in links.values()))
-        self.assertEqual(service.read_text(), original)
+    def test_retired_user_units_are_not_read_or_changed(self):
+        files = {}
+        for legacy in (False, True):
+            for name, contents in models.unit_files(self.state, legacy=legacy).items():
+                path = models.unit_path(self.home, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(contents)
+                files[path] = contents
+            command = {"action": "retire-model-units"}
+            with (patch.object(maintenance, "query") as query,
+                  patch.object(maintenance.confinement, "private_text") as read,
+                  self.assertRaisesRegex(ValueError, "Unknown maintenance operation")):
+                maintenance.preview(self.home, self.state, command)
+            query.assert_not_called()
+            read.assert_not_called()
+            self.assertEqual({path: path.read_text() for path in files}, files)

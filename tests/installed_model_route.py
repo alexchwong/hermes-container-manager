@@ -66,13 +66,13 @@ def binding(owner, source, port, *, token=TOKEN, start=True, token_refused=False
     prompts = []
     if source == "lmstudio":
         cli = Path(owner.pw_dir) / ".lmstudio/bin/lms"
-        prompts.append(("Reviewed SHA-256 of ~/.lmstudio/bin/lms: ", hashlib.sha256(cli.read_bytes()).hexdigest()))
+        prompts.append(("Trusted SHA-256 of ~/.lmstudio/bin/lms: ", hashlib.sha256(cli.read_bytes()).hexdigest()))
     prompts.append(("Dedicated vendor API token: ", token))
     if token_refused:
         ref, _ = role_status(owner, "server-review")
         args = command(owner, "assign-servers", ref, "--assignments", json.dumps({key: "local"}),
                        "--review-until", str(int(time.monotonic()) + 600))
-        status, text = terminal(args, [("Type approve to continue: ", "approve"), *prompts])
+        status, text = terminal(args, prompts)
         assert status == TOKEN_REFUSED_EXIT and token not in text
         assert not MODEL_ROUTE.exists() or not managed_guard.private_record(MODEL_ROUTE)["enabled"]
         return
@@ -231,7 +231,7 @@ else:
     # Launch the installed UI only for the single-selection exercise. The
     # dashboard must remain closed during the independent publication checks.
     fixture_dir = Path("/var/tmp/hcm-installed-browser")
-    with subprocess.Popen(["runuser", "-u", owner.pw_name, "--", "env", "HCM_UI=preserved", "DISPLAY=:99",
+    with subprocess.Popen(["runuser", "-u", owner.pw_name, "--", "env", "HCM_UI=manager", "DISPLAY=:99",
                            str(candidate_source() / "hermes-config-manager"), "--no-open"],
                           stdout=subprocess.PIPE, text=True) as launcher:
         try:
@@ -1011,20 +1011,23 @@ def installed_assign(owner, requested, answers=(), *, running=None, refused=Fals
         ref = assignment_reference(boundary, prior, owner.pw_uid, server_candidates(owner.pw_uid))
     args = command(owner, "assign-servers", ref, "--assignments", json.dumps(requested),
                    "--review-until", str(int(time.monotonic()) + 600))
-    def review(answer, expected, prompts=()):
-        status, output = terminal(args, [("Type approve to continue: ", answer), *prompts])
+    def review(arguments, expected, prompts=()):
+        status, output = terminal(arguments, prompts)
         assert TOKEN not in output, "Server review exposed a token."
         outcome = "verified" if status == 0 else protected_engine.assignment_failure(status) or "unknown"
         assert outcome == expected, f"Server review returned {outcome}, expected {expected}."
         return output
 
     if running:
-        output = review("cancel", "assignment-cancelled")
-        assert f"Stop {running.title()} Hermes" in output
+        stale = command(owner, "assign-servers", "0" * 64, "--assignments", json.dumps(requested),
+                        "--review-until", str(int(time.monotonic()) + 600))
+        review(stale, "assignment-stale")
         observed = managed_runtime.inspect("container", identity)["State"]
         assert observed["Running"] and observed["StartedAt"] == started
         assert managed_guard.private_record(MODEL_ROUTE) == prior
-    review("approve", "assignment-restart" if refused else "verified", answers)
+    output = review(args, "assignment-restart" if refused else "verified", answers)
+    if running and not refused:
+        assert f"Stop {running.title()} Hermes" in output
     if refused:
         assert managed_guard.private_record(MODEL_ROUTE) == prior
         assert not prior["servers"] and not prior["enabled"]
@@ -1284,7 +1287,8 @@ def ubuntu_listener_warnings(owner, identity):
     assert started == managed_runtime.inspect("container", identity)["State"]["StartedAt"]
     assert managed_guard.private_record(MODEL_ROUTE) == prior
     activate_role(owner, "cloud", endpoint="stop")
-    exercise(owner, identity, command, activate_role, role_status, managed_runtime.IMAGE, routing=True)
+    exercise(owner, identity, command, activate_role, role_status,
+             managed_guard.private_record(STATE / "owner.json")["agent"]["image"], routing=True)
     assert managed_guard.private_record(MODEL_ROUTE)["pendingServers"] == prior["pendingServers"]
     installed_assign(owner, {key: "neither"})
     print("PASS installed Ubuntu exposure and repair without stopping Cloud or changing grants", flush=True)
@@ -1419,7 +1423,7 @@ def assignment_recovery(owner, identity):
     os.chown(settings, owner.pw_uid, owner.pw_gid)
     Path(f"{receiver}-anonymous").touch()
     cli = hashlib.sha256((home / ".lmstudio/bin/lms").read_bytes()).hexdigest()
-    prompt = ("Reviewed SHA-256 of ~/.lmstudio/bin/lms: ", cli)
+    prompt = ("Trusted SHA-256 of ~/.lmstudio/bin/lms: ", cli)
     journal = STATE / "pending-policy.json"
     with subprocess.Popen(["runuser", "-u", owner.pw_name, "--", str(binary), "-c", VENDOR,
                            "127.0.0.1", str(settings), str(receiver)], stdout=subprocess.PIPE, text=True) as process:
@@ -1442,7 +1446,7 @@ def assignment_recovery(owner, identity):
                 changes = json.dumps({key: "local" if grant else "neither"})
                 args = ["/usr/bin/env", f"SUDO_UID={owner.pw_uid}", "/usr/bin/python3", "-I", "-c",
                         CUT_ASSIGNMENT, str(CODE), stage, reference, changes]
-                result, _ = terminal(args, [("Type approve to continue: ", "approve")] + ([prompt] if grant else []))
+                result, _ = terminal(args, [prompt] if grant else [])
                 assert result == 73, stage
                 if stage == "intent":
                     proof_until(lambda: not managed_runtime.inspect("container", identity)["State"]["Running"],
@@ -1455,12 +1459,12 @@ def assignment_recovery(owner, identity):
                         assert subprocess.run(retry, timeout=240).returncode == 73
                         intent = managed_guard.private_record(journal)
                         assert managed_guard.private_record(MODEL_ROUTE) == intent["closed"]
-                    subprocess.run(command(owner, "rollback", managed_guard.reference(intent)), timeout=240, check=True)
+                    subprocess.run(command(owner, "recover-transaction", "--reference", managed_guard.reference(intent)), timeout=240, check=True)
                 assert not journal.exists() and not managed_guard.private_record(MODEL_ROUTE)["servers"]
                 assert not managed_runtime.inspect("container", identity)["State"]["Running"]
                 assert not role_status(owner, "local")["actionReference"]
-                replay, transcript = terminal(args, [("Type approve to continue: ", "cancel")], seconds=30)
-                assert replay not in (0, 73) and not journal.exists() and "Type approve" not in transcript
+                replay, transcript = terminal(args, [], seconds=30)
+                assert replay not in (0, 73) and not journal.exists() and "Trusted SHA-256" not in transcript
                 print(f"PASS installed assignment interrupted at {stage}, closed and rejected replay", flush=True)
         finally:
             process.terminate()
@@ -1499,7 +1503,7 @@ def same_name_servers(owner, identity, *, prepare_relay=False):
             port, pid = map(int, process.stdout.readline().split())
             servers[server_key(owner.pw_uid, port, digest)] = (port, receiver)
         assert len(servers) == 2
-        prompt = ("Reviewed SHA-256 of ~/.lmstudio/bin/lms: ", cli)
+        prompt = ("Trusted SHA-256 of ~/.lmstudio/bin/lms: ", cli)
         installed_assign(owner, dict.fromkeys(servers, "local"), [prompt, prompt, ("Dedicated vendor API token: ", TOKEN)])
         approved = managed_guard.private_record(MODEL_ROUTE)
         assert set(approved["servers"]) == set(servers)
@@ -1625,7 +1629,8 @@ def main():
         review_paused_cloud_writer(owner, roles["cloud"])
         verify_cloud_provider_terminal(owner, roles["cloud"])
         import installed_boundary
-        installed_boundary.exercise(owner, roles["cloud"], command, activate_role, role_status, managed_runtime.IMAGE)
+        installed_boundary.exercise(owner, roles["cloud"], command, activate_role, role_status,
+                                    managed_guard.private_record(STATE / "owner.json")["agent"]["image"])
         warned_boundary_loss(owner, roles["cloud"])
         interrupt_paused_writer(owner, roles["cloud"])
     if part in ("--model-routing", "--windows-relay"):
@@ -1772,7 +1777,7 @@ def settlement_trace(ports, before, after, output):
                     enabled=bool(record["enabled"]))
 
     return dict(outcome=next((label for phrase, label in outcomes.items() if phrase in output), "unknown"),
-                prompted="Type recheck" in output, revisionChanged=before.get("revision") != after.get("revision"),
+                rechecked="Checking prior Windows use" in output, revisionChanged=before.get("revision") != after.get("revision"),
                 before=snapshot(before), after=snapshot(after))
 
 
@@ -1825,7 +1830,7 @@ def windows_servers(owner):
     before = managed_guard.private_record(MODEL_ROUTE)
     assert set(ports) <= set(before["withdrawnWindows"])
     started = time.monotonic()
-    result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code), ("Type recheck", "recheck")])
+    result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code)])
     elapsed = time.monotonic() - started
     after = managed_guard.private_record(MODEL_ROUTE)
     exited, wait = exits["windows-llama-cpp"]
@@ -1833,7 +1838,7 @@ def windows_servers(owner):
     trace.update(exit=result, terminalSeconds=round(elapsed, 3), fixtureStopSeconds=wait,
                  exitObservedToPairSeconds=round(started - exited, 3))
     print("Windows llama.cpp settlement", json.dumps(trace), flush=True)
-    assert result == 0 and "Type recheck" in output
+    assert result == 0 and "Checking prior Windows use" in output
     assert not set(ports).intersection(after.get("withdrawnWindows", []))
     assert not after["servers"] and not after["enabled"]
     from hcm import cloud_boundary
@@ -1842,8 +1847,8 @@ def windows_servers(owner):
     windows_concurrency(owner, roles["local"], serving, ports, port)
     withdraw_studio(owner)
     def recheck():
-        result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code), ("Type recheck", "recheck")])
-        assert result == 0 and "Type recheck" in output
+        result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code)])
+        assert result == 0 and "Checking prior Windows use" in output
         record = managed_guard.private_record(MODEL_ROUTE)
         assert not record["servers"] and not record["enabled"]
         return record.get("withdrawnWindows", [])
@@ -1858,7 +1863,7 @@ def windows_servers(owner):
         return str(port) in notice and "public address" in notice
     proof_until(exposed, "Missing Windows warning for the replacement listener.")
     result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code)])
-    assert result == 0 and "The Windows helper is connected" in output and "Type recheck" not in output
+    assert result == 0 and "The Windows helper is connected" in output and "Checking prior Windows use" not in output
     assert "Stop both environments and pair again" in output and port in managed_guard.private_record(MODEL_ROUTE)["withdrawnWindows"]
     activate_role(owner, "cloud", endpoint="stop")
     assert port not in recheck()
@@ -1986,13 +1991,11 @@ def qualify_native(owner, source):
     proof_until(lambda: len(current()) == 1, "Expected one confirmed native listener.", 60)
     key, = current()
     qualify_startup(owner, source, key, port, mode)
-    answers = [("Type disable to approve the account change: ", "disable")] if enabled else []
     try:
         for role in ("local", "cloud", "local"):
             # The first move is direct. The return move follows an explicit withdrawal.
             before = current()[key]
-            installed_assign(owner, {key: role}, answers)
-            answers = []
+            installed_assign(owner, {key: role})
             pending = managed_guard.private_record(MODEL_ROUTE)
             assert key in pending["pendingServers"] and key not in pending["servers"]
             print("RESTART", flush=True)
@@ -2055,7 +2058,7 @@ def real_studio(owner, source, model, token, *, pid=None):
     answers = []
     if source == "lmstudio":
         cli = Path(owner.pw_dir) / ".lmstudio/bin/lms"
-        answers.append(("Reviewed SHA-256 of ~/.lmstudio/bin/lms: ", hashlib.sha256(cli.read_bytes()).hexdigest()))
+        answers.append(("Trusted SHA-256 of ~/.lmstudio/bin/lms: ", hashlib.sha256(cli.read_bytes()).hexdigest()))
     if token:
         answers.append(("Dedicated vendor API token: ", token))
     installed_assign(owner, {key: "local"}, answers)

@@ -22,11 +22,6 @@ from hcm.publication import descriptor, mount_identity
 from hcm.store_files import StoreFiles, DIRECTORY, FileRequestError, directory_identity as store_directory_identity
 
 
-IMAGE = "docker.io/nousresearch/hermes-agent@sha256:31757ca295c4f050a47c2712bf9f2dcb5bc5d0ce3478c9709aa730d81388638b"
-PLATFORM_MANIFESTS = {
-    "x86_64": "sha256:0da3703087b4e8d8382b02259be16d0741dcadd8427fb0cfa7c85370a9fb0a80",
-    "aarch64": "sha256:2fd6159789d0fcd8c237b011f5c3e13dcc706b3b38ed59ee93015d40002147ba",
-}
 DOCKER = "/usr/bin/docker"
 ENGINE_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/var/lib/hermes-config-manager", "LC_ALL": "C"}
 AGENT = (10000, 10000)
@@ -60,8 +55,7 @@ COPIER_COMMAND = [
 ]
 GATEWAY = "/opt/hermes/.venv/bin/hermes"
 GATEWAY_PORT = 9120
-LEGACY_GATEWAY_ARGS = ["gateway", "run"]
-GATEWAY_ARGS = [*LEGACY_GATEWAY_ARGS, "--listen", f"127.0.0.1:{GATEWAY_PORT}"]
+GATEWAY_ARGS = ["gateway", "run", "--listen", f"127.0.0.1:{GATEWAY_PORT}"]
 GATEWAY_TOKEN_FILE = "hcm-gateway-token"
 GATEWAY_TOKEN_ENV = f"HERMES_DASHBOARD_SESSION_TOKEN=file:/etc/hermes/{GATEWAY_TOKEN_FILE}"
 POLICY = Path("/var/lib/hermes-config-manager/policy")
@@ -115,16 +109,9 @@ class RetainedFolderRefused(RuntimeRefused):
     """A preserved profile folder requires review before it can be adopted."""
 
 
-def platform_image():
-    digest = PLATFORM_MANIFESTS.get(os.uname().machine)
-    if digest is None:
-        raise RuntimeRefused("No compatible platform manifest is approved for this architecture. Check uname -m and choose an HCM release supporting that architecture.")
-    return IMAGE.split("@", 1)[0] + "@" + digest
-
-
-def role_environment(role, *, native=True):
+def role_environment(role):
     store = {"cloud": "/library/files", "local": "/safe/files"}[role]
-    return ["HOME=/opt/data", "HERMES_WRITE_SAFE_ROOT=/opt/data:" + store] + ([GATEWAY_TOKEN_ENV] if native else [])
+    return ["HOME=/opt/data", "HERMES_WRITE_SAFE_ROOT=/opt/data:" + store, GATEWAY_TOKEN_ENV]
 
 
 def run_engine(*arguments, timeout=30, payload=None, show_pull_output=False):
@@ -145,16 +132,15 @@ def run_engine(*arguments, timeout=30, payload=None, show_pull_output=False):
 
 def portable_header(header):
     """The two-home format and the portable format have independent version numbers."""
+    from hcm.backup_envelope import FORMAT
+
     if (not isinstance(header, dict) or header.get("kind") != "hcm-portable"
-            or type(header.get("format")) is not int or header["format"] not in (1, 2, 3)
+            or type(header.get("format")) is not int or header["format"] != FORMAT
             or type(header.get("layout")) is not int or header["layout"] != 1):
         raise ValueError("This portable format, layout and Hermes version have not been verified together.")
     runtime = header.get("runtime")
-    if header["format"] == 3:
-        if not isinstance(runtime, str) or not IMAGE_REFERENCE.fullmatch(runtime):
-            raise ValueError("The portable backup names an unsupported source image.")
-    elif runtime != "docker.io/nousresearch/hermes-agent@sha256:31757ca295c4f050a47c2712bf9f2dcb5bc5d0ce3478c9709aa730d81388638b":
-        raise ValueError("This historical portable format requires its original layout marker.")
+    if not isinstance(runtime, str) or not IMAGE_REFERENCE.fullmatch(runtime):
+        raise ValueError("The portable backup names an unsupported source image.")
 
 
 # Runs only inside the fixed image with synthetic roots. No user configuration or code is mounted.
@@ -177,7 +163,7 @@ print(json.dumps([private(relative) for relative in json.load(sys.stdin)]))
 """
 
 
-def private_path_batch(paths, *, image=IMAGE):
+def private_path_batch(paths, *, image):
     """Evaluate relative names, one batch per verified root. A false result is not export approval."""
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 512
             or any(not isinstance(path, str) or "\\" in path or "\x00" in path
@@ -596,12 +582,14 @@ class ManagedDocker:
 
     @property
     def image_reference(self):
-        return self.identity["image"] if self.identity is not None else IMAGE
+        if self.identity is None:
+            protected_engine.refuse("installation-format")
+        return self.identity["image"]
 
     def verify_runtime_image(self, images=None):
         image = self.resolve_image(self.image_reference, images)
         rootfs = image.get("RootFS")
-        if self.identity is not None and (image.get("Id") not in agent_release.image_ids(self.identity)
+        if (image.get("Id") not in agent_release.image_ids(self.identity)
                 or image.get("Os") != "linux" or image.get("Architecture") != self.identity["platform"].split("/")[1]
                 or not isinstance(rootfs, dict) or not isinstance(rootfs.get("Layers"), list)
                 or not rootfs["Layers"]):
@@ -682,18 +670,6 @@ class ManagedDocker:
     def image(self):
         return self.verify_runtime_image()["Id"]
 
-    def compatible_platform_image(self, current, images=None):
-        original = self.resolve_image(IMAGE, images)
-        platform = self.resolve_image(platform_image(), images)
-        fields = ("Os", "Architecture", "Variant", "Config", "RootFS")
-        layers = original.get("RootFS") or {}
-        if (original["Id"] != current
-                or original.get("Os") != "linux" or not original.get("Architecture")
-                or not isinstance(original.get("Config"), dict) or not layers.get("Layers")
-                or any(original.get(key) != platform.get(key) for key in fields)):
-            raise ResourceConflict("The platform manifest does not match the indexed image contents. Do not run this image. Rescan Agents and prepare the approved image again.")
-        return platform["Id"]
-
     def volume(self, root, role):
         name = VOLUMES[role]
         volume = inspect("volume", name)
@@ -757,12 +733,11 @@ class ManagedDocker:
         if not named or state["Running"] or state.get("Paused") or (config.get("Labels") or {}).get(LABEL) != self.installation:
             return False
         role = named[1]
-        platform = self.identity is None and config.get("Image", "").removeprefix("docker.io/") == platform_image().removeprefix("docker.io/")
         mounts = {(entry.get("Type"), entry.get("Name") or entry.get("Source"), entry.get("Destination"), entry.get("RW"))
                   for entry in container["Mounts"]}
         expected = {("volume", VOLUMES[key], target, write) for key, (target, write) in ROLES[role]["volumes"].items()}
         expected.add(("bind", str(POLICY / role), "/etc/hermes", False))
-        return (container["Image"] == image or platform) and mounts == expected
+        return container["Image"] == image and mounts == expected
 
     def folder_candidates(self, records):
         """Do not promote ordinary agent-owned folders to assignments at uninstall."""
@@ -802,23 +777,20 @@ class ManagedDocker:
         config = container.get("Config", {})
         selected = container.get("Image")
         if selected != image:
-            if (self.identity is not None or config.get("Image", "").removeprefix("docker.io/") != platform_image().removeprefix("docker.io/")
-                    or selected != self.compatible_platform_image(image, images)):
-                raise ResourceConflict("The selected runtime image differs from the reviewed image contents. Do not run this image. Rescan Agents and prepare the approved image again.")
+            raise ResourceConflict("The selected runtime image differs from the reviewed image contents. Rescan Managed Hermes to verify the registered Agent release.")
         mounts = {(entry.get("Type"), entry.get("Name") or entry.get("Source"), entry.get("Destination"), entry.get("RW")) for entry in container.get("Mounts", [])}
         expected = {("volume", VOLUMES[key], target, write) for key, (target, write) in policy["volumes"].items()}
         expected.add(("bind", str(POLICY / role), "/etc/hermes", False))
         networks = container.get("NetworkSettings", {}).get("Networks") or {}
         cloud_id = self.network() if role == "cloud" else None
         inherited = inspect("image", selected)["Config"].get("Env") or []
-        native = config.get("Cmd") == GATEWAY_ARGS
-        overrides = role_environment(role, native=native)
+        overrides = role_environment(role)
         names = tuple(value.split("=", 1)[0] + "=" for value in overrides)
         expected_env = [entry for entry in inherited if not entry.startswith(names)]
         if sorted(config.get("Env") or []) != sorted(expected_env + overrides):
             raise ResourceConflict("The selected runtime inherited unapproved settings or store rights. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
         if (config.get("Labels", {}).get(LABEL) != self.installation
-                or config.get("User") != f"{AGENT[0]}:{AGENT[1]}" or config.get("Cmd") not in (GATEWAY_ARGS, LEGACY_GATEWAY_ARGS)
+                or config.get("User") != f"{AGENT[0]}:{AGENT[1]}" or config.get("Cmd") != GATEWAY_ARGS
                 or config.get("Entrypoint") != [GATEWAY] or not host.get("Init") or host.get("GroupAdd")
                 or host.get("NetworkMode") != policy["network"] or set(networks) != {policy["network"]}
                 or (cloud_id and networks[policy["network"]].get("NetworkID") not in {"", cloud_id})
@@ -832,14 +804,13 @@ class ManagedDocker:
                 or host.get("RestartPolicy", {}).get("Name") not in {"", "no"}):
             raise ResourceConflict("The selected Hermes runtime does not match its approved boundary. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
         expected_tmp = {"/run": "rw,noexec,nosuid,nodev", "/tmp": "rw,noexec,nosuid,nodev"}
-        # Cloud containers made before CLOUD_DNS keep their inherited resolver until replaced.
-        if (host.get("Dns") or []) not in ([[], list(CLOUD_DNS)] if role == "cloud" else [[]]):
+        if (host.get("Dns") or []) != (list(CLOUD_DNS) if role == "cloud" else []):
             raise ResourceConflict("The selected Hermes runtime's name lookup servers changed. Keep the environment stopped. Review its settings against the approved installation in Agents before recovery.")
         if host.get("Tmpfs") != expected_tmp or host.get("Sysctls") != {"net.ipv4.ip_unprivileged_port_start": "1024"}:
             raise ResourceConflict("The selected Hermes runtime's temporary mounts or socket policy changed. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
         return container
 
-    def create_role(self, role, image=None, transaction=None):
+    def create_role(self, role, transaction=None):
         policy = ROLES[role]
         arguments = [
             "create", "--name", policy["name"], "--pull", "never", "--label", self.label(), "--restart", "no",
@@ -859,9 +830,9 @@ class ManagedDocker:
             arguments.extend(("--mount", mount if write else mount + ",readonly"))
         if transaction:
             arguments.extend(("--label", "io.hermes-config-manager.migration=" + transaction))
-        run_engine(*arguments, image or self.image_reference, *GATEWAY_ARGS)
+        run_engine(*arguments, self.image_reference, *GATEWAY_ARGS)
 
-    def prepare(self, *, retained=False, created=None, remember=None, reuse=False, all_new=False):
+    def prepare(self, *, retained=False, created=None, remember=None, reuse=False, all_new=False, prepared_area=None):
         """Create missing resources. After an uninstall, accept only recorded new volumes."""
         root = verify_daemon(self.owner)
         image = self.image()
@@ -905,6 +876,8 @@ class ManagedDocker:
                     found = os.fstat(copy)
                     if (found.st_uid, found.st_gid, stat.S_IMODE(found.st_mode)) != (*AGENT, 0o755):
                         raise RuntimeRefused("The publication directory changed its owner or permissions. Keep the environment stopped. Review mounts and permissions against the approved installation in Agents before recovery.")
+            if prepared_area is not None:
+                prepared_area(key, volume)
         print("Preparing and checking the managed network.", flush=True)
         networks = set(run_engine("network", "ls", "--format", "{{.Name}}").decode().splitlines())
         if CLOUD_NETWORK not in networks:
@@ -1187,7 +1160,7 @@ print(json.dumps(result))
 """
 
 
-def choice_review(home, *, image=IMAGE):
+def choice_review(home, *, image):
     data = run_engine("run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL",
                       "--security-opt", "no-new-privileges", "--user", f"{AGENT[0]}:{AGENT[1]}",
                       "--tmpfs", "/tmp:rw,nosuid,nodev,noexec",

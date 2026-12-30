@@ -65,7 +65,7 @@ class InstalledProgress(unittest.TestCase):
                 if step.get("message") != previous:
                     previous = step["message"]
                     print(previous, flush=True)
-                staged = next(state.glob("desktop-packages/stage-*/Hermes.AppImage"), None)
+                staged = next((state / desktop_client.DESKTOP_PACKAGES).glob("stage-*/Hermes.AppImage"), None)
                 if interrupt and staged and staged.stat().st_size >= 1048576:
                     self.assertEqual(step.get("bytesTotal"), release["size"])
                     os.kill(process.pid, signal.SIGINT)
@@ -75,7 +75,7 @@ class InstalledProgress(unittest.TestCase):
             if interrupt:
                 self.assertEqual(process.exitcode, 130)
                 self.assertIsNone(desktop_client.installed_version(state))
-                self.assertFalse(list(state.glob("desktop-packages/stage-*")))
+                self.assertFalse(list((state / desktop_client.DESKTOP_PACKAGES).glob("stage-*")))
                 print("PASS interrupted real Desktop download before publication", flush=True)
             else:
                 self.assertEqual(process.exitcode, 0)

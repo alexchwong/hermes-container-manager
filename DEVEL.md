@@ -16,7 +16,7 @@ Build a local candidate with `python3 tools/build-zip.py /tmp/hermes-config-mana
 
 Linux Hermes Desktop discovery, CI staging and installation must use the official Nous Research stable feed without GitHub API requests or credentials. Validate the vendor origin, version, architecture, filename, size and SHA-512. Recheck the reviewed release before installation. Enforce these rules with offline tests.
 
-Fresh Managed Hermes setup binds the verified Agent release receipt and host-platform manifest to the reviewed plan. Verify local evidence before pulling. Recheck the reviewed release before any fresh pull. The classic store can report the reviewed config digest as its ID. The containerd store can report the exact reviewed child manifest linked to that config. Check the repository, platform and layer evidence in both cases. Load the protected target for reinstall and recovery without latest-release discovery. The legacy pin remains available for verified installations without a receipt. Do not use equivalent-image migration for a version change.
+Fresh Managed Hermes setup binds the verified Agent release receipt and host-platform manifest to the reviewed plan. Verify local evidence before pulling. Recheck the reviewed release before any fresh pull. The classic store can report the reviewed config digest as its ID. The containerd store can report the exact reviewed child manifest linked to that config. Check the repository, platform and layer evidence in both cases. Use the recorded target offline for reinstall and recovery. Require version 1.0.0 or later for the managed Agent and Desktop. Refuse an older owner or clean-restore record before using its installation or data. [ADP-C2, ADP-C3]
 
 A pull request from `devel` to `main` builds the installable candidate and uploads its SHA-256 with the ZIP. The job uses the short offline suite and checks the extracted launcher. Use disposable infrastructure for vendor installation tests. Record unavailable vendor paths separately from the fixtures that exercise their security properties.
 
@@ -27,7 +27,7 @@ See the [isolation matrix](docs/owner-validation.md#isolated-cloud-and-local-her
 
 ## Managed evidence and changes
 
-The default and preserved pages use the same protected review path. Dispatch binds the installation fingerprint, role and profile identities. The service rechecks the policy digest, quiesces both roles, snapshots and journals the selected write, then verifies the allowed file delta. Private snapshot summaries use the archived policy hash. Portable restore and removal start with empty lists.
+Routine actions use one click. Destructive actions open a warning and require a second click. Bind the state shown to the exact approved action, and verify it again before changing anything. Dispatch binds the installation, role, profile identities and both environment runs. The service checks the policy, quiesces both roles, records the change and verifies the allowed file delta. Portable restore and removal start with empty dispatch lists. [ADP-R1, ADP-R2, ADP-C3]
 
 Status inspects protected profile bindings, Imports and copy generations through directory descriptors. Copy freshness is separate from directory evidence. Only a byte match against the compiled current hint exposes its value. The report projects fixed descriptions and bounded fields from the existing private operation records and a separate current status read. No activity database or automatic retry is needed.
 

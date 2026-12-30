@@ -50,18 +50,10 @@ def exercise_workspace(address, home):
             return response.status, json.loads(response.read())
 
     path = home / "workspace"
-    status, plan = request("/api/workspace/plan", {"path": str(path)})
-    if status != 200 or path.exists():
-        raise AssertionError("Workspace preview changed state or was unavailable.")
-    approved = {key: plan[key] for key in ("id", "code")}
-    if request("/api/workspace/apply", {**approved, "code": "wrong"})[0] != 409 or path.exists():
-        raise AssertionError("Workspace changed before confirmation.")
-    if request("/api/workspace/apply", approved)[0] != 200:
-        raise AssertionError("Confirmed workspace creation failed.")
-    if {child.name for child in path.iterdir()} != {"local-agents", "cloud-agents"}:
-        raise AssertionError("The app did not create the expected workspace folders.")
-    if request("/api/workspace/apply", approved)[0] != 409:
-        raise AssertionError("A used workspace plan could be replayed.")
+    for step in ("plan", "apply"):
+        status, _ = request("/api/workspace/" + step, {"path": str(path)})
+        if status != 410 or path.exists():
+            raise AssertionError("The retired workspace endpoint changed the owner's files.")
     status, report = request("/api/report")
     if status != 200 or report.get("platform") != "Native Ubuntu" or not isinstance(report.get("operations"), list):
         raise AssertionError("The app did not provide its diagnostic report.")

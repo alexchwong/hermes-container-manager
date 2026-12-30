@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -110,20 +111,25 @@ class LocalSessionTest(unittest.TestCase):
         version = self.enterContext(patch("hcm.managed_service.service_version", return_value="different"))
         desktop = self.enterContext(patch.object(desk, "installed_package_evidence",
                                    return_value={"version": "1.0.0", "status": "installed"}))
-        installed = self.enterContext(patch.object(server, "workflow_status", return_value={"reference": "a"*64}))
-        self.enterContext(patch("hcm.versions.official_hermes_release", return_value=({}, "1.2.3")))
+        installed = self.enterContext(patch.object(server, "workflow_status", return_value={
+            "reference": "a" * 64, "serviceUpdateReference": "b" * 64}))
+        self.enterContext(patch("hcm.agent_release.discover", return_value=reviewed_agent()))
         release = self.enterContext(patch("hcm.versions.linux_desktop_release", side_effect=AssertionError("Desktop is separate")))
         status, plan = request("plan", {"operation": "upgrade"})
         self.assertEqual(status, 200, plan)
         self.assertEqual([step["kind"] for step in plan["steps"]], ["managed"])
+        self.assertEqual(plan["steps"][0]["reference"], "b" * 64)
         code = {"code": plan["code"]}
         self.assertEqual(request("cancel", code)[0], 200)
         self.assertEqual(request("apply", code)[0], 409)
         _, plan = request("plan", {"operation": "upgrade"})
-        installed.return_value = {"reference": "b"*64}
+        installed.return_value = {"reference": "a" * 64, "serviceUpdateReference": "c" * 64}
         with patch.object(server.subprocess, "Popen") as process:
             self.assertEqual(request("apply", {"code": plan["code"]})[0], 202)
-            self.server.vendor_job[0].join(5)
+            started = time.monotonic()
+            worker = self.server.vendor_job[0]
+            worker.join(5)
+            self.assertFalse(worker.is_alive(), f"Grouped upgrade review exceeded 5 seconds ({time.monotonic() - started:.2f} seconds elapsed)")
             self.assertEqual(self.request("/api/workflow/result", **self.auth())[1]["status"], "interrupted")
             process.assert_not_called()
         version.return_value = "current"
@@ -153,7 +159,7 @@ class LocalSessionTest(unittest.TestCase):
 
     def test_desktop_receipt_recovery_requires_review_and_preserves_bytes(self):
         state = self.server.workspace.state
-        directory = state / "desktop-packages"
+        directory = state / desk.DESKTOP_PACKAGES
         directory.mkdir(mode=0o700)
         receipt = directory / "current.json"
         receipt.touch(mode=0o600)
@@ -167,11 +173,11 @@ class LocalSessionTest(unittest.TestCase):
                 status, stale = self.request("/api/desktop/plan", "POST", {"operation": "recover"}, **self.auth())
                 self.assertEqual(status, 200)
                 receipt.write_bytes(b"changed")
+                previous = self.server.vendor_job
                 status, _ = self.request("/api/desktop/apply", "POST", {"code": stale["code"]}, **self.auth())
-                self.assertEqual(status, 202)
-                self.server.vendor_job[0].join(2)
+                self.assertEqual(status, 409)
                 self.assertEqual(receipt.read_bytes(), b"changed")
-                self.assertEqual(json.loads(self.server.vendor_job[1].read_text())["status"], "failed")
+                self.assertEqual(self.server.vendor_job, previous)
                 receipt.write_bytes(bad)
                 status, valid = self.request("/api/desktop/plan", "POST", {"operation": "recover"}, **self.auth())
                 self.assertEqual(status, 200)
@@ -196,7 +202,7 @@ class LocalSessionTest(unittest.TestCase):
 
     def test_desktop_review_reports_only_exact_verified_cache_hits(self):
         state = self.server.workspace.state
-        directory = state / "desktop-packages"
+        directory = state / desk.DESKTOP_PACKAGES
         directory.mkdir(mode=0o700)
         release = self.release("1.2.0", b"match")
         package = directory / desk.package_name(release)
@@ -220,7 +226,7 @@ class LocalSessionTest(unittest.TestCase):
 
     def test_desktop_cleanup_refuses_replaced_entries_and_consumes_review(self):
         state = self.server.workspace.state
-        directory = state / "desktop-packages"
+        directory = state / desk.DESKTOP_PACKAGES
         directory.mkdir(mode=0o700)
         for body in (b"kept", b"removed"):
             path = directory / (hashlib.sha512(body).hexdigest() + ".AppImage")
@@ -230,18 +236,19 @@ class LocalSessionTest(unittest.TestCase):
                          for body in (b"kept", b"removed")]
         untouched = directory / "notes.txt"
         untouched.write_text("owner file")
-        status, plan = self.request("/api/desktop/cleanup/plan", "POST", {}, **self.auth())
+        reference = desk.desktop_cache_status(state)["reference"]
+        status, plan = self.request("/api/desktop/cleanup/plan", "POST", {"reference": reference}, **self.auth())
         self.assertEqual(status, 200)
-        self.assertEqual(len(plan["entries"]), 2)
+        self.assertEqual((plan["count"], plan["bytes"]), (2, len(b"keptremoved")))
         changed = directory / "replacement"
         changed.write_bytes(b"other")
         changed.chmod(0o500)
         changed.replace(kept)
         plan_code = {"code": plan["code"]}
         status, result = self.request("/api/desktop/cleanup/apply", "POST", plan_code, **self.auth())
-        self.assertEqual(status, 200)
-        self.assertEqual(result, {"removed": [removed.name], "kept": [kept.name]})
-        self.assertFalse(removed.exists())
+        self.assertEqual(status, 409)
+        self.assertIn("changed", result["error"])
+        self.assertTrue(removed.exists())
         self.assertEqual(kept.read_bytes(), b"other")
         self.assertEqual(untouched.read_text(), "owner file")
         self.assertEqual(self.request("/api/desktop/cleanup/apply", "POST", plan_code, **self.auth())[0], 409)
@@ -348,7 +355,7 @@ class LocalSessionTest(unittest.TestCase):
 
     def test_desktop_overview_evidence(self):
         state = self.server.workspace.state
-        directory = state / "desktop-packages"
+        directory = state / desk.DESKTOP_PACKAGES
         directory.mkdir(mode=0o700)
         receipt = directory / "current.json"
         meta = self.release("1.9.0", b"old")
@@ -405,7 +412,7 @@ class LocalSessionTest(unittest.TestCase):
         old, new, changed = (
             self.release(v, bs) for v, bs in [("1.9.0", b"old"), ("1.10.0", b"new"), ("1.11.0", b"newer")]
         )
-        directory = state / "desktop-packages"
+        directory = state / desk.DESKTOP_PACKAGES
         directory.mkdir(mode=0o700)
         receipt = directory / "current.json"
         (directory / desk.package_name(old)).write_bytes(b"old")
@@ -444,12 +451,13 @@ class LocalSessionTest(unittest.TestCase):
         original = {"status": "installed", "version": "1.9.0", "path": "/fixture/old.AppImage"}
         changed = {"status": "installed", "version": "1.11.0", "path": "/fixture/new.AppImage"}
         release = self.release("1.10.0", b"test fixture")
-        with (patch("hcm.desktop_client.installed_package_evidence", side_effect=[original, changed]),
+        with (patch("hcm.desktop_client.installed_package_evidence", return_value=original) as installed,
               patch("hcm.server.versions.linux_desktop_release", return_value=release),
               patch("hcm.desktop_client.install_package") as install):
             status, plan = self.request("/api/desktop/plan", "POST", {"operation": "update"}, **self.auth())
             self.assertEqual(status, 200)
             self.assertEqual(plan["comparison"], "Newer version available")
+            installed.return_value = changed
             status, result = self.request("/api/desktop/apply", "POST", {"code": plan["code"]}, **self.auth())
             self.assertEqual(status, 409)
             self.assertIn("changed after review", result["error"])
@@ -504,12 +512,13 @@ class LocalSessionTest(unittest.TestCase):
             self.assertEqual(status, 410)
         self.assertFalse(workspace.exists())
 
-    def test_changed_state_symlink_and_parallel_confirmation(self):
+    def test_retired_workspace_request_preserves_a_symlink_and_respects_the_lock(self):
         path = self.home / "work"
         path.mkdir()
-        (path / "local-agents").symlink_to(self.home, target_is_directory=True)
-        with self.assertRaises(ValueError):
-            self.server.workspace.preview(str(path))
+        link = path / "local-agents"
+        link.symlink_to(self.home, target_is_directory=True)
+        self.assertEqual(self.request("/api/workspace/plan", "POST", {"path": str(path)}, **self.auth())[0], 410)
+        self.assertEqual(link.readlink(), self.home)
         with self.server.lock:
             self.assertEqual(self.request("/api/workspace/plan", "POST", {}, **self.auth())[0], 409)
 
@@ -521,7 +530,7 @@ class LocalSessionTest(unittest.TestCase):
         self.assertEqual(status, 410)
         self.assertEqual(path.stat().st_mode & 0o777, 0o755)
 
-    def test_backup_preview_cancel_and_apply_through_loopback(self):
+    def test_retired_maintenance_backup_removal_preserves_files(self):
         state = self.server.workspace.state
         directory = state / ("service-" + "a" * 64 + "-backup")
         directory.mkdir(mode=0o700)
@@ -534,18 +543,17 @@ class LocalSessionTest(unittest.TestCase):
         status, inventory = self.request("/api/maintenance", **self.auth())
         self.assertEqual(status, 200)
         self.assertNotIn("synthetic-private-value", json.dumps(inventory))
-        _, plan = self.request("/api/maintenance/plan", "POST",
-                               {"action": "backups", "ids": [inventory["backups"][0]["id"]]}, **self.auth())
+        status, reply = self.request("/api/maintenance/plan", "POST",
+                                     {"action": "backups", "ids": [inventory["backups"][0]["id"]]}, **self.auth())
+        self.assertEqual(status, 409)
+        self.assertIn("Storage & Backups", reply["error"])
         self.assertTrue(backup.exists())
-        self.assertEqual(self.request("/api/maintenance/apply", "POST", {"code": "wrong"}, **self.auth())[0], 409)
-        self.assertTrue(backup.exists())
-        self.assertEqual(self.request("/api/maintenance/apply", "POST", {"code": plan["code"]}, **self.auth())[0], 409)
-        self.assertTrue(backup.exists())
-        approval = {"code": plan["code"], "confirmation": "REMOVE BACKUPS"}
-        self.assertEqual(self.request("/api/maintenance/apply", "POST", approval, **self.auth())[0], 202)
-        self.server.vendor_job[0].join(timeout=3)
-        self.assertEqual(self.request("/api/maintenance/result", **self.auth())[1]["status"], "verified")
-        self.assertFalse(backup.exists())
+
+    def test_retired_model_automation_has_no_maintenance_plan(self):
+        status, result = self.request("/api/maintenance/plan", "POST", {"action": "retire-model-units"}, **self.auth())
+        self.assertEqual(status, 409)
+        self.assertIn("Unknown maintenance operation", result["error"])
+        self.assertNotIn("maintenance", self.server.plans)
 
     def test_install_progress_and_worker_exit(self):
         from hcm.privilege import transfer_progress
@@ -748,37 +756,20 @@ class LocalSessionTest(unittest.TestCase):
             self.assertIs(self.server.popup[0], launch.return_value)
             self.assertNotIn("managed", self.server.plans)
 
-    def test_deletion_needs_a_fresh_single_use_confirmation_for_the_same_plan(self):
+    def test_uninstall_only_plans_keep_data_and_consumes_the_review(self):
         def post(route, **body):
             return self.request("/api/managed/" + route, "POST", body, **self.auth())
 
         body = {"operation": "remove-managed", "reference": "a" * 64}
         with (patch("hcm.server.shutil.which", return_value="/usr/bin/xterm"),
               patch("hcm.server.subprocess.Popen") as popup):
-            popup.return_value.poll.return_value = 0
-            self.assertEqual(post("plan", **body, removalMode="other")[0], 409)
-            backup = post("plan", **body, removalMode="backup")[1]
-            self.assertEqual(post("confirm-delete", code=backup["code"])[0], 409)
-            plan = post("plan", **body, removalMode="delete")[1]
-            for confirmation in (None, "", "DELETE", "x" * 43):
-                self.assertEqual(post("apply", code=plan["code"], confirmation=confirmation)[0], 409)
-                plan = post("plan", **body, removalMode="delete")[1]
-            token = post("confirm-delete", code=plan["code"])[1]["confirmation"]
-            changed = post("plan", **body, removalMode="delete")[1]
-            self.assertEqual(post("apply", code=changed["code"], confirmation=token)[0], 409)
-            plan = post("plan", **body, removalMode="delete")[1]
-            token = post("confirm-delete", code=plan["code"])[1]["confirmation"]
-            post("confirm-delete", cancel=True)
-            self.assertEqual(post("apply", code=plan["code"], confirmation=token)[0], 409)
-            plan = post("plan", **body, removalMode="delete")[1]
-            token = post("confirm-delete", code=plan["code"])[1]["confirmation"]
-            with patch("hcm.server.time.monotonic", return_value=1e12):
-                self.assertEqual(post("apply", code=plan["code"], confirmation=token)[0], 409)
+            for mode in (None, "delete", "backup", "other"):
+                self.assertEqual(post("plan", **body, removalMode=mode)[0], 409)
             popup.assert_not_called()
-            plan = post("plan", **body, removalMode="delete")[1]
-            token = post("confirm-delete", code=plan["code"])[1]["confirmation"]
-            self.assertEqual(post("apply", code=plan["code"], confirmation=token)[0], 202)
-            self.assertEqual(post("apply", code=plan["code"], confirmation=token)[0], 409)
+            status, review = post("plan", **body, removalMode="keep")
+            self.assertEqual(status, 200)
+            self.assertEqual(post("apply", code=review["code"])[0], 202)
+            self.assertEqual(post("apply", code=review["code"])[0], 409)
             popup.assert_called_once()
 
     def test_second_launch_reuses_the_live_session_and_stores_no_address(self):
@@ -943,6 +934,25 @@ class LocalSessionTest(unittest.TestCase):
             self.assertEqual(post("apply", {"code": latest["code"]})[0], 409)
             terminal.assert_called_once()
 
+    def test_recovery_result_displays_names_without_persisting_them(self):
+        from hcm import privilege
+
+        code = "a" * 64
+        record = self.server.workspace.state / f"privilege-{code}.json"
+        self.server.open_recovery_details(record, code)
+        recovery = {"state": "maintenance", "restoreIssues": [
+            {"area": "safe", "kind": "missing", "file": "private-test-name", "missing": 1}]}
+        privilege.send_recovery_names(recovery, code)
+        privilege.write_record(record, {"status": "verified", "recovery": recovery})
+        self.server.popup = (SimpleNamespace(poll=lambda: 0), record)
+        status, result = self.request("/api/managed/result", **self.auth())
+        self.assertEqual(status, 200)
+        self.assertEqual(result["recovery"]["restoreIssues"][0]["file"], "private-test-name")
+        self.assertNotIn("private-test-name", record.read_text())
+        self.server.open_recovery_details(None)
+        _, result = self.request("/api/managed/result", **self.auth())
+        self.assertNotIn("file", result["recovery"]["restoreIssues"][0])
+
     def test_combined_backup_shapes_and_single_use(self):
         import io
         from contextlib import nullcontext
@@ -985,9 +995,10 @@ class LocalSessionTest(unittest.TestCase):
                                          "recovery": {"state": "legacy-removed", "mode": "keep"}})
             self.server.popup = (SimpleNamespace(poll=lambda: 0), previous)
             with patch("hcm.managed_service.UNIT_PATH", self.server.workspace.state / "missing.service"):
-                code, plan = post("plan", operation)
+                code, plan = post("plan", dict(operation, reference=reference))
                 self.assertEqual(code, 200, plan)
                 self.assertEqual(plan["stopImpact"], [])
+                self.assertTrue(plan["retained"])
                 self.assertEqual(post("apply", {"code": plan["code"]})[0], 202)
                 self.assertEqual(post("apply", {"code": plan["code"]})[0], 409)
             start.assert_called_once()
@@ -1019,12 +1030,16 @@ class LocalSessionTest(unittest.TestCase):
     def test_storage_never_uses_xterm(self):
         with (patch("hcm.server.sudo_terminal") as xterm,
               patch("hcm.server.subprocess.Popen") as process,
-              patch("hcm.server.launcher_terminal", return_value=False) as tty):
+              patch("hcm.server.launcher_terminal", return_value=False) as tty,
+              patch("hcm.privilege.retained_status", return_value="retained"),
+              patch("hcm.managed_service.UNIT_PATH", self.server.workspace.state / "missing.service"),
+              patch("hcm.inventory.managed_installation", return_value="Missing")):
             self.addCleanup(setattr, self.server, "popup", None)
-            for op in ("inspect-storage", "portable-create", "delete-retained"):
+            for op in ("inspect-storage", "portable-create"):
                 with self.subTest(operation=op):
                     tty.return_value = False
-                    status, plan = self.request("/api/managed/plan", "POST", {"operation": op}, **self.auth())
+                    request = {"operation": op, **({"reference": "a" * 64} if op == "portable-create" else {})}
+                    status, plan = self.request("/api/managed/plan", "POST", request, **self.auth())
                     self.assertEqual(status, 200, plan)
                     status, error = self.request("/api/managed/apply", "POST", {"code": plan["code"]}, **self.auth())
                     self.assertEqual(status, 409)
@@ -1038,8 +1053,22 @@ class LocalSessionTest(unittest.TestCase):
             self.assertEqual(process.call_args.args[0][1:3], ["-m", "hcm.privilege"])
             xterm.assert_not_called()
 
+    def test_deletion_requires_review_before_launching_sudo(self):
+        with (patch("hcm.server.sudo_terminal", return_value="/usr/bin/xterm"),
+              patch("hcm.server.subprocess.Popen") as process):
+            status, error = self.request("/api/managed/plan", "POST", {"operation": "delete-retained"}, **self.auth())
+            self.assertEqual(status, 409)
+            self.assertIn("Check storage", error["error"])
+            process.assert_not_called()
+            reference = "d" * 64
+            status, plan = self.request("/api/managed/plan", "POST",
+                                        {"operation": "delete-retained", "reference": reference}, **self.auth())
+            self.assertEqual(status, 200, plan)
+            self.assertEqual(plan["actions"][0][-2:], ["--reference", reference])
+            process.assert_not_called()
+
     def test_missing_xterm_explains_install_at_preview_and_apply(self):
-        request = {"operation": "restore", "backup": "a" * 32, "reference": "b" * 64}
+        request = {"operation": "cloud-provider", "environment": "cloud", "reference": "b" * 64}
         with patch("hcm.server.shutil.which", return_value=None) as which:
             status, error = self.request("/api/managed/plan", "POST", request, **self.auth())
             self.assertEqual(status, 409)
@@ -1047,7 +1076,7 @@ class LocalSessionTest(unittest.TestCase):
             which.return_value = "/usr/bin/xterm"
             _, plan = self.request("/api/managed/plan", "POST", request, **self.auth())
             which.return_value = None
-            approved = {"code": plan["code"], "confirmation": "RESTORE"}
+            approved = {"code": plan["code"]}
             status, error = self.request("/api/managed/apply", "POST", approved, **self.auth())
             self.assertEqual(status, 409)
             self.assertIn("sudo apt install xterm", error["error"])
@@ -1076,15 +1105,12 @@ class LocalSessionTest(unittest.TestCase):
             self.assertEqual(self.request("/api/managed/apply", "POST", approve, **self.auth())[0], 409)
             terminal.assert_not_called()
 
-    def test_online_provider_requires_review_and_waits_for_terminal_acknowledgement(self):
+    def test_online_provider_uses_one_review_and_waits_for_terminal_acknowledgement(self):
         request = {"operation": "cloud-provider-online", "environment": "cloud", "reference": "a" * 64}
         with patch("hcm.server.subprocess.Popen") as popup, patch("hcm.server.sudo_terminal", return_value="/usr/bin/xterm"):
             status, plan = self.request("/api/managed/plan", "POST", request, **self.auth())
             self.assertEqual(status, 200)
             body = {"code": plan["code"]}
-            self.assertEqual(self.request("/api/managed/apply", "POST", body, **self.auth())[0], 409)
-            popup.assert_not_called()
-            body["confirmation"] = "cloud-online"
             self.assertEqual(self.request("/api/managed/apply", "POST", body, **self.auth())[0], 202)
             popup.assert_called_once()
             process, record = self.server.popup
@@ -1100,19 +1126,16 @@ class LocalSessionTest(unittest.TestCase):
             self.assertNotIn("fixture-secret", json.dumps(finished))
             self.assertEqual(self.request("/api/managed/apply", "POST", body, **self.auth())[0], 409)
 
-    def test_managed_restore_requires_exact_confirmation_and_consumes_review(self):
-        request = {"operation": "restore", "backup": "a" * 32, "reference": "b" * 64}
+    def test_retired_storage_transactions_are_refused_before_launch(self):
         with patch("hcm.server.subprocess.Popen") as terminal, patch("hcm.server.shutil.which", return_value="/usr/bin/xterm"):
-            status, plan = self.request("/api/managed/plan", "POST", request, **self.auth())
-            self.assertEqual(status, 200)
-            self.assertEqual(plan["actions"][0][-2:], ["--backup", request["backup"]])
-            status, _ = self.request("/api/managed/apply", "POST", {"code": plan["code"]}, **self.auth())
-            self.assertEqual(status, 409)
+            for operation in ("restore", "migrate-storage", "migrate-image"):
+                request = {"operation": operation, "reference": "b" * 64}
+                if operation == "restore":
+                    request["backup"] = "a" * 32
+                status, result = self.request("/api/managed/plan", "POST", request, **self.auth())
+                self.assertEqual(status, 409)
+                self.assertIn("retired", result["error"])
             terminal.assert_not_called()
-            approved = {"code": plan["code"], "confirmation": "RESTORE"}
-            self.assertEqual(self.request("/api/managed/apply", "POST", approved, **self.auth())[0], 202)
-            terminal.assert_called_once()
-            self.assertEqual(self.request("/api/managed/apply", "POST", approved, **self.auth())[0], 409)
 
     def test_retired_request_revokes_only_matching_review(self):
         unit = self.home / ".config/systemd/user/hermes-gateway.service"

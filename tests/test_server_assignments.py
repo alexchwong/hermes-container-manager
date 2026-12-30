@@ -39,13 +39,14 @@ class AssignmentTest(unittest.TestCase):
         for name, value in dict(STATE=root, MODEL_ROUTE=self.route, CODE=Path(service.__file__).resolve().parents[1],
                                 owner_runtime=lambda: ({"owner": self.owner}, runtime), installed_files=lambda: [],
                                 policy_paths=lambda: {"local": self.policy}, quiesce=self.stop, start_after_review=self.start,
-                                getpass=Mock(return_value=TOKEN)).items():
+                                getpass=Mock(side_effect=lambda prompt: "b" * 64 if prompt.startswith("Trusted SHA-256") else TOKEN)).items():
             stack.enter_context(patch.object(service, name, value))
         stack.enter_context(patch.object(managed_guard, "Guard", return_value=self.guard))
         stack.enter_context(patch.object(managed_guard, "inventory", side_effect=lambda *args: {
             **self.guard.expected, "files": managed_guard.fingerprint([self.policy])}))
         stack.enter_context(patch.object(service.managed_runtime, "verify_daemon"))
         stack.enter_context(patch.object(service.managed_inference, "linux_link_disabled", return_value=True))
+        stack.enter_context(patch.object(service.managed_inference, "observed_link_digest", return_value="b" * 64))
         stack.enter_context(patch.object(service.sys.stdin, "isatty", return_value=True))
         self.one = stack.enter_context(self.vendor("lmstudio"))
         self.two = stack.enter_context(self.vendor("lmstudio"))
@@ -59,9 +60,23 @@ class AssignmentTest(unittest.TestCase):
         old = managed_guard.private_record(self.route) if self.route.exists() else None
         return service.assignment_reference(self.guard.expected, old, self.owner, service.server_candidates(self.owner))
 
-    def apply(self, changes, ref=None, answer="approve"):
-        with patch("builtins.input", side_effect=[answer, "b" * 64, "b" * 64]):
-            service.review_assignments(ref or self.reference(), changes, int(time.monotonic()) + 600)
+    def apply(self, changes, ref=None):
+        service.review_assignments(ref or self.reference(), changes, int(time.monotonic()) + 600)
+
+    def test_linux_cli_review_binds_observation_and_requires_separate_trusted_digest(self):
+        reference = self.reference()
+        with patch.object(service.managed_inference, "observed_link_digest", return_value="c" * 64):
+            with self.assertRaises(service.AssignmentRefused) as refused:
+                self.apply(self.changes, reference)
+            self.assertEqual(refused.exception.code, "assignment-stale")
+        with patch.object(service, "getpass", return_value="c" * 64):
+            with self.assertRaisesRegex(PermissionError, "LM Link could not be verified"):
+                self.apply(self.changes, reference)
+        self.stop.assert_not_called()
+        self.assertFalse(self.route.exists() or self.journal.exists())
+        self.apply(self.changes, reference)
+        self.assertNotIn("b" * 64, self.output.getvalue())
+        self.assertGreaterEqual(service.managed_inference.linux_link_disabled.call_count, 2)
 
     def test_assignment_terminal_reports_cancel_stale_recovery_and_success(self):
         from contextlib import redirect_stderr
@@ -70,18 +85,17 @@ class AssignmentTest(unittest.TestCase):
                 json.dumps(self.changes), "--review-until", str(int(time.monotonic()) + 600)]
         with (patch.object(service, "os", SimpleNamespace(**{**vars(os), "geteuid": lambda: 0})),
               patch.object(service.sys, "argv", args)):
-            for code, answer in (("assignment-cancelled", "cancel"), ("assignment-stale", "approve"),
-                                 ("assignment-recovery", "approve")):
+            for code in ("assignment-cancelled", "assignment-stale", "assignment-recovery"):
                 args[2] = "0"*64 if code == "assignment-stale" else self.reference()
                 with (self.subTest(code=code), redirect_stderr(io.StringIO()) as err,
                       patch.object(service, "pending_maintenance", return_value=code == "assignment-recovery"),
-                      patch("builtins.input", return_value=answer), self.assertRaises(SystemExit) as exit):
+                      patch.object(service, "getpass", side_effect=EOFError), self.assertRaises(SystemExit) as exit):
                     service.main()
                 self.assertIn("HCM-FAILURE:" + code, err.getvalue())
                 self.assertEqual(service.protected_engine.ASSIGNMENT_EXITS[code], exit.exception.code)
                 self.assertFalse(self.route.exists() or self.journal.exists())
                 self.stop.assert_not_called()
-            with patch("builtins.input", side_effect=["approve", "b"*64, "b"*64]), redirect_stderr(io.StringIO()) as err:
+            with redirect_stderr(io.StringIO()) as err:
                 service.main()
             self.assertEqual(err.getvalue(), "")
             self.assertEqual(set(managed_guard.private_record(self.route)["servers"]), set(self.keys))
@@ -97,7 +111,6 @@ class AssignmentTest(unittest.TestCase):
                     "--review-until", str(int(time.monotonic()) + 600)]
             with (patch.object(service, "os", SimpleNamespace(**{**vars(os), "geteuid": lambda: 0})),
                   patch.object(service.sys, "argv", args), redirect_stderr(io.StringIO()) as err,
-                  patch("builtins.input", side_effect=["approve", "b"*64, "b"*64]),
                   self.assertRaises(SystemExit) as end):
                 service.main()
             self.assertIn("HCM-FAILURE:" + reason, err.getvalue())
@@ -135,13 +148,15 @@ class AssignmentTest(unittest.TestCase):
         config = {"owner": self.owner, "installation": "test"}
         with patch.dict(os.environ, SUDO_UID=str(self.owner)), patch.object(
                 service, "owner_configuration", return_value=config), patch.object(
-                service.managed_runtime, "ManagedDocker", return_value=runtime), patch.object(
+                service, "runtime_for", return_value=runtime), patch.object(
                 managed_guard, "inventory", return_value=self.guard.expected), patch.object(
                 service.subprocess, "run") as stop:
             for role, identity in self.guard.expected["roles"].items():
                 paused = {"Id": identity, "State": {"Paused": True, "Running": True, "Pid": 42, "StartedAt": "first"}}
-                runtime.role.side_effect = None
-                runtime.role.return_value = paused
+                peer = next(key for key in self.guard.expected["roles"] if key != role)
+                idle = {"Id": self.guard.expected["roles"][peer], "State": {
+                    "Paused": False, "Running": False, "Pid": 0, "StartedAt": "earlier"}}
+                runtime.role.side_effect = lambda name, _: paused if name == role else idle
                 reviewed = service.paused_writer_reference(self.guard, binding, role)
                 stop.reset_mock()
                 self.start.reset_mock()
@@ -150,11 +165,13 @@ class AssignmentTest(unittest.TestCase):
                 stop.assert_not_called()
                 stopped = {"Running": False, "Paused": False}
                 for observed in (paused, {"Id": "other", "State": stopped}):
-                    runtime.role.side_effect = [paused, observed]
+                    evidence = iter((paused, observed))
+                    runtime.role.side_effect = lambda name, _: next(evidence) if name == role else idle
                     with self.assertRaisesRegex(PermissionError, "verified stopped"):
                         service.select_model(reviewed, role, recover_writer=True)
                 self.start.assert_not_called()
-                runtime.role.side_effect = [paused, {"Id": identity, "State": stopped}]
+                evidence = iter((paused, {"Id": identity, "State": stopped}))
+                runtime.role.side_effect = lambda name, _: next(evidence) if name == role else idle
                 service.select_model(reviewed, role, recover_writer=True)
                 self.start.assert_called_once()
                 self.assertEqual(before, (self.route.read_bytes(), self.policy.read_bytes()))
@@ -181,18 +198,18 @@ class AssignmentTest(unittest.TestCase):
         self.assertTrue(self.journal.exists())
         self.start.assert_not_called()
 
-    def test_restore_uses_live_servers_and_never_the_saved_model_or_tuning(self):
+    def test_restore_closes_saved_model_access_and_discards_tuning(self):
         self.apply(self.changes)
-        original = json.loads(self.policy.read_bytes())
-        saved = service.managed_inference.policy("local", {"default"}, [])
-        saved["model"] = {"provider": "custom", "default": "old", "base_url": "http://127.0.0.1:1123/v1"}
-        saved["providers"] = {"hcm-local": {"extra_body": {"seed": 7}}}
-        actual = json.loads(service.restored_local_policy(self.guard.runtime, {"default"}, self.policy, saved))
-        self.assertEqual(actual, {**original, "kanban": {"dispatch_profiles": []}})
-        saved["fallback_providers"] = ["other"]
-        with self.assertRaises(PermissionError):
-            service.restored_local_policy(self.guard.runtime, {"default"}, self.policy, saved)
-        self.assertEqual(json.loads(self.policy.read_bytes()), original)
+        route = managed_guard.private_record(self.route)
+        self.assertTrue(route["enabled"])
+        service.disable_route()
+        restored = managed_guard.private_record(self.route)
+        self.assertFalse(restored["enabled"])
+        self.assertNotIn("servers", restored)
+        self.assertEqual(restored, {"role": "local", "enabled": False, **service.used_ports(route)})
+        local = json.loads(service.fresh_policies()["local"])
+        self.assertEqual(local.get("providers", {}), {})
+        self.assertEqual(local["kanban"]["dispatch_profiles"], [])
 
     def test_stale_tuning_is_refused_at_review(self):
         from hcm import privilege
@@ -274,12 +291,6 @@ class AssignmentTest(unittest.TestCase):
         with patch.object(service, "gateway_workers", return_value=(2, "a"*64)) as workers:
             session = service.assignment_session(self.guard)
             ref = service.assignment_reference(self.guard.expected, before, self.owner, self.candidates, session)
-            def cancel(prompt):
-                with service.state_lock():
-                    return "cancel"
-
-            with patch("builtins.input", side_effect=cancel), self.assertRaisesRegex(PermissionError, "Cancelled"):
-                service.review_assignments(ref, changes, int(time.monotonic()) + 600)
             workers.side_effect = [(2, "a"*64), (2, "b"*64)]
             with self.assertRaisesRegex(PermissionError, "session, workers"):
                 self.apply(changes, ref)
@@ -305,11 +316,13 @@ class AssignmentTest(unittest.TestCase):
             self.stop.assert_called_once()
 
     def test_cancel_stale_and_ambiguous_grants_have_no_effect(self):
-        for changes, ref, answer in [(self.changes, None, "cancel"), (self.changes, "0" * 64, "approve"),
-                                     ({self.keys[0]: "cloud"}, None, "approve"),
-                                     ({self.keys[1]: "neither"}, None, "approve")]:
+        with patch.object(service, "getpass", side_effect=KeyboardInterrupt), self.assertRaises(service.AssignmentRefused) as cancelled:
+            self.apply(self.changes)
+        self.assertEqual(cancelled.exception.code, "assignment-cancelled")
+        for changes, ref in [(self.changes, "0" * 64), ({self.keys[0]: "cloud"}, None),
+                             ({self.keys[1]: "neither"}, None)]:
             with self.assertRaises((PermissionError, ValueError)):
-                self.apply(changes, ref, answer)
+                self.apply(changes, ref)
         ref = self.reference()
         self.one.server.terminate()
         self.one.server.wait(timeout=5)
@@ -573,8 +586,7 @@ class AssignmentTest(unittest.TestCase):
         initial = managed_guard.private_record(self.route)
         for case in ("expired", "error", "confirmed"):
             with self.subTest(case=case), patch.object(service, "time", wraps=time) as clock, \
-                    patch.object(service.managed_inference.WindowsNative, "ollama_disabled", return_value=False), \
-                    patch("builtins.input", side_effect=["approve", "disable"]):
+                    patch.object(service.managed_inference.WindowsNative, "ollama_disabled", return_value=False):
                 managed_guard.durable_record(self.route, initial)
                 helper.disable_cloud.reset_mock()
                 helper.disable_cloud.side_effect = OSError("private-canary") if case == "error" else None
@@ -601,13 +613,13 @@ class AssignmentTest(unittest.TestCase):
         keep, new = self.keys
         with (patch.object(service.managed_inference.WindowsNative, "ollama_disabled", return_value=False),
               self.assertRaises(service.AssignmentRefused) as refusal):
-            self.apply({key: "local"})
-        self.assertEqual(refusal.exception.code, "assignment-cancelled")
+            self.apply({key: "local"}, "0" * 64)
+        self.assertEqual(refusal.exception.code, "assignment-stale")
         self.stop.assert_not_called()
         helper.disable_cloud.assert_not_called()
         self.assertFalse(self.journal.exists() or self.route.exists())
-        with patch.object(service.managed_inference.WindowsNative, "ollama_disabled", return_value=False), \
-                patch("builtins.input", side_effect=["approve", "disable"]), self.assertRaises(service.AssignmentRefused) as outcome:
+        with (patch.object(service.managed_inference.WindowsNative, "ollama_disabled", return_value=False),
+              self.assertRaises(service.AssignmentRefused) as outcome):
             helper.disable_cloud.return_value = False
             service.review_assignments(self.reference(), {key: "local"}, int(time.monotonic()) + 600)
         self.assertEqual(outcome.exception.code, "assignment-ollama")
@@ -920,7 +932,7 @@ class AssignmentTest(unittest.TestCase):
     def test_batch_preserves_dispatch_and_withdraws_offline(self):
         ref = self.reference()
         self.apply(self.changes, ref)
-        service.getpass.assert_called_once()
+        self.assertEqual([call.args[0] for call in service.getpass.call_args_list].count("Dedicated vendor API token: "), 1)
         record = managed_guard.private_record(self.route)
         self.assertEqual(set(service.checked_assignments(record, self.owner)), set(self.keys))
         self.assertNotIn(TOKEN, self.policy.read_text() + self.output.getvalue())
@@ -1192,13 +1204,11 @@ class AssignmentTest(unittest.TestCase):
 
         process = start()
         key, = [key for key, item in service.server_candidates(self.owner).items() if item["pid"] == process.pid]
-        from types import SimpleNamespace
         (home / ".ollama").mkdir(mode=0o700)
         (home / "enabled").touch()
-        with (patch.object(service.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home), pw_name="fixture")),
-              self.assertRaises(service.AssignmentRefused) as refusal):
-            self.apply({key: "local"})
-        self.assertEqual(refusal.exception.code, "assignment-cancelled")
+        with self.assertRaises(service.AssignmentRefused) as refusal:
+            self.apply({key: "local"}, "0" * 64)
+        self.assertEqual(refusal.exception.code, "assignment-stale")
         self.stop.assert_not_called()
         self.assertFalse(self.journal.exists() or self.route.exists() or (home / ".ollama/server.json").exists())
         (home / "enabled").unlink()
@@ -1261,7 +1271,7 @@ class AssignmentTest(unittest.TestCase):
         intent = service.interrupted_change()
         managed_guard.durable_record(service.STATE / service.SESSION_RECORD, {"role": "local"})
         with patch.object(service, "owner_configuration", return_value={"owner": self.owner, "installation": "test"}), \
-                patch.object(service.managed_runtime, "ManagedDocker", return_value=self.guard.runtime):
+                patch.object(service, "runtime_for", return_value=self.guard.runtime):
             with self.assertRaisesRegex(PermissionError, "Interrupted maintenance"):
                 service.serve()
             self.guard.trip.assert_called_once()

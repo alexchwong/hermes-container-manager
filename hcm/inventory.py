@@ -8,7 +8,7 @@ import re
 import shutil
 import stat
 
-from hcm import confinement, discovery, folders, maintenance, models, services, ssh_setup, versions
+from hcm import discovery, maintenance, models, services, versions
 
 
 def binaries(commands, candidates):
@@ -389,9 +389,8 @@ def scan(home, state, platform):
         ),
     }
     system_names = {gateway, *assets["gateways"]}
-    user_loads, system_loads = {}, {}
-    user, known = unit_details(home, user_names | {models.SERVICE, models.WATCHDOG, models.TIMER}, True,
-                               loads=user_loads if native else None)
+    system_loads = {}
+    user, known = unit_details(home, user_names, True, loads={} if native else None)
     system, system_known = unit_details(home, system_names | set(SYSTEM_MODEL_UNITS if native else SYSTEM_MODEL_UNITS[:1]),
                                         False, loads=system_loads if native else None)
     assets["userGateways"] = sorted(
@@ -411,15 +410,7 @@ def scan(home, state, platform):
         runtime=user.get(gateway, {}).get("state"),
         startup=user.get(gateway, {}).get("startup"),
     )
-    parts["units"] = component(
-        [
-            user[k]["path"]
-            for k in (models.SERVICE, models.WATCHDOG, models.TIMER)
-            if user.get(k, {}).get("path")
-        ],
-        runtime=user.get(models.SERVICE, {}).get("state"),
-        timer=user.get(models.TIMER, {}).get("state"),
-    )
+    parts["units"] = component([])
     parts["legacy"] = component(
         [system["lmstudio.service"]["path"]] if system.get("lmstudio.service", {}).get("path") else [],
         runtime=system.get("lmstudio.service", {}).get("state"),
@@ -435,7 +426,7 @@ def scan(home, state, platform):
             parts[key].update(fields)
         parts["units"]["scopes"] = {
             "system": model_unit_pair(SYSTEM_MODEL_UNITS, system, system_loads, system_known),
-            "user": model_unit_pair((models.SERVICE, models.TIMER, models.WATCHDOG), user, user_loads, known),
+            "user": model_unit_pair((), user, {}, known),
         }
     docker = discovery.docker_evidence()
     absence = discovery.docker_absence(docker)
@@ -458,38 +449,25 @@ def scan(home, state, platform):
         version=engine or None, compatibility=docker_compatibility(api), engineApi=api or None,
         absence=absence, connection=connection, containerCounts=counts, **docker,
     )
-    image = (
-        discovery.query([*services.ENGINE, "image", "inspect", "--format", "{{.Id}}", confinement.IMAGE])
-        if engine
-        else None
-    )
-    parts["image"] = component(
-        [confinement.IMAGE, image] if image else [],
-        "Installed" if image else "Not detected" if engine else "Unknown",
-    )
     parts["xterm"] = component(binaries(["xterm"], []))
     try:
         group = grp.getgrnam("docker")
         member = home.owner() in group.gr_mem or group.gr_gid == pwd.getpwuid(home.stat().st_uid).pw_gid
     except KeyError:
         member = False
-    linger = discovery.query(["/usr/bin/loginctl", "show-user", "-p", "Linger", "--value", home.owner()])
     extra = {"yaml": discovery.safe_load is not None}
     if "WSL2" in platform:
         parts.update(windows(state))
         extra["hardening"] = discovery.wsl_hardening()
         extra["windows"] = discovery.windows_status(state)
-        extra["sshConfig"] = str(ssh_setup.DROP_IN) if ssh_setup.DROP_IN.is_file() else None
         try:
             extra["distro"] = models.windows_distro()
         except ValueError:
             extra["distro"] = None
     return {
-        **folders.inventory(home, state),
         **extra,
         "parts": parts,
         "assets": assets,
         "member": member,
-        "linger": linger,
         "home": str(home),
     }

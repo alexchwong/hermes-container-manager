@@ -28,7 +28,7 @@ class DesktopEnvironmentTest(unittest.TestCase):
         release = {"version": "1.2.3", "architecture": arch, "size": len(data),
                    "sha512": base64.b64encode(hashlib.sha512(data).digest()).decode(),
                    "url": f"https://hermes-assets.nousresearch.com/releases/tag/rc.1-v1.2.3/HermesBundled-1.2.3-linux-{arch}.AppImage"}
-        packages = state / "desktop-packages"
+        packages = state / client.DESKTOP_PACKAGES
         packages.mkdir(mode=0o700)
         cached = packages / client.package_name(release)
         cached.write_bytes(data)
@@ -85,10 +85,10 @@ class DesktopEnvironmentTest(unittest.TestCase):
                     feed.assert_not_called()
                     transfer.assert_not_called()
                     unpack.assert_not_called()
-            directory = state / "desktop-packages"
+            directory = state / client.DESKTOP_PACKAGES
             directory.mkdir(mode=0o700)
             invalid = directory / cached.name
-            invalid.write_bytes(b"x" * len(data))
+            invalid.write_bytes(data)
             client.install_package(state, plan, outcome)
             self.assertEqual(json.loads(outcome.read_text())["status"], "verified")
             self.assertEqual(invalid.read_bytes(), data)
@@ -106,7 +106,6 @@ class DesktopEnvironmentTest(unittest.TestCase):
             unpack.assert_called_once()
 
             invalid.unlink()
-            cached.unlink()
             response = io.BytesIO(data)
             response.status = 200
             connection = transfer.return_value
@@ -114,6 +113,7 @@ class DesktopEnvironmentTest(unittest.TestCase):
             client.install_package(state, plan, outcome)
             self.assertEqual(json.loads(outcome.read_text())["status"], "verified")
             self.assertEqual(invalid.read_bytes(), data)
+            self.assertEqual(cached.read_bytes(), data)
             transfer.assert_called_once_with(client.HERMES_ASSETS, timeout=35)
             connection.request.assert_called_once_with("GET", urlsplit(release["url"]).path,
                                                        headers={"User-Agent": "Hermes-Config-Manager"})
@@ -121,7 +121,7 @@ class DesktopEnvironmentTest(unittest.TestCase):
     def test_cache_cleanup_can_recheck_after_one_durable_step_fails(self):
         from hcm import desktop_client as client
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        directory = state / "desktop-packages"
+        directory = state / client.DESKTOP_PACKAGES
         directory.mkdir(mode=0o700)
         for data in (b"one", b"two"):
             path = directory / (hashlib.sha512(data).hexdigest() + ".AppImage")
@@ -531,7 +531,7 @@ class LocalModelAuthorityTest(unittest.TestCase):
         from unittest.mock import Mock
         from hcm import managed_service as service
 
-        guard = Mock(expected={})
+        guard = Mock(expected={"roles": {"cloud": "cloud", "local": "local"}})
         guard.runtime.cloud_provider.return_value = ("cloud-config", "absent", None)
         guard.runtime.cloud_servers = {"servers": [], "localNames": False}
         session = service.RunningModel(guard)
@@ -540,7 +540,7 @@ class LocalModelAuthorityTest(unittest.TestCase):
         session.mode, session.boundary = None, Mock()
         current = {role: {"Id": role, "Config": {"Cmd": service.managed_runtime.GATEWAY_ARGS},
                           "HostConfig": {"Dns": list(service.managed_runtime.CLOUD_DNS)},
-                          "State": {"Running": role == "local", "Pid": 7, "StartedAt": "now"}}
+                          "State": {"Running": role == "local", "Paused": False, "Pid": 7, "StartedAt": "now"}}
                    for role in ("local", "cloud")}
         with patch.object(service, "MODEL_ROUTE") as route, patch.object(
                 service.managed_runtime, "run_engine", side_effect=[b"1 " + b"a"*64, b"1 " + b"b"*64, b""]):
@@ -580,11 +580,14 @@ class LocalModelAuthorityTest(unittest.TestCase):
         from hcm.managed_service import paused_writer_reference
 
         writer = {"Id": "reviewed", "State": {"Running": True, "Paused": True, "Pid": 100, "StartedAt": "first"}}
-        guard = SimpleNamespace(expected={"roles": {"local": "reviewed"}, "image": "pinned"},
-                                runtime=SimpleNamespace(role=Mock(return_value=writer)))
+        cloud = {"Id": "cloud", "State": {"Running": False, "Paused": False, "Pid": 0, "StartedAt": "before"}}
+        guard = SimpleNamespace(expected={"roles": {"local": "reviewed", "cloud": "cloud"}, "image": "pinned"},
+                                runtime=SimpleNamespace(role=Mock(side_effect=lambda role, _: writer if role == "local" else cloud)))
         binding = {"role": "local", "enabled": True}
         reference = paused_writer_reference(guard, binding, "local")
         self.assertTrue(reference)
+        with patch.dict(cloud["State"], {"StartedAt": "next"}):
+            self.assertNotEqual(paused_writer_reference(guard, binding, "local"), reference)
         writer["State"]["StartedAt"] = "next"
         self.assertNotEqual(paused_writer_reference(guard, binding, "local"), reference)
         writer["State"]["Paused"] = False

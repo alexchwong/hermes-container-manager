@@ -37,7 +37,7 @@ class VersionTest(unittest.TestCase):
         fetch.assert_called_once_with("hermes-assets.nousresearch.com", "/releases/linux/stable/stable-linux-arm64.yml")
         machine.return_value = "x86_64"
         for different in (feed.replace("rc.2", "rc.3", 1), feed.replace("version: 3.7.1", "version: 3.7.0"),
-                          feed.replace("3.7.1", "3.7.1-beta"), feed.replace("x86_64", "arm64"),
+                          feed.replace("3.7.1", "3.7.1-beta"), feed.replace("3.7.1", "0.9.99"), feed.replace("x86_64", "arm64"),
                           feed.replace(path, "https://example.org" + path), feed.replace("rc.2-v3.7.1", ".."),
                           feed.replace("size: 40", "size: 0"), feed.replace("size: 40", "size: 2147483649"),
                           feed.replace(digest, "AAAA"), feed.replace(digest, "!" * 88),
@@ -73,7 +73,7 @@ class VersionTest(unittest.TestCase):
             outcome = json.loads(result.read_text())
             self.assertEqual(outcome["status"], "failed")
             self.assertIn("changed after review", outcome["message"])
-            self.assertFalse((state / "desktop-packages").exists())
+            self.assertFalse((state / desktop_client.DESKTOP_PACKAGES).exists())
 
     def test_stamp_and_legacy(self):
         with tempfile.TemporaryDirectory() as tmp:

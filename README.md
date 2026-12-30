@@ -47,8 +47,8 @@ HCM opens on **Managed Hermes**. It refreshes status after actions and when you 
 2. Start Cloud or Local. You can open an eligible Cloud Desktop before choosing a provider. Chat needs a provider. Use **Providers** for status, optional sign-in or offline repair. Saved choices cannot prove sign-in. Select models in Desktop. For Local, start LM Studio yourself. Review which sessions and Kanban tasks will stop when you apply server changes. Relaunch manually afterwards.
 3. Only one gateway can run. Switching interrupts work. Check the worker count and, when switching to Local, the age of the published Library. Closing Desktop may leave the gateway running. Use **Reopen Desktop** or **Stop**. Verified storage isolation does not establish LAN or VPN protection.
 4. **Update HCM** reviews the manager first. After restart use the new address, verify the running version and review remaining steps afresh. If no Windows tab opens, use the same distro’s Start menu entry. For a refused HCM review check the real paths, links, ownership and intended sharing of all three directories below. Only for your own personal directories without symbolic links where removing shared write access is safe, run `chmod go-w ~/.local ~/.local/share ~/.local/share/hermes-config-manager`. Otherwise ask the installation owner. Recheck deliberately. HCM never changes these permissions for you.
-5. Open **Advanced** for managed service repair and Desktop maintenance. The Desktop row shows **Upgrade** only when a verified newer package is available. **Repair** requires official metadata for the exact installed version; it never upgrades or downgrades. Explicit Desktop installation, repair and upgrade offer **Download**, **Select AppImage** and **Cancel** in one review. Both sources must match the reviewed official size and checksum. Compatible container replacement still requires an explicit service indication.
-6. **Advanced → Uninstall Managed Hermes** removes the managed runtimes, service and Desktop after review. Both homes, Library, Safe, assignments and backups stay. On the retained-data screen, choose **Reinstall Hermes**, **Create and export backup** or **Delete retained data**. HCM verifies protected records before acting. After reinstalling, check Desktop and renew Local approval. For an interrupted reuse, choose **Review recovery** in **Storage & Backups**, then **Resume reinstallation**. Older removals with a locked choice or uninstall ZIP use **Checks → Recovery → Check recovery records** in the preserved interface.
+5. Open **Advanced** for managed service repair and Desktop maintenance. The Desktop row shows **Upgrade** when a verified newer package is available. **Repair** requires official metadata for the exact installed version. Explicit Desktop installation, repair and upgrade offer **Download**, **Select AppImage** and **Cancel** in one review. Both sources must match the reviewed official size and checksum.
+6. **Advanced → Uninstall Managed Hermes** removes the managed runtimes, service and Desktop. Both homes, Library, Safe, assignments and backups stay. On the retained-data screen, choose **Reinstall Hermes**, **Create and export backup** or **Delete retained data**. After reinstalling, check Desktop and renew Local approval. For an interrupted reuse, choose **Review recovery** in **Storage & Backups**, then **Resume reinstallation**. Remove an older managed installation with the HCM version that made it, then set up again.
 
 Use **Read log** for launch failures. In **Configure model servers**, choose **Exit without saving** to discard edits or **Review assignments** to continue. Check the result and any required restarts before reconnecting.
 
@@ -70,39 +70,21 @@ Choose **Advanced → Understand agent folders** for the selected store. Check t
 
 Browse Cloud Imports inside an agent folder, read Cloud Library or manage Local Safe. Only the published read-only Library copy is available to Local. Cloud cannot access Safe. Return to **File System** to finish queued work. If a status read fails, HCM keeps pending decisions and marks the status stale. Refresh before continuing transfers. After a lost reply verify the destination before trying again. A retained-folder archive is separate from a portable backup.
 
-Choose **Check storage** to verify saved copies and estimate managed storage. Manual exports are excluded. **Review recovery** verifies protected retained state before cleanup.
+Saved backup summaries are readable in **Storage & Backups** without a password. Choose **Check storage** to check contents and estimate managed storage. Manual exports are excluded. **Review recovery** checks protected retained state before cleanup.
 
-**Create and export backup** saves a protected backup and writes a full unencrypted ZIP to a new absolute path you choose privately. On an installed system, the button shows which sessions and Kanban tasks will stop. Enter your Ubuntu password once, choose a destination and approve the exact contents in the terminal. Both gateways stay stopped. On the retained-data screen, HCM verifies the retained installation and keeps its data in place.
+**Create backup** saves a protected encrypted ZIP. **Create and export backup** also writes a copy to a new absolute path you choose privately. On an installed system, review which sessions and Kanban tasks will stop. Enter your Ubuntu password to proceed. On the retained-data screen, HCM uses the kept-data review and keeps that data in place.
 
-If a path or folder fails the destination check, the same terminal explains why and asks for another path before stopping work. Press Enter to cancel. Choose a folder on a Linux filesystem that passes the check. If needed, copy the finished ZIP to a private location afterward. The ZIP may contain private files and chats. If HCM confirms that nothing was stopped or created, follow the reason shown and start **Create and export backup** again when ready. If the protected result is uncertain, use **Review recovery** and **Check storage**, then use **Export a copy** on the saved backup if needed. If the copy may already exist, check the destination privately first.
+If a path or folder fails the destination check, the terminal explains why and asks for another path before stopping work. Press Enter to cancel. Choose a folder on a Linux filesystem that passes the check. If the backup or export result is uncertain, use **Review recovery** and **Check storage**, then check the export destination before trying again.
 
-**Create backup** saves just the protected ZIP. **Export a copy** on a verified backup offers either the full ZIP or inactive hooks and plugins only. Use a new absolute path in either case.
+**Create backup** saves the protected ZIP. **Export a copy** saves a full encrypted copy to a new path. Backups require Ubuntu's `gnupg` package. Keep a copy of `~/.config/hermes-config-manager/backup-key.json` separately from the ZIPs. Losing the key makes those backups unrecoverable.
 
-A saved or external restore replaces both homes and stores together, leaving both gateways stopped. Preserve independent copies first. Review Cloud sign-in, Local approval, isolation, publication, paused schedules and inactive controls afterwards. On a clean installation the terminal asks you to review the official Agent before it checks the archive. Confirm data restoration in the separate review. Recovery can require the same ZIP. After removal with kept data or backups only, starting a restore can download the exact recorded Agent image before the data review. Cancelling that review leaves the image available. Verification alone and restores to an installed system require the image locally.
+Select an external ZIP with the file chooser and review its summary before restoring. If the key is missing or belongs to another backup, provide the path to the original key file when the terminal asks. A restore replaces both homes and stores together and leaves both gateways stopped. Preserve independent copies first. Review Cloud sign-in, Local approval, publication, paused schedules and inactive controls afterwards. On a clean installation, the review shows the official Agent version HCM will use. Recovery of an interrupted external restore can require the same ZIP. Verification alone and restores to an installed system require the image locally.
 
 If Docker cannot run a portable ZIP check, keep the backup. Check Docker and available disk space, then retry the same ZIP. **Activity and diagnostics** shows recovery guidance after a failed repair, reinstall or recovery.
 
-If the recorded Agent image is missing, storage lists portable backups with their contents unchecked. Have an administrator restore the recorded image in Docker or reinstall the recorded Agent, then check storage again before selecting or deleting saved backups. A compatible snapshot also needs the recorded image before retained data can be deleted. Delete one backup on its row. **Danger zone** separates all backups, retained data including private archives, and all managed data. External copies survive. There is no automatic undo.
+If the recorded Agent image is missing, storage lists portable backups with their contents unchecked. Restore the recorded image in Docker or reinstall the recorded Agent, then check storage again. If the key is missing, HCM can still verify the saved ZIP for deletion and can open it when you supply the original key. **Check storage** lists temporary maintenance copies separately. **Danger zone** includes deletion of retained data, including private folder archives and recognised temporary maintenance copies. External copies survive. There is no automatic undo.
 
 Only the exact retained-folder name, REVIEWED and MIGRATE are typed confirmations in this interface. Use the private terminal for credentials, paths, repair and storage phrases. Cancel before submission. If the terminal or connection closes unexpectedly, check the result and recovery records before any retry.
-
-### Preserved interface
-
-Use the preserved interface for saved keys, profiles, private snapshots, host tools, inference management and activity reports. Older terminal directions naming Agents, Components, Inference, Checks, Rescan or File Browser refer to this interface. Its original confirmation locations still apply.
-
-Finish or safely cancel reviews and transfers, wait for terminal activity to end and close HCM including the launcher window. From the installed directory in Ubuntu, including WSL2, run `HCM_UI=preserved ./hermes-config-manager`. The Windows shortcut cannot set this variable. Finish and close that session, then use `env -u HCM_UI ./hermes-config-manager` to return. Opening another tab or launcher reuses the active session. Switching views cannot undo a change.
-
-The following five-tab instructions through the recovery table describe the preserved interface.
-
-HCM scans on launch. Use **Rescan** after changing software outside HCM. Select a component to see its status, actions, version checks, guides and links. Review the exact target and commands before confirming. Enter your Linux password only in the separate terminal. The browser tab keeps the session token in session storage so you can reload the page.
-
-| Tab | What you can do |
-| --- | --- |
-| **Components** | Inspect and maintain **Hermes**, **LM Studio**, and **Docker & sandbox**. Start service updates and both migrations in **Managed Hermes**. Check the upstream Agent release here on request for comparison only. HCM keeps its approved version. **Support** includes prerequisites, linger, legacy services and WSL setup. |
-| **Agents** | Launch, stop or restart from the environment card. Review the four versions under **Manage**, alongside profiles, dispatch and recovery. |
-| **Inference** | Configure local model services. Compare saved settings, the detected server and Local approval here or on the Local card. Review expected terminal inputs before connecting. Choose **Return to setup** to continue first launch. |
-| **Checks** | Inspect host and runtime evidence, review unfinished operations and download a sanitized activity report. **Recovery** opens on managed backup and restore. Open **Maintenance backups** separately. |
-| **File Browser** | Check access for each store. Browse read-only Cloud Library, or manage files in Cloud Imports and Local Safe. Preview Markdown and text, upload into a selected folder or alongside a selected file, and move entries within a store. Download one file directly or name a ZIP for multiple files or folders. Delete permanently removes confirmed selections, including folder contents. |
 
 ### Installation evidence and maintenance
 
@@ -116,7 +98,7 @@ Start in **Agents → Get Hermes running**. Review the prerequisites and install
 
 ### Files and models
 
-In the preserved **Agents** tab, review the environment before changing a Kanban dispatch list or removing saved keys. An empty list disables dispatch. Remove a named profile from dispatch first, then confirm deletion by typing its name. Shared files remain in place. The default profile cannot be deleted.
+In **Managed Hermes → Advanced**, use **Kanban dispatch** to change which profiles can receive tasks. An empty list disables dispatch for that environment. Under **Profiles and saved keys**, first remove a named profile from dispatch, then review and confirm its removal. To remove saved keys, select their names, review the selection and confirm. Shared files and unselected profiles and keys stay. The default profile stays available.
 
 In **Checks → Recovery**, **Back up both environments** takes a full snapshot. It pauses file access and copying. The service stores private copies of both homes, all three stores and the installed configuration under `/var/lib/hermes-config-manager/backups`. It also makes a backup before reviewed maintenance. Routine agent writes have no automatic version history.
 
@@ -163,13 +145,9 @@ Use Ollama on loopback with local GGUF models. Local needs the running server to
 
 Each approval covers all eligible models on that server, including future additions. A server can be idle. Use **Copy address** to check its base URL and choose a server and model in Hermes. To withdraw access, choose **Neither**, even if the server is offline. Once withdrawal is verified, an offline server disappears from the list. A saved choice can outlive access. Choose another approved server in Hermes. If a review is interrupted, use recovery before granting access again.
 
-A service update closes former single-model approvals. Review each server before using it. In the preserved interface, open **Inference → Model servers**. Windows and Ubuntu servers can share the list. Give each a distinct port.
+A service update closes former single-model approvals. Review each server in **Local Hermes → Configure model servers**. Windows and Ubuntu servers can share the list. Give each a distinct port.
 
 On Ubuntu, disable LM Link in LM Studio first. Run `sha256sum ~/.lmstudio/bin/lms` and verify that this is the CLI from your trusted installation. Paste its digest in the private terminal when prompted. HCM checks Link as your regular account on approval and launch and renews the result while Local runs. If you turn Link on, prompts could reach another device for up to two minutes. If the check fails, disable Link, verify the CLI and reconnect. Existing Linux approvals without a CLI digest need a fresh review.
-
-**Upgrading from llmster**. Review the protected service update to stop managed work and disable the old connection. HCM keeps private evidence of prior use. No token or model approval carries over. In the preserved interface open **Components → LM Studio → Model services** and review **Retire model automation**. This disables matching user units permanently. Independent installations, models and historical backups remain in place.
-
-If HCM cannot verify a unit, inspect it with `systemctl --user status` and `systemctl --user cat`. Check the watchdog timer, watchdog service and main service, including their overrides. Stop independent software in its own application. Resolve unexpected links and startup settings with the administrator before retrying. Do not run an unrecognised stop hook.
 
 On native Ubuntu use **Check for updates** to compare installed LM Studio AppImages with the official release. Review the new file before upgrading. Existing copies stay in place.
 
@@ -346,7 +324,7 @@ The managed Desktop launcher supports the official Linux AppImage under WSLg. Na
 
 ## Troubleshooting
 
-In the default UI use **Check again** for status and **Check recovery records** for unresolved work. The older screen names below refer to the preserved interface.
+Use **Check again** in Managed Hermes for status and **Review recovery** in Storage & Backups for interrupted work.
 
 During setup HCM replaces the review with the current step and elapsed time. Downloads show bytes and a percentage when the total is known. Follow privileged setup in the password terminal. Closing a window does not confirm success. If verification is interrupted, rescan before repeating a change. An incomplete Desktop download starts again on retry.
 
@@ -358,11 +336,11 @@ If the service was already installed, use **Review recovery**. Use **Review comp
 | --- | --- |
 | Request refused | Open the full URL printed by the current terminal, including the session token. |
 | Terminal popup unavailable | Check that xterm is installed and starts in your graphical session. For WSL2, check WSLg. |
-| Sudo policy refused | The development build supports the qualified Ubuntu classic sudo and sudo-rs password-required policies. It refuses passwordless or unverified policies. |
+| Sudo policy refused | HCM supports classic sudo 1.9 and the qualified sudo-rs 0.2.13 password-required policies. If your version is unsupported, switch `/usr/bin/sudo` back to Ubuntu’s standard sudo and review the action again. |
 | Menu entry says HCM did not answer | Close the earlier HCM terminal window, then open the entry again. |
 | Protected file service unavailable | Review the setup result in Agents and check the installed system service. |
 
-Use **Checks → Activity → Download report** to export operation status without command arguments or configuration contents. From the installation directory, `./hermes-config-manager --report` writes the same report under `report/`.
+Use **Managed Hermes → Advanced → Activity and diagnostics** to download a report. It contains operation status. From the installation directory, `./hermes-config-manager --report` writes the same report under `report/`.
 
 Ubuntu package installs and the protected Hermes image download show their live command output in the administrator terminal. Keep it open until the operation finishes. Activity reports include the outcome, not a transcript of the terminal.
 
