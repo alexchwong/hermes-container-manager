@@ -1137,6 +1137,33 @@ class LocalSessionTest(unittest.TestCase):
                 self.assertIn("retired", result["error"])
             terminal.assert_not_called()
 
+    def test_helper_actions_refuse_an_older_running_service_before_launch(self):
+        from hcm import managed_files, managed_service
+
+        code = self.home / "old-service"
+        code.mkdir()
+        with (patch.object(managed_service, "CODE", code),
+              patch.object(managed_service, "service_version") as service_version,
+              patch.object(managed_files.FileClient, "request",
+                           side_effect=managed_files.OlderFileService(managed_files.OLDER_INSTALLATION)),
+              patch("hcm.server.sudo_terminal", return_value="/usr/bin/xterm"),
+              patch("hcm.server.subprocess.Popen") as terminal):
+            for operation in ("helper-pair", "helper-unpair"):
+                with self.subTest(operation=operation):
+                    request = {"operation": operation, "reference": "a" * 64}
+                    service_version.return_value = "current"
+                    status, plan = self.request("/api/managed/plan", "POST", request, **self.auth())
+                    self.assertEqual(status, 200, plan)
+                    service_version.return_value = "different"
+                    status, result = self.request("/api/managed/apply", "POST", {"code": plan["code"]}, **self.auth())
+                    self.assertEqual(status, 409, result)
+                    self.assertEqual(result["error"], managed_files.OLDER_INSTALLATION)
+                    status, result = self.request("/api/managed/plan", "POST", request, **self.auth())
+                    self.assertEqual(status, 409, result)
+                    self.assertEqual(result["error"], managed_files.OLDER_INSTALLATION)
+                    self.assertNotIn("managed", self.server.plans)
+            terminal.assert_not_called()
+
     def test_retired_request_revokes_only_matching_review(self):
         unit = self.home / ".config/systemd/user/hermes-gateway.service"
         unit.parent.mkdir(parents=True)
@@ -1240,6 +1267,23 @@ class LocalSessionTest(unittest.TestCase):
         self.assertEqual(profiles.stat().st_mtime_ns, before)
         self.assertEqual(launcher.read_bytes(), b"# owner modified helper\n")
         self.assertEqual(self.request("/api/prerequisite/plan", "POST", {"kind": "group"}, **self.auth())[0], 410)
+
+    def test_retired_result_urls_are_absent_during_active_operations(self):
+        state = self.server.workspace.state
+        pending = state / "result.json"
+        pending.write_text('{"status":"pending"}')
+        self.server.popup = SimpleNamespace(poll=lambda: None), pending
+        self.server.vendor_job = threading.current_thread(), pending
+        for operation in ("wsl", "wsl-restore", "ssh", "ssh-remove", "agent-sandbox",
+                          "legacy-model-migrate", "legacy-gateway-migrate", "hermes", "hermes-upgrade", "agents"):
+            with self.subTest(operation=operation):
+                self.assertEqual(self.request(f"/api/{operation}/result", **self.auth())[0], 404)
+        for operation in ("managed", "docker", "prerequisite", "service", "models",
+                          "maintenance", "studio-upgrade", "desktop", "hcm-update"):
+            with self.subTest(operation=operation):
+                status, result = self.request(f"/api/{operation}/result", **self.auth())
+                self.assertEqual(status, 200, result)
+                self.assertEqual(result["status"], "pending")
 
     def test_retired_host_installers_and_services_leave_home_untouched(self):
         for action in ("hermes", "hermes-upgrade"):

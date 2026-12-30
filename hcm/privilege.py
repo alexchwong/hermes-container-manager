@@ -32,7 +32,8 @@ UNCHANGED_REMOVALS = {"removal-unstarted", "removal-changed", "removal-blocked",
 PROVIDER_OPERATIONS = {"cloud-provider", "cloud-provider-online",
                        "cloud-select-default", "cloud-settings-recover", "cloud-approve-servers", "cloud-withdraw-servers"}
 INSTALLED_MUTATIONS = (PROVIDER_OPERATIONS - {"cloud-settings-recover"}) | {
-    "credentials", "dispatch", "model-stop", "recheck", "recover-writer", "remove-managed", "remove-profile",
+    "credentials", "dispatch", "helper-pair", "helper-unpair", "model-stop", "recheck", "recover-writer",
+    "remove-managed", "remove-profile",
 }
 COMBINED_BACKUP = "portable-create-export"
 APT = "/usr/bin/apt-get"

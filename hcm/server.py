@@ -714,8 +714,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, data, mime + "; charset=utf-8")
         elif self.path == "/hermes-config-manager-windows.ps1" and self.server.windows_helper is not None:
             self.reply(200, self.server.windows_helper, "application/octet-stream")
-        elif self.path in ("/api/managed/result", "/api/docker/result", "/api/wsl/result", "/api/wsl-restore/result",
-                           "/api/ssh/result", "/api/prerequisite/result", "/api/agent-sandbox/result", "/api/ssh-remove/result", "/api/legacy-model-migrate/result", "/api/legacy-gateway-migrate/result"):
+        elif self.path in ("/api/managed/result", "/api/docker/result", "/api/prerequisite/result"):
             job = self.server.popup
             if job is None:
                 self.reply(404, {"error": "No installation started in this session. Rescan the affected components before repeating the operation."})
@@ -752,7 +751,8 @@ class Handler(BaseHTTPRequestHandler):
                                 if result["status"] == "verified" and "recovery" in result else {}),
                              **({"failure": result["failure"]} if result["status"] == "failed" and
                                 result.get("failure") in ("backup-rejected", "backup-missing", "backup-changed") else {})})
-        elif self.path in ("/api/hermes/result", "/api/hermes-upgrade/result", "/api/service/result", "/api/agents/result", "/api/models/result", "/api/maintenance/result", "/api/studio-upgrade/result", "/api/desktop/result", "/api/hcm-update/result"):
+        elif self.path in ("/api/service/result", "/api/models/result", "/api/maintenance/result",
+                           "/api/studio-upgrade/result", "/api/desktop/result", "/api/hcm-update/result"):
             job = self.server.vendor_job
             if job is None:
                 self.reply(404, {"error": "No user operation started in this session. Rescan the affected components before repeating the operation."})
