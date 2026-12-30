@@ -4716,7 +4716,7 @@
   }
   const zipWarning = "This backup is encrypted. Keep the key file separate and use it to restore.";
   const restoreWarning =
-    "Both homes, Cloud Library and Local Safe restore together, replacing any newer data there. The source ZIP and existing backups remain. Both gateways will stay stopped. Cloud may need fresh sign-in. An unverified provider choice can block launch.";
+    "Restore uses the backup for both homes, Cloud Library and Local Safe. Any data already in those locations will be replaced. The source ZIP and existing backups remain. Both gateways will stay stopped. Cloud may need fresh sign-in. An unverified provider choice can block launch.";
   const restoreDisclosure = restoreWarning + " Restore clears both Kanban dispatch lists. Review paused schedules before enabling them.";
   const verifyDisclosure = "Verify ZIP integrity. No files are replaced.";
   const exportDisclosure = "Choose where to save the encrypted copy. The protected original stays.";
@@ -4849,6 +4849,8 @@
     const selected = storage,
       record = recovery;
     const deleting = Object.hasOwn(scopes, operation);
+    const temporaryLoss = !resuming && ["delete-retained", "delete-all"].includes(operation) && selected?.temporaryCopies
+      ? desc("Temporary maintenance copies will also be deleted.") : "";
     const current = () => selected === storage && recovery === record && (resuming || (deleting ? deletionReady() : storageReady()));
     let title,
       note = source + desc(zipWarning),
@@ -4866,6 +4868,7 @@
       note =
         source +
         msg(loss, "note") +
+        temporaryLoss +
         (resuming ? line("Already deleted", record.completed) + (record.deletionIntent
           ? line("Interrupted item", record.deletionIntent) +
             line("Remaining", record.deletionRemaining === null ? "Item already gone" : bytes(record.deletionRemaining)) : "") :
@@ -4903,13 +4906,11 @@
     }
     if (resuming && !deleting)
       note += line("Completed", Array.isArray(record.completed) ? record.completed.join(", ") : record.phase);
-    const temporary = ["delete-retained", "delete-all"].includes(operation) && storage?.temporaryCopies;
     const resumeNote = resuming && operation === "portable-restore" ?
       desc("Continue the interrupted restore using the same ZIP.") : resuming && operation === "portable-recover" ?
         desc(["committed", "activating"].includes(record.phase) ? "Finish the recorded restore and verify the service." :
           "Return to the previous data and verify the service.") : "";
-    const disclosure = resuming ? resumeNote : deleting ? desc(scopes[operation][1]) +
-      (temporary ? desc("Temporary maintenance copies will also be deleted.") : "") :
+    const disclosure = resuming ? resumeNote : deleting ? desc(scopes[operation][1]) + temporaryLoss :
       operation === "portable-restore" ? reuse : "";
     const chooseBackup = !terminal && !id && ["portable-inspect", "portable-restore"].includes(operation);
     const restoreIntoEmpty = freshRestore && !installed() && !removed();
