@@ -309,8 +309,10 @@ def agent_version_actions(t):
                                "upgradeReference": REF, "candidate": candidate}
     t.open()
     t.button("Compare Agent").press("Enter")
+    installed_agent = t.page.locator(".manager-line").filter(has=t.page.get_by_text("Hermes Agent", exact=True))
     for width in (1340, 420):
         t.page.set_viewport_size({"width": width, "height": 760})
+        expect(installed_agent).to_contain_text("1.2.0")
         for label in ("Open Desktop", "Upgrade Agent to 1.3.0", "Roll back Agent to 1.1.0"):
             expect(t.button(label)).to_be_visible()
     t.click_direct("Upgrade Agent to 1.3.0", {"operation": "agent-upgrade", "reference": REF, "agent": candidate})
@@ -907,7 +909,12 @@ def setup_successor(t):
             expect(dialog).not_to_contain_text("Pinned, unchanged")
         t.values["workflow/result"] = {"status": "verified", "next": successor_plan}
         t.approve()
-        expect(dialog).to_contain_text("Install Managed Hermes")
+        for width in (420, 1340):
+            t.page.set_viewport_size({"width": width, "height": 760})
+            expect(dialog).to_contain_text("Install Managed Hermes")
+            expect(dialog).not_to_contain_text(managed_service.SERVICE)
+            expect(dialog).not_to_contain_text("hcm-cloud-home")
+            expect(dialog).to_contain_text("Use separate homes for Cloud and Local, with Cloud Library and Local Safe.")
         t.open()
         expect(dialog).to_contain_text("Install Managed Hermes")
         t.focus()
@@ -2107,11 +2114,16 @@ def A11(t):
     t.see("The remaining data could not be verified.")
     expect(t.button("Delete")).to_have_count(0)
     inspect(t, "maintenance", resume="delete-backup", selection=SECOND, completed=2, reference=REF,
-            deletionIntent="backup/" + SECOND, deletionRemaining=None)
+            deletionIntent="backup/" + SECOND, deletionRemaining=None,
+            deletionBackup={"kind": "snapshot", "created": 1700000000})
     with t.page.expect_request("**/api/managed/plan") as plan:
         t.click("Delete")
     assert plan.value.post_data_json == dict(operation="delete-backup", backup=SECOND, reference=REF)
     t.see("Item already gone")
+    review = t.page.get_by_role("dialog")
+    backup_date = t.page.evaluate("new Date(1700000000 * 1000).toLocaleString()")
+    expect(review).to_contain_text("Snapshot · " + backup_date)
+    expect(review).not_to_contain_text("backup/" + SECOND)
     expect(t.button("Resume permanent deletion")).to_be_visible()
     expect(t.page.locator("dialog input")).to_have_count(0)
     t.click("Cancel")

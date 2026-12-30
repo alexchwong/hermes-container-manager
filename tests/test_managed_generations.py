@@ -1363,6 +1363,11 @@ class HomeArchiveTest(unittest.TestCase):
         reference, remaining = managed_service.deletion_review(runtime, self.state, pending,
                                                                 managed_service.deletion_resume(pending))
         self.assertIsNone(remaining)
+        with patch.object(managed_service, "owner_configuration", return_value=self.binding):
+            recovery = managed_service.recovery_records()
+        self.assertEqual(recovery["reference"], reference)
+        self.assertEqual(recovery["deletionBackup"], {"kind": "uninstall", "created": first["created"]})
+        self.assertIsNone(recovery["deletionRemaining"])
         with self.assertRaises(protected_engine.EngineRefused):
             managed_service.delete_managed("delete-backups", None, reference)
         with self.assertRaisesRegex(PermissionError, "Review recovery"):

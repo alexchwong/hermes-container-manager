@@ -377,8 +377,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
     if destination_reference is not None and (operation != "portable-restore" or reference is not None
             or not isinstance(destination_reference, str) or not re.fullmatch(r"[a-f0-9]{64}", destination_reference)):
         raise ValueError("Review the destination again before restoring.")
-    from hcm.managed_runtime import VOLUMES
-    from hcm.managed_service import AGENT_OPERATIONS, CODE, MODULES, SERVICE, service_version
+    from hcm.managed_service import AGENT_OPERATIONS, CODE, MODULES, service_version
 
     if operation in INSTALLED_MUTATIONS and os.path.lexists(CODE) and service_version() != "current":
         from hcm.managed_files import FileClient, FileServiceUnavailable, OlderFileService
@@ -745,14 +744,14 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
 
             candidate = agent_release.identity(setup.get("agent"))
             action.extend(["--agent", json.dumps(candidate, sort_keys=True, separators=(",", ":"))])
-            image_settings = ["Hermes Agent " + candidate["version"], "Image " + candidate["image"]]
+            image_settings = ["Hermes Agent " + candidate["version"]]
             reuse = agent_image_expectation(ManagedDocker(os.getuid(), "0" * 32, identity=candidate))
     effect = "Prepare the protected Cloud and Local containers, persistent stores and owner file service."
     return {
         **with_sudo([action], effect), **({"setup": setup} if setup else {}),
         **({"packageReuse": reuse} if reuse else {}),
         "kind": "managed", "nonce": nonce, "sourceDigests": fingerprints, "target": str(CODE),
-        "settings": [*image_settings, "Service " + SERVICE, *VOLUMES.values(),
+        "settings": [*image_settings, "Use separate homes for Cloud and Local, with Cloud Library and Local Safe.",
                      "Apply folder guidance for each role, taking precedence over personal environment hints."],
         "warnings": ["Both runtimes remain stopped until their model and client routes are verified.",
                      "Existing Hermes installations are preserved."],

@@ -4758,6 +4758,17 @@
     temporary: "Temporary copy" };
   const summary = (item) =>
     [backupKinds[item.kind] || "Backup", item.id?.slice(0, 8), when(item.created), bytes(item.size)].filter(Boolean).join(" · ");
+  function interruptedDeletionItem(record) {
+    const [area, name] = (record.deletionIntent || "").split("/", 2);
+    if (area === "backup" || record.deletionBackup) {
+      const {kind, created} = record.deletionBackup || {};
+      const label = backupKinds[kind] || "Protected backup";
+      return created ? label + " · " + when(created) : label;
+    }
+    if (area === "volume") return labels[name] || "Retained storage";
+    if (area === "temporary") return "Temporary maintenance copy";
+    return name?.startsWith("restore-") ? "Temporary restore data" : "Managed installation records";
+  }
   function readableBackup(about) {
     const detail = Object.entries(about.areas).map(([area, size]) => line(labels[area] || area, bytes(size))).join("");
     return line("Created", when(about.created)) + line("Agent version", about.versions.agent || "Unknown") +
@@ -4845,10 +4856,10 @@
     const id = item?.id,
       fields = id ? { backup: id } : {};
     if (resuming) fields.reference = recovery?.reference;
-    const source = item ? desc(summary(item)) : "";
     const selected = storage,
       record = recovery;
     const deleting = Object.hasOwn(scopes, operation);
+    const source = item && !(resuming && deleting) ? desc(summary(item)) : "";
     const temporaryLoss = !resuming && ["delete-retained", "delete-all"].includes(operation) && selected?.temporaryCopies
       ? desc("Temporary maintenance copies will also be deleted.") : "";
     const current = () => selected === storage && recovery === record && (resuming || (deleting ? deletionReady() : storageReady()));
@@ -4870,8 +4881,9 @@
         msg(loss, "note") +
         temporaryLoss +
         (resuming ? line("Already deleted", record.completed) + (record.deletionIntent
-          ? line("Interrupted item", record.deletionIntent) +
-            line("Remaining", record.deletionRemaining === null ? "Item already gone" : bytes(record.deletionRemaining)) : "") :
+          ? line("Interrupted item", interruptedDeletionItem(record)) +
+            line("Remaining", record.deletionRemaining === null ? "Item already gone" : bytes(record.deletionRemaining))
+          : record.deletionBackup ? line("Backup", interruptedDeletionItem(record)) : "") :
           (["delete-all", "delete-backups"].includes(operation) ? selected.backups.map(backup => line("Delete backup", summary(backup))).join("") : "") +
           (["delete-all", "delete-retained"].includes(operation) && Object.keys(selected.privateArchives || {}).length
             ? desc("Private folder archives may be your only copies.") : ""));

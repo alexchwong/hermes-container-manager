@@ -2523,6 +2523,13 @@ def inspect_records(target=None):
             except (OSError, ValueError, KeyError, managed_runtime.RuntimeRefused, protected_engine.EngineRefused):
                 return {**detail, "deletionIssue": "The remaining data could not be verified. Close any users of "
                         "the storage, restore access to the recorded location, and open Review recovery again."}
+            intent = plan["intent"]
+            backup = plan["inventory"].get(plan["selection"]) if intent is None else None
+            if intent and intent.startswith("backup/"):
+                name = intent.removeprefix("backup/")
+                backup = next((item for item in plan["inventory"].values() if name in item["objects"]), None)
+            if backup:
+                detail["deletionBackup"] = {"kind": backup["kind"], "created": backup.get("created")}
             return {**detail, "reference": reference, "deletionRemaining": remaining["bytes"] if remaining else None}
         return {**result, "state": "maintenance"}
     if os.path.lexists(RETAINED):
