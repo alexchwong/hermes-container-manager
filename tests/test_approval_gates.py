@@ -43,6 +43,13 @@ JS_FIELD = (
 JS_COMPARE = re.compile(rf"{JS_FIELD}\s*[!=]==?\s*{JS_WORD}|{JS_WORD}\s*[!=]==?\s*{JS_FIELD}", re.IGNORECASE)
 
 
+JS_APPROVAL_CHECK = re.compile(
+    r"""\.value(?:\s*\.\s*(?:trim|toLowerCase|toUpperCase)\(\))*\s*[!=]==?\s*(?:phrase|pending\.name)\b"""
+    r"""|\b(?:phrase|pending\.name)\s*[!=]==?\s*[\w.]+\.value\b"""
+    r"""|\b(?:if|while)\s*\([^\n]*\bconsent\s*&&\s*!\s*[\w.]+\.checked"""
+)
+
+
 class PythonGates(ast.NodeVisitor):
     def __init__(self, filename):
         self.filename = filename
@@ -62,10 +69,25 @@ class PythonGates(ast.NodeVisitor):
                 or re.fullmatch(r"(?:sys\.)?stdin\.(?:read|readline|readlines)", name)):
             if ast.unparse(node) not in PRIVATE_INPUT.get((self.filename, self.function), ()):
                 self.gates.append(node.lineno)
+        if (name in {"open", "io.open", "builtins.open"} and node.args
+                and isinstance(node.args[0], ast.Constant) and node.args[0].value == "/dev/tty"):
+            mode = node.args[1] if len(node.args) > 1 else next(
+                (kw.value for kw in node.keywords if kw.arg == "mode"), ast.Constant("r"))
+            if not isinstance(mode, ast.Constant) or mode.value not in {"w", "a", "wb", "ab"}:
+                self.gates.append(node.lineno)
         self.generic_visit(node)
 
     def visit_Compare(self, node):
         operands = [node.left, *node.comparators]
+        if any(
+            (isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute)
+             and part.func.attr == "get" and part.args and isinstance(part.args[0], ast.Constant)
+             and part.args[0].value == "confirmation")
+            or (isinstance(part, ast.Subscript) and isinstance(part.slice, ast.Constant)
+                and part.slice.value == "confirmation")
+            for part in operands
+        ):
+            self.gates.append(node.lineno)
         if (any(isinstance(part, ast.Constant) and isinstance(part.value, str)
                 and re.fullmatch(JS_WORD, repr(part.value), re.IGNORECASE) for part in operands)
                 and any(re.search(APPROVAL, ast.unparse(part), re.IGNORECASE) for part in operands
@@ -89,7 +111,7 @@ def unexpected_gates(filename, source):
         detector.visit(ast.parse(source))
         return detector.gates
     if filename.endswith(".js"):
-        matches = [*JS_COMPARE.finditer(source), *re.finditer(r"\b(?:confirm|prompt)\s*\(", source)]
+        matches = [*JS_COMPARE.finditer(source), *JS_APPROVAL_CHECK.finditer(source), *re.finditer(r"\b(?:confirm|prompt)\s*\(", source)]
         return [source.count("\n", 0, match.start()) + 1 for match in matches]
     if filename.endswith(".ps1"):
         return [number for number, line in enumerate(source.splitlines(), 1)
@@ -117,6 +139,34 @@ class ApprovalGateTest(unittest.TestCase):
         self.assertTrue(unexpected_gates("hcm/managed_service.py", "if input('Type approve: ') != 'approve': pass"))
         self.assertTrue(unexpected_gates("hcm/server.py", "if request.get('confirmation') != 'reviewed': pass"))
         self.assertTrue(unexpected_gates("hcm/manager.js", "if (box.value.trim().toUpperCase() !== 'DELETE') return;"))
+
+    def test_baseline_gate_forms_are_detected(self):
+        examples = {
+            "hcm/managed_service.py": [
+                'with open("/dev/tty", "w") as out, open("/dev/tty", encoding="utf-8") as terminal:\n    choice = terminal.readline()',
+                'answer = getpass("Trusted SHA-256: ")',
+                'if input("Type approve: ") != "approve": pass',
+            ],
+            "hcm/server.py": [
+                'if request.get("confirmation") != "cloud-online": pass',
+                'if request.get("confirmation") != "REVIEWED": pass',
+                'if request.get("confirmation") != confirmation: pass',
+            ],
+            "hcm/manager.js": [
+                'if (pending.request.action === "delete" && dialog.querySelector("input").value !== pending.name) throw Error();',
+                'if ((phrase && input.value !== phrase) || (consent && !input.checked)) throw Error();',
+                'if (window.confirm("Remove unused packages?")) submit();',
+            ],
+        }
+        for filename, forms in examples.items():
+            for form in forms:
+                with self.subTest(filename=filename, form=form):
+                    self.assertTrue(unexpected_gates(filename, form))
+
+    def test_nonapproval_fields_and_terminal_output_are_allowed(self):
+        self.assertFalse(unexpected_gates("hcm/manager.js", "if (select.value !== name) return;"))
+        self.assertFalse(unexpected_gates("hcm/managed_service.py",
+                                         'with open("/dev/tty", "w") as terminal:\n    print("message", file=terminal)'))
 
     def test_data_pipe_kept_input_and_normal_wording_are_allowed(self):
         self.assertFalse(unexpected_gates("hcm/cloud_boundary.py", 'MESSAGE = r"""\n' + PIPE_READ["hcm/cloud_boundary.py"] + '\n"""'))

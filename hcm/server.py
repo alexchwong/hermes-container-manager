@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from hcm import backup_envelope, inventory, versions
 from hcm import managed_files
-from hcm import maintenance, models, services, vendor
+from hcm import maintenance, models, services
 from hcm.cloud_boundary import NFT
 from hcm.discovery import asset, diagnostic_report, discover, pending_operations, windows_status, wsl_hardening
 from hcm.privilege import COMBINED_BACKUP, DOCKER_REMOVAL_RETIRED, code_for, current_plan, docker_plan, managed_plan, plan_change, prerequisite_plan, recovery_details_address, write_record
@@ -681,14 +681,14 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200 if operation == "/status" else 409,
                        {"error": managed_files.OLDER_INSTALLATION, "outcome": "refused", "installationFormat": "older"})
         except managed_files.FileServiceUnavailable:
-            self.reply(503, {"error": "The protected file service is unavailable. Check service setup in Agents, then reopen the store."})
+            self.reply(503, {"error": "The protected file service is unavailable. Check service setup in Managed Hermes, then reopen the store."})
         except (OSError, ValueError, HTTPException):
             if operation == "/delete":
                 self.reply(504, {"uncertain": True, "error": "Deletion could not be verified. Refresh and check the selected paths before trying again."})
             elif operation in ("/upload", "/move"):
                 self.reply(504, {"uncertain": True, "error": "The write result could not be verified. Refresh the destination and check the original location before trying again."})
             else:
-                self.reply(503, {"error": "The file service did not respond. Refresh the store or review its status in Agents."})
+                self.reply(503, {"error": "The file service did not respond. Refresh the store or review its status in Managed Hermes."})
 
     def allowed(self, api=False):
         if self.headers.get_all("Host") != [self.server.authority]:
@@ -752,7 +752,7 @@ class Handler(BaseHTTPRequestHandler):
                              **({"failure": result["failure"]} if result["status"] == "failed" and
                                 result.get("failure") in ("backup-rejected", "backup-missing", "backup-changed") else {})})
         elif self.path in ("/api/service/result", "/api/models/result", "/api/maintenance/result",
-                           "/api/studio-upgrade/result", "/api/desktop/result", "/api/hcm-update/result"):
+                           "/api/desktop/result", "/api/hcm-update/result"):
             job = self.server.vendor_job
             if job is None:
                 self.reply(404, {"error": "No user operation started in this session. Rescan the affected components before repeating the operation."})
@@ -798,7 +798,7 @@ class Handler(BaseHTTPRequestHandler):
                 findings.extend([
                     {"name": "Local Safe", "result": "PASS", "detail": "The verified Cloud container has no Safe mount."},
                     {"name": "Library publication", "result": "PASS" if publication == "fresh" else "WARN",
-                     "detail": "The read-only Library copy is current." if publication == "fresh" else "Refresh publication status and review the Library copy in Agents."},
+                     "detail": "The read-only Library copy is current." if publication == "fresh" else "Refresh publication status and review the Library copy in Managed Hermes."},
                 ])
             self.reply(200, {"profiles": findings})
         elif self.path == "/api/inventory":
@@ -807,13 +807,6 @@ class Handler(BaseHTTPRequestHandler):
                                                self.server.platform))
             except (OSError, ValueError, RuntimeError):
                 self.reply(409, {"error": "The installation inventory could not be read. Check directory permissions. Check that your account can read the installation and HCM settings directories, then rescan."})
-        elif self.path == "/api/maintenance/assets":
-            self.reply(200, maintenance.detected_assets(self.server.workspace.home, self.server.workspace.state))
-        elif self.path == "/api/maintenance":
-            try:
-                self.reply(200, {"backups": maintenance.inventory(self.server.workspace.state)})
-            except (OSError, ValueError):
-                self.reply(409, {"error": "The backup inventory could not be read. Check access to the backup directory and review unfinished maintenance before deleting backups."})
         elif self.path == "/api/workflow/result":
             self.reply(200, workflow_result(self.server))
         elif re.fullmatch(r"/api/models/windows-startup/hcm-[a-f0-9]{16}", self.path):
@@ -885,7 +878,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             self.reply(200, {"status": status})
         elif self.path in ("/api/agents/dispatch", "/api/agents/privacy"):
-            self.reply(410, {"error": "Host profiles are independent. Select a protected environment in Agents."})
+            self.reply(410, {"error": "Host profiles are independent. Select a protected environment in Managed Hermes."})
         elif self.path == "/api/overview":
             from hcm.confinement import private_text
             from hcm.desktop_client import BWRAP, display_state, installed_mark, installed_package_evidence
@@ -1100,7 +1093,7 @@ class Handler(BaseHTTPRequestHandler):
                                 raise ValueError("Restart result unavailable.")
                         except (OSError, ValueError):
                             write_record(pending, {"status": "failed",
-                                                   "message": "Restart was not verified. Rescan Agents and review the current environment before retrying."})
+                                                   "message": "Restart was not verified. Rescan Managed Hermes and review the current environment before retrying."})
                         else:
                             write_record(pending, {"status": "verified",
                                                    "message": "The managed gateway restarted. Open Desktop to reconnect."})
@@ -1356,7 +1349,7 @@ class Handler(BaseHTTPRequestHandler):
                                "/api/hermes-upgrade/plan", "/api/hermes-upgrade/apply"):
                 self.server.plans.pop("hermes", None)
                 self.server.plans.pop("hermes-upgrade", None)
-                self.reply(410, {"error": "Prepare protected Hermes runtimes from Agents. Independent host installations are preserved."})
+                self.reply(410, {"error": "Prepare protected Hermes runtimes from Managed Hermes. Independent host installations are preserved."})
             elif self.path == "/api/legacy-gateway-migrate/plan" and request.get("remove") is not True:
                 saved = self.server.plans.get("legacy-gateway-migrate")
                 if saved and saved[1].get("removeOnly") is not True:
@@ -1436,76 +1429,24 @@ class Handler(BaseHTTPRequestHandler):
                 elif self.path == "/api/versions/check":
                     app = request.get("app")
                     release = versions.check(app, request.get("installed"))
-                    if app == "hermes" and release["status"] == "Newer version available":
-                        try:
-                            vendor.upgrade_checkout(self.server.workspace.home)
-                            vendor.upgrade_terminal()
-                        except (OSError, ValueError) as error:
-                            release["upgradeReason"] = str(error) if isinstance(error, ValueError) else "HCM could not verify the Hermes checkout."
-                    if app == "studio" and release["status"] == "Newer version available":
-                        try:
-                            versions.upgrade_directory(self.server.workspace.home)
-                        except ValueError as error:
-                            release["upgradeReason"] = str(error)
                     self.reply(200, release)
                 else:
                     raise ValueError("Source management has retired. Rescan Local providers instead.")
-            elif self.path in ("/api/studio-remove/plan", "/api/studio-remove/apply"):
-                if "WSL2" in self.server.platform:
-                    raise ValueError("Available on native Ubuntu only.")
-                home = self.server.workspace.home
-                if self.path.endswith("/plan"):
-                    plan = versions.studio_remove_plan(home, request.get("path"))
-                    code = code_for(plan)
-                    self.server.plans.clear()
-                    self.server.plans["studio-remove"] = (code, plan)
-                    self.reply(200, {"code": code, **plan})
-                else:
-                    approved = self.server.plans.get("studio-remove")
-                    if not approved or request.get("code") != approved[0]:
-                        raise ValueError("Review the AppImage before confirming.")
-                    del self.server.plans["studio-remove"]
-                    self.reply(200, versions.apply_studio_remove(home, approved[1]))
-            elif self.path in ("/api/studio-upgrade/plan", "/api/studio-upgrade/apply"):
-                if "WSL2" in self.server.platform:
-                    raise ValueError("Available on native Ubuntu only.")
-                home, state = self.server.workspace.home, self.server.workspace.state
-                route = self.path.split("/")[2]
-                if self.path.endswith("/plan"):
-                    plan = versions.studio_plan(home, request.get("targetVersion"))
-                    code = code_for(plan)
-                    self.server.plans.clear()
-                    self.server.plans[route] = (code, plan)
-                    self.reply(200, {"code": code, **plan})
-                else:
-                    approved = self.server.plans.get(route)
-                    if approved is None or request.get("code") != approved[0]:
-                        raise ValueError("Review the upgrade plan before confirming.")
-                    code, plan = self.server.plans.pop(route)
-                    record = state / f"vendor-{code}.json"
-                    write_record(record, {"status": "pending", "plan": plan})
-                    worker = threading.Thread(target=versions.apply_studio, args=(home, plan, record))
-                    self.server.vendor_job = (worker, record)
-                    worker.start()
-                    self.reply(202, {"status": "pending"})
             elif self.path.startswith(("/api/workspace/", "/api/agents/")):
                 slot = self.path.split("/")[3] if self.path.startswith("/api/agents/") else "workspace"
                 if slot in ("access", "folders", "credentials", "delete", "modify", "dispatch", "workspace"):
                     self.server.plans.pop(slot, None)
-                self.reply(410, {"error": "Host profile changes are retired. Use the protected stores in Agents."})
+                self.reply(410, {"error": "Host profile changes are retired. Use the protected stores in Managed Hermes."})
             elif self.path == "/api/maintenance/plan":
                 if request.get("action") == "backups":
                     raise ValueError("Use Storage & Backups to review permanent deletion.")
                 if request.get("action") in ("hermes-update", "hermes-replace", "image", "gateway-repair"):
-                    raise ValueError("The selected action has no verified managed target. Independent host installations are preserved. Rescan Agents and select a protected environment.")
+                    raise ValueError("The selected action has no verified managed target. Independent host installations are preserved. Rescan Managed Hermes and select a protected environment.")
                 plan = maintenance.preview(self.server.workspace.home, self.server.workspace.state, request)
-                if plan["action"] == "provider-startup":
-                    if set(request) != {"action", "server", "enable", "reference"}:
-                        raise ValueError("Check startup before reviewing this change.")
-                    self.server.startup_deadline = time.monotonic() + 180
-                    code = secrets.token_hex(16)
-                else:
-                    code = code_for(plan)
+                if set(request) != {"action", "server", "enable", "reference"}:
+                    raise ValueError("Check startup before reviewing this change.")
+                self.server.startup_deadline = time.monotonic() + 180
+                code = secrets.token_hex(16)
                 self.server.plans.clear()
                 self.server.plans["maintenance"] = (code, plan)
                 self.reply(200, {"code": code, **plan})
@@ -1514,11 +1455,11 @@ class Handler(BaseHTTPRequestHandler):
                 if approved is None or request.get("code") != approved[0]:
                     raise ValueError("Review the maintenance plan before confirming.")
                 code, plan = approved
-                if plan["action"] == "backups":
+                if plan["action"] != "provider-startup":
                     self.server.plans.pop("maintenance")
                     raise ValueError("Use Storage & Backups to review permanent deletion.")
                 del self.server.plans["maintenance"]
-                if plan["action"] == "provider-startup" and time.monotonic() >= self.server.startup_deadline:
+                if time.monotonic() >= self.server.startup_deadline:
                     raise ValueError("Startup review expired. Check startup settings again.")
                 state = self.server.workspace.state
                 pending = state / f"service-{code}.json"
@@ -1576,7 +1517,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("This plan has retired. Rescan Local providers.")
             elif self.path == "/api/service/plan":
                 if request.get("kind") in ("engine", "desktop", "gateway-install", "gateway-start", "gateway-restart", "gateway-repair"):
-                    raise ValueError("The selected action requires a verified managed runtime or engine service. Check Docker and complete protected setup in Agents.")
+                    raise ValueError("The selected action requires a verified managed runtime or engine service. Check Docker and complete protected setup in Managed Hermes.")
                 plan = services.preview(self.server.workspace.home, request.get("kind"))
                 planned = {**plan, "argv": [["/usr/bin/setpriv", "--no-new-privs", *argv] for argv in plan["actions"]]}
                 code = code_for(planned)

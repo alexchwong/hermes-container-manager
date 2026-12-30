@@ -28,7 +28,6 @@ class RemovalCompatibility(unittest.TestCase):
             patch.object(Path, "read_bytes", lambda path: self.unit if path == self.target else read(path)),
             patch("os.path.lexists", lambda path: self.unit is not None if Path(path) == self.target else exists(path)),
             patch("pwd.getpwuid", return_value=SimpleNamespace(pw_dir="/home/fixture", pw_name="fixture")),
-            patch.object(services, "trusted_hermes"), patch.object(services, "inspect_system_gateway", return_value="default"),
             patch.object(privilege, "invoke", side_effect=self.invoke),
         ):
             self.enterContext(item)

@@ -541,10 +541,10 @@ class LocalSessionTest(unittest.TestCase):
         backup.write_text("KEY=synthetic-private-value\n")
         backup.chmod(0o600)
         status, inventory = self.request("/api/maintenance", **self.auth())
-        self.assertEqual(status, 200)
+        self.assertEqual(status, 404)
         self.assertNotIn("synthetic-private-value", json.dumps(inventory))
         status, reply = self.request("/api/maintenance/plan", "POST",
-                                     {"action": "backups", "ids": [inventory["backups"][0]["id"]]}, **self.auth())
+                                     {"action": "backups", "ids": [str(backup.relative_to(state))]}, **self.auth())
         self.assertEqual(status, 409)
         self.assertIn("Storage & Backups", reply["error"])
         self.assertTrue(backup.exists())
@@ -552,7 +552,7 @@ class LocalSessionTest(unittest.TestCase):
     def test_retired_model_automation_has_no_maintenance_plan(self):
         status, result = self.request("/api/maintenance/plan", "POST", {"action": "retire-model-units"}, **self.auth())
         self.assertEqual(status, 409)
-        self.assertIn("Unknown maintenance operation", result["error"])
+        self.assertIn("retired", result["error"])
         self.assertNotIn("maintenance", self.server.plans)
 
     def test_install_progress_and_worker_exit(self):
@@ -1279,11 +1279,11 @@ class LocalSessionTest(unittest.TestCase):
         self.server.popup = SimpleNamespace(poll=lambda: None), pending
         self.server.vendor_job = threading.current_thread(), pending
         for operation in ("wsl", "wsl-restore", "ssh", "ssh-remove", "agent-sandbox",
-                          "legacy-model-migrate", "legacy-gateway-migrate", "hermes", "hermes-upgrade", "agents"):
+                          "legacy-model-migrate", "legacy-gateway-migrate", "hermes", "hermes-upgrade", "agents", "studio-upgrade"):
             with self.subTest(operation=operation):
                 self.assertEqual(self.request(f"/api/{operation}/result", **self.auth())[0], 404)
         for operation in ("managed", "docker", "prerequisite", "service", "models",
-                          "maintenance", "studio-upgrade", "desktop", "hcm-update"):
+                          "maintenance", "desktop", "hcm-update"):
             with self.subTest(operation=operation):
                 status, result = self.request(f"/api/{operation}/result", **self.auth())
                 self.assertEqual(status, 200, result)
@@ -1300,6 +1300,17 @@ class LocalSessionTest(unittest.TestCase):
         self.assertEqual(self.request("/api/service/apply", "POST", {"code": "a" * 64}, **self.auth())[0], 409)
         self.assertFalse((self.home / ".hermes").exists())
         self.assertFalse((self.home / ".local/bin/hermes").exists())
+
+    def test_old_maintenance_and_studio_endpoints_refuse_plans_and_apply(self):
+        for action in ("retire-copies", "windows-key-remove", "hermes-restore", "hermes-remove", "gateway-remove"):
+            with self.subTest(action=action):
+                self.assertEqual(self.request("/api/maintenance/plan", "POST", {"action": action}, **self.auth())[0], 409)
+                self.server.plans["maintenance"] = ("old-code", {"action": action})
+                self.assertEqual(self.request("/api/maintenance/apply", "POST", {"code": "old-code"}, **self.auth())[0], 409)
+        for family in ("studio-remove", "studio-upgrade"):
+            for stage in ("plan", "apply"):
+                self.assertEqual(self.request(f"/api/{family}/{stage}", "POST", {"code": "old-code"}, **self.auth())[0], 404)
+        self.assertIsNone(self.server.vendor_job)
 
     def test_retired_gateway_actions_leave_independent_gateway_alone(self):
         unit = self.home / ".config/systemd/user/hermes-gateway.service"

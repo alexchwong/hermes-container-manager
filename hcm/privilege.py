@@ -400,7 +400,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
                 or any(item is not None for item in (environment, profiles, profile, keys, backup,
                                                      model, generation, model_vendor, mode, choice, assignments, setup))
                 or agent is not None and operation != "agent-upgrade"):
-            raise ValueError("Review the exact Agent version or interrupted operation in Agents.")
+            raise ValueError("Review the exact Agent version or interrupted operation in Managed Hermes.")
         entry = (Path(__file__).resolve().with_name("managed_service.py") if operation == "agent-recover"
                  else CODE / "hcm/managed_service.py")
         action = ["/usr/bin/python3", "-I", str(entry), operation, "--reference", reference]
@@ -409,11 +409,11 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
                     "kind": "managed", "operation": operation, "nonce": nonce, "reference": reference,
                     "target": "Agent recovery", "settings": ["Both gateways stay stopped."], "warnings": []}
         if service_version() != "current":
-            raise ValueError("Update the protected service and rescan Agents before changing the runtime.")
+            raise ValueError("Update the protected service and rescan Managed Hermes before changing the runtime.")
         if review_until is None:
             review_until = int(time.monotonic()) + 600
         if type(review_until) is not int or not time.monotonic() < review_until <= time.monotonic() + 600:
-            raise ValueError("The Agent review expired. Rescan Agents and review again.")
+            raise ValueError("The Agent review expired. Rescan Managed Hermes and review again.")
         with FileClient(state).request("GET", "/status?store=safe&path=", secrets.token_urlsafe(32)) as response:
             evidence = json.load(response) if response.status == 200 else {}
         switch = evidence.get("agentSwitch") or {}
@@ -428,9 +428,9 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         else:
             target = switch.get("previousVersion")
             if not target:
-                raise ValueError("A verified predecessor is unavailable. Review Agents and protected backups.")
+                raise ValueError("A verified predecessor is unavailable. Check Agent versions in Managed Hermes and review protected backups in Storage & Backups.")
         action.extend(("--review-until", str(review_until)))
-        return {**with_sudo([action], "Stop both gateways and Library publication. Verify a recovery copy before switching Agent versions."),
+        return {**with_sudo([action], "Stop both gateways and Library publication. Switch Agent versions and keep your current data."),
                 "kind": "managed", "operation": operation, "nonce": nonce, "reference": reference,
                 "target": "Agent " + target, "agent": agent, "reviewUntil": review_until,
                 "settings": ["Installed Agent " + switch["version"], "Reviewed Agent " + target, "Cloud and Local stay stopped."],
@@ -531,7 +531,8 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
                          "--key-selection", nonce])
         effect = {"portable-inspect": "Check the selected portable ZIP without replacing any data.",
                   "portable-restore": ("Continue the interrupted restore using the same ZIP." if reference else
-                                       "Inspect a trusted portable ZIP before replacing both homes and stores."),
+                                       "Install managed Hermes and restore the selected backup." if agent else
+                                       "Replace both homes and stores with the selected backup."),
                   "portable-recover": ("Keep the restored files as shown and finish cleanup." if choice == "keep" else
                                        "Recover the reviewed interrupted restore.")}[operation]
         runtime = {
@@ -585,7 +586,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
                             ["Windows model servers become unavailable. Your server approvals stay."], "warnings": []}
     if operation in PROVIDER_OPERATIONS:
         if environment != "cloud" or not isinstance(reference, str) or not re.fullmatch(r"[a-f0-9]{64}", reference):
-            raise ValueError("Rescan and review the Cloud provider configuration in Agents.")
+            raise ValueError("Rescan and review the Cloud provider configuration in Managed Hermes.")
         entry = (Path(__file__).resolve().with_name("managed_service.py") if operation == "cloud-settings-recover"
                  else CODE / "hcm/managed_service.py")
         action = ["/usr/bin/python3", "-I", str(entry), operation, reference]
@@ -609,7 +610,8 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
                     "environment": environment, "target": "Cloud Hermes",
                     "settings": [],
                     "warnings": ["Managed sessions will stop. Launch separately."]}
-        return {**with_sudo([action], "Open Hermes provider settings in the private Cloud home."),
+        return {**with_sudo([action], "Open Cloud network access to sign in to a Hermes provider."
+                            if operation == "cloud-provider-online" else "Open Hermes provider settings without network access."),
                 "kind": "managed", "operation": operation, "nonce": nonce, "reference": reference,
                 "environment": environment, "target": "Cloud Hermes", "settings": [],
                 "warnings": ["The active managed environment will stop. Launch it explicitly after setup.",
@@ -646,7 +648,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
     if operation == "update":
         from hcm.managed_service import service_version
         if service_version() == "incompatible":
-            raise ValueError("The installed service is newer or incompatible. Review Checks and use a matching HCM package.")
+            raise ValueError("The installed service is newer or incompatible. Open System status and use a matching HCM package.")
         from hcm.managed_guard import reference as package_reference
         from hcm.managed_service import digests, payload
         if not isinstance(reference, str) or not re.fullmatch("[0-9a-f]{64}", reference):
@@ -659,13 +661,10 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         return {**with_sudo([action], effect), "kind": "managed", "operation": operation,
                 "reference": reference, "nonce": nonce, "target": str(CODE), "sourceDigests": files,
                 "settings": ["Package " + digest, "Preserve the installed image, dispatch and five volumes",
-                             "Withdraw single-model access and keep a private recovery copy. Note any previous tuning shown in the private terminal.",
                              "Apply folder guidance for each role, taking precedence over personal environment hints."],
                 "warnings": ["This replaces the installed service with this ZIP’s code. Confirm you have the intended build.",
-                             "Upgrading from the old folder layout removes exact copies of HCM’s original README.md in verified Cloud agent folders, including retained folders. Edited guides are kept.",
                              "HCM saves a temporary private ZIP of both homes, including credentials. It is deleted after the update verifies.",
-                             "Allow free space of about three times the combined size of both homes for the backup, update and rollback. HCM checks before stopping work.",
-                             "After model migration, recovery finishes the update with old access closed. Earlier failures can return to the previous package."]}
+                             "Allow free space of about three times the combined size of both homes for the backup, update and rollback. HCM checks before stopping work."]}
     if operation == "recheck":
         if not isinstance(reference, str) or not re.fullmatch("[0-9a-f]{64}", reference):
             raise ValueError("Review the protected incident before rechecking.")
@@ -683,7 +682,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         target = environment.title() + " Hermes / " + profile
         action = ["/usr/bin/python3", "-I", str(CODE / "hcm/managed_service.py"), "remove-profile", reference,
                   "--environment", environment, "--profile", profile]
-        effect = f"Back up both environments and delete only the contained profile {target}."
+        effect = f"Deleting the profile {target} and its private sessions is permanent. Make a backup first and save any keys separately."
         return {**with_sudo([action], effect), "kind": "managed", "operation": operation,
                 "reference": reference, "nonce": nonce, "target": target, "profile": profile,
                 "environment": environment, "settings": ["Both environments stop. Shared folders, stores and containers stay."],
@@ -699,7 +698,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         target = environment.title() + " Hermes / " + profile
         action = ["/usr/bin/python3", "-I", str(CODE / "hcm/managed_service.py"), "credentials", reference,
                   "--environment", environment, "--profile", profile, "--keys", json.dumps(keys)]
-        effect = f"Back up both environments and remove the selected .env entries from {target}."
+        effect = f"Deleting the selected saved keys from {target} is permanent. Back up the keys separately first because HCM backups exclude them."
         return {**with_sudo([action], effect), "kind": "managed", "operation": operation,
                 "reference": reference, "nonce": nonce, "target": target, "profile": profile,
                 "keys": keys, "environment": environment, "settings": keys,
@@ -713,12 +712,12 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         policy(environment, profiles, profiles)
         action = ["/usr/bin/python3", "-I", str(CODE / "hcm/managed_service.py"), "dispatch", reference,
                   "--environment", environment, "--profiles", json.dumps(profiles)]
-        effect = f"Back up both environments and set the {environment.title()} Kanban dispatch list."
+        effect = f"Set the {environment.title()} Kanban dispatch list."
         return {**with_sudo([action], effect), "kind": "managed", "operation": operation,
                 "reference": reference, "nonce": nonce, "target": environment.title() + " Hermes",
                 "profiles": profiles, "environment": environment,
                 "settings": profiles or ["Disable all dispatch in this environment"],
-                "warnings": ["File access and copying pause for backup. This does not start any agent."]}
+                "warnings": ["File access and Library publication pause. This does not start any agent."]}
     if operation != "install" or reference is not None:
         raise ValueError("Unknown managed operation. Refresh HCM and request a new preview.")
     source = Path(__file__).resolve().parent
@@ -786,7 +785,6 @@ def lifecycle_plan(state, nonce, operation, reference, mode, choice):
     elif operation == "recover-update":
         arguments = [str(package), operation, reference]
         effects = {"cleanup": "Remove the temporary update copies.", "restart": "Restart the previous service with its current data.",
-                   "finish": "Finish activating the new service with model access closed.",
                    "rollback": "Restore the previous service and replace both homes with the saved copies."}
         if choice is not None and (not isinstance(choice, str) or choice not in effects):
             raise ValueError("Review the current update recovery before continuing.")
@@ -1157,7 +1155,7 @@ def run(state, code):
     if os.getuid() == 0 or not sys.stdin.isatty() or not sys.stdout.isatty():
         return 1
     private_directory(state)
-    with open("/dev/tty", encoding="utf-8"):
+    with open("/dev/tty", "w", encoding="utf-8"):
         pass
     record = state / f"privilege-{code}.json"
     info = record.lstat()
@@ -1436,7 +1434,7 @@ def run(state, code):
             if operation == "install-after-purge":
                 message = "Managed Hermes installed with empty homes and stores. Existing backups were preserved. Review Desktop and model setup before launching."
             if operation == "repair-service":
-                message = "The protected service and stored data are verified. Launch each gateway from Agents when needed."
+                message = "The protected service and stored data are verified. Launch each gateway from Managed Hermes when needed."
             if operation == "system-startup":
                 message = "Ubuntu startup setting verified. Running servers and assignments are unchanged."
             if operation == "windows-startup":

@@ -103,12 +103,12 @@ Agent switch qualification uses the classic Docker image store on disposable nat
 
 | Part | Coverage |
 | --- | --- |
-| `files` | Interrupted setup, packaged File Browser, restart, interrupted policy, service drift, managed removal and reinstall |
+| `files` | Interrupted setup, packaged File System, restart, interrupted policy, service drift, managed removal and reinstall |
 | `lifecycle-fresh` | Cold official install, repair, warm reinstall, stale review, corrupt private snapshot and older restore |
-| `lifecycle-switch` | Official Agent installation, vendor and space refusals, interruption and recovery across two official versions, newer work after rollback, portable restore and post-purge reinstall |
-| `service-maintenance` | Mixed versions, interrupted service upgrade and rollback, backup, storage and image migration, repair, rejected token, Local defaults, restart, model change and reconnect, uninstall choices and profile preservation |
+| `lifecycle-switch` | Official Agent installation, vendor refusals, interruption and recovery across two official versions, newer work after rollback, portable restore and post-purge reinstall |
+| `service-maintenance` | Same-format service upgrade, interrupted activation, rollback, temporary archive cleanup, retained uninstall and reinstall, and profile preservation |
 | `restore-reinstall` | Restore from an independent portable ZIP before installing, recover interruptions, reinstall, exercise schedule controls and verify both stopped roles and assignments after deleting the second ZIP |
-| `deletion-recovery` | Fresh install with empty backup inventory, backups-only reinstall and bulk deletion, then current install with synthetic profiles, documents in both stores and a prior backup; incomplete removal, failed backup, interrupted uninstall, reinstall, archive restoration and update recovery |
+| `deletion-recovery` | Fresh install through the main page, empty backup inventory, backups-only reinstall and bulk deletion, then current install with synthetic profiles, documents in both stores and a prior backup; incomplete removal, failed backup, interrupted uninstall, reinstall, archive restoration and update recovery |
 | `desktop` | Official Linux AppImage, same-version repair and warm reinstall, stale package cleanup refusal, private session state, Kanban, gateway switching, one-way publication and provider drift |
 | `writer-recovery` | Ubuntu LM Studio approval and drift, Local writer pauses, owner inspection, detection and interrupted file transfer |
 | `cloud-recovery` | Paused Cloud writer, provider terminal, network isolation and an approved stream across three renewals, verified crash cleanup and incident recovery after losing boundary verification during a listener warning |
@@ -224,7 +224,9 @@ key, terminal response, server file path or login material in scripts, arguments
 | `assign-servers` | Use the current server review and only changed assignments. Pair Windows privately. Verify LM Studio is Local only, Ollama and llama.cpp moves require a restart, and withdrawal works offline. |
 
 The long installed files, restore-reinstall and deletion-recovery jobs exercise keep and reuse, portable restore,
-legacy survivor recovery and deletion with disposable data. Restore-reinstall checks the private
+legacy survivor recovery and deletion with disposable data. Deletion-recovery starts with setup through the main page.
+Restore-reinstall creates a backup through Storage & Backups and verifies that Docker writes during
+restore interruptions are named and preserved. It also checks the private
 controls export, grouped exclusions, combined backup and restore, interruption before and after staging, the first approved
 launch of each gateway and the scheduler's positive control. Recovery holds an authenticated
 download open during Stop and probes unverified loopback claims from another account. Desktop

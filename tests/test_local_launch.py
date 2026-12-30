@@ -31,15 +31,14 @@ class LocalLaunch(unittest.TestCase):
             helper.write_text("stale verifier")
             self.assertEqual(managed_service.service_version(), "different")
             helper.write_bytes(raw)
-            for unit in (managed_service.PREVIOUS_UNIT, managed_service.UNIT_WITH_LOOPBACK):
-                managed_service.UNIT_PATH.write_text(unit)
-                self.assertEqual(managed_service.service_version(), "different")
+            managed_service.UNIT_PATH.write_text(managed_service.UNIT.replace("revision 10", "revision 9"))
+            self.assertEqual(managed_service.service_version(), "incompatible")
             managed_service.UNIT_PATH.write_text("# Future package\n" + managed_service.UNIT)
             self.assertEqual(managed_service.service_version(), "incompatible")
             with self.assertRaisesRegex(ValueError, "newer or incompatible"):
                 privilege.managed_plan(self.home, "nonce", "update", "a" * 64)
 
-    def test_public_version_accepts_only_supported_legacy_omissions(self):
+    def test_public_version_requires_all_current_modules(self):
         code = self.home / "hcm"
         code.mkdir()
         with patch.object(managed_service, "CODE", self.home):
@@ -47,18 +46,9 @@ class LocalLaunch(unittest.TestCase):
             for name, data in payload.items():
                 if name != managed_service.SERVICE:
                     (code / name).write_bytes(data)
-            for name in managed_service.LEGACY_UPDATE_OMISSIONS:
-                with self.subTest(name=name):
-                    (code / name).unlink()
-                    self.assertEqual(managed_service.service_version(), "different")
-                    (code / name).write_bytes(payload[name])
-            for name in managed_service.LEGACY_UPDATE_OMISSIONS:
-                (code / name).unlink()
-            self.assertEqual(managed_service.service_version(), "different")
-            (code / "managed_folders.py").symlink_to(code / "missing")
-            self.assertEqual(managed_service.service_version(), "unverified")
             (code / "managed_folders.py").unlink()
-            (code / "managed_inference.py").unlink()
+            self.assertEqual(managed_service.service_version(), "unverified")
+            (code / "managed_folders.py").symlink_to(code / "missing")
             self.assertEqual(managed_service.service_version(), "unverified")
 
     def test_launch_failure_preserves_cloud_and_excludes_exception_details(self):

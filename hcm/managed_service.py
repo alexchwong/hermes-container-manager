@@ -43,13 +43,15 @@ CONFIG = STATE / "owner.json"
 RETAINED = STATE / "retained.json"
 UNIT_PATH = Path("/etc/systemd/system") / SERVICE
 MODULES = ("managed_service", "managed_profiles", "managed_backup", "backup_envelope", "managed_guard", "managed_inference", "model_channel", "managed_runtime", "managed_files", "managed_folders", "protected_engine", "publication", "store_files", "managed_desktop", "vendor_model", "cloud_boundary", "agent_release")
-PREVIOUS_UNIT = f"""[Unit]
+UNIT = f"""# HCM service revision 10
+[Unit]
 Description=Protected Hermes Config Manager
 Requires=docker.service
 After=docker.service
 
 [Service]
 Type=notify
+KillMode=mixed
 TimeoutStartSec=180
 ExecStart=/usr/bin/python3 -I {CODE}/hcm/managed_service.py serve
 StateDirectory=hermes-config-manager
@@ -65,34 +67,18 @@ PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+FileDescriptorStoreMax=4
+FileDescriptorStorePreserve=yes
 Restart=on-failure
 RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 """
-
-UNIT_WITH_LOOPBACK = PREVIOUS_UNIT.replace(
-    "RestrictAddressFamilies=AF_UNIX AF_NETLINK",
-    "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET\nIPAddressDeny=any\nIPAddressAllow=localhost",
-)
-# Older installers reject unknown units. Bump this marker for incompatible
-# service changes and list only reviewed predecessors here.
-REVISION_4 = "# HCM service revision 4\n" + UNIT_WITH_LOOPBACK
-# systemd keeps the Cloud boundary while the service is stopped, crashes or restarts.
-REVISION_5 = "# HCM service revision 5\n" + UNIT_WITH_LOOPBACK.replace(
-    "Restart=on-failure\n", "FileDescriptorStoreMax=4\nFileDescriptorStorePreserve=yes\nRestart=on-failure\n")
-REVISION_6 = REVISION_5.replace("service revision 5", "service revision 6")
-REVISION_7 = REVISION_6.replace("service revision 6", "service revision 7")
-REVISION_8 = REVISION_7.replace("service revision 7", "service revision 8")
-# Let the main process finish verifying its children on SIGTERM. systemd
-# still kills the entire control group if the service fails to stop.
-REVISION_9 = REVISION_8.replace("service revision 8", "service revision 9").replace(
-    "Type=notify\n", "Type=notify\nKillMode=mixed\n")
-UNIT = REVISION_9.replace("service revision 9", "service revision 10")
-REVISION_3 = "# HCM service revision 3\n" + UNIT_WITH_LOOPBACK
-SUPPORTED_UNITS = (UNIT.encode(), REVISION_9.encode(), REVISION_8.encode(), REVISION_7.encode(), REVISION_6.encode(), REVISION_5.encode(), REVISION_4.encode(), REVISION_3.encode(), UNIT_WITH_LOOPBACK.encode(), PREVIOUS_UNIT.encode())
+SUPPORTED_UNITS = (UNIT.encode(),)
 MODEL_ROUTE = STATE / "model-route.json"
 CLOUD_TABLE = "cloud-boundary.json"
 CLOUD_SETUP = "cloud-setup.json"
@@ -120,14 +106,14 @@ def installed_files():
 def owner_configuration():
     info = CONFIG.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid or stat.S_IMODE(info.st_mode) != 0o600:
-        raise PermissionError("The protected installation identity could not be verified. Sign in as the original owner and review the existing setup in Agents rather than overwriting it.")
+        raise PermissionError("The protected installation identity could not be verified. Sign in as the original owner and review the existing setup in Managed Hermes rather than overwriting it.")
     value = json.loads(CONFIG.read_text())
     if not isinstance(value, dict):
-        raise ValueError("Invalid owner installation configuration. Sign in as the original owner and review the existing setup in Agents rather than overwriting it.")
+        raise ValueError("Invalid owner installation configuration. Sign in as the original owner and review the existing setup in Managed Hermes rather than overwriting it.")
     if type(value.get("format")) is not int or value["format"] != protected_engine.INSTALLATION_FORMAT or not value.get("agent"):
         protected_engine.refuse("installation-format")
     if set(value) != {"owner", "installation", "key", "format", "agent"}:
-        raise ValueError("Invalid owner installation configuration. Sign in as the original owner and review the existing setup in Agents rather than overwriting it.")
+        raise ValueError("Invalid owner installation configuration. Sign in as the original owner and review the existing setup in Managed Hermes rather than overwriting it.")
     agent_release.identity(value["agent"])
     return value
 
@@ -401,13 +387,13 @@ def install(owner_state, *, reinstall=False, choice=None, reviewed=None, prepari
             os.fsync(state)
         elif boundary.exists():
             if snapshot != managed_guard.private_record(boundary):
-                raise PermissionError("The previous installation changed during setup. Refresh Agents, check the current selection and approve a new plan.")
+                raise PermissionError("The previous installation changed during setup. Refresh Managed Hermes, check the current selection and approve a new plan.")
         else:
             managed_guard.durable_record(boundary, snapshot)
         publish_file(owner_dir, managed_files.TOKEN_FILE, configuration["key"].encode("ascii"), 0o600,
                      (account.pw_uid, account.pw_gid))
     enable_protected_service()
-    print("Protected service active. Return to Agents to check Desktop and finish setup.", flush=True)
+    print("Protected service active. Return to Managed Hermes to check Desktop and finish setup.", flush=True)
 
 
 def enable_protected_service():
@@ -436,7 +422,7 @@ def service_update_reference(boundary, runs):
 
 def dispatch_target(runtime, root, role, expected, *, runs=None):
     if role not in managed_runtime.ROLES:
-        raise ValueError("Unknown dispatch environment. Refresh Agents, check the current selection and approve a new plan.")
+        raise ValueError("Unknown dispatch environment. Refresh Managed Hermes, check the current selection and approve a new plan.")
     profiles = runtime.profiles(root, role)
     runs = runs if runs is not None else environment_run_reference(runtime, expected)
     return profiles, managed_guard.reference([expected, role, profiles, runs])
@@ -445,7 +431,7 @@ def dispatch_target(runtime, root, role, expected, *, runs=None):
 def dispatch_policy(runtime, root, role, reviewed, names, expected, *, runs=None):
     profiles, identity = dispatch_target(runtime, root, role, expected, runs=runs)
     if reviewed != identity:
-        raise PermissionError("Profile membership or the environment changed. Refresh Agents, check the current selection and approve a new plan.")
+        raise PermissionError("Profile membership or the environment changed. Refresh Managed Hermes, check the current selection and approve a new plan.")
     path = managed_runtime.POLICY / role / "config.yaml"
     with descriptor(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK) as source:
         data = os.read(source, 1024 * 1024 + 1)
@@ -673,7 +659,7 @@ def verified_table(runtime):
 def release_cloud_boundary(runtime):
     """Let systemd drop the kept table once no managed container can run."""
     remove_setup(runtime)
-    if UNIT_PATH.exists() and UNIT_PATH.read_bytes() in (REVISION_5.encode(), REVISION_6.encode(), REVISION_7.encode(), REVISION_8.encode(), REVISION_9.encode(), UNIT.encode()):
+    if UNIT_PATH.exists() and UNIT_PATH.read_bytes() in SUPPORTED_UNITS:
         # Cleaning needs a stopped unit without a recorded failure.
         subprocess.run([SYSTEMD, "reset-failed", SERVICE], check=False, timeout=30)
         subprocess.run([SYSTEMD, "clean", "--what=fdstore", SERVICE], check=True, timeout=30)
@@ -756,9 +742,6 @@ def installed_payload_matches(files):
                for name, digest in digests(payload()).items())
 
 
-LEGACY_UPDATE_OMISSIONS = {"managed_desktop.py", "vendor_model.py", "managed_folders.py", "cloud_boundary.py", "agent_release.py"}
-
-
 def service_version():
     """Compare public installed files without reading the private boundary."""
     try:
@@ -769,12 +752,6 @@ def service_version():
         for module in MODULES:
             name = f"{module}.py"
             path = CODE / "hcm" / name
-            try:
-                path.lstat()
-            except FileNotFoundError:
-                if name in LEGACY_UPDATE_OMISSIONS:
-                    continue
-                raise
             installed[name] = path.read_bytes()
         return "current" if digests(installed) == digests(payload()) else "different"
     except OSError:
@@ -918,7 +895,7 @@ def guidance(role, *, create=False, remove=False, migrate=None):
                 if actual != wanted:
                     replace_private(policy_paths()[role].parent / ".env", wanted, 0o444, POLICY_OWNER)
             elif actual != content and not remove:
-                raise PermissionError("Review the service update in Agents to migrate the previous folder guidance.")
+                raise PermissionError("Review the service update in Managed Hermes to migrate the previous folder guidance.")
             if remove:
                 os.unlink(".env", dir_fd=directory)
                 os.fsync(directory)
@@ -966,28 +943,6 @@ def discard_sockets(roots):
                 pass
 
 
-def snapshot_installation(guard, roots, *, temporary=False):
-    discard_sockets(roots)
-    with tempfile.TemporaryDirectory(dir=STATE) as directory:
-        metadata = Path(directory)
-        held = held_controls()
-        if held:
-            policy = managed_guard.private_record(STATE / PORTABLE_AUTH)
-            managed_backup.checked_copy(held, metadata / "held", policy["held"])
-            managed_guard.durable_record(metadata / PORTABLE_AUTH, policy)
-        for path in [*installed_files(), STATE / "boundary.json", STATE / "profile-folders.json"]:
-            if path.exists():
-                name = path.parent.name + "-config.yaml" if path.name == "config.yaml" else path.name
-                (metadata / name).write_bytes(path.read_bytes())
-        try:
-            return managed_backup.snapshot(STATE, {**roots, "installation": metadata}, guard.expected,
-                                           temporary=temporary)
-        except ValueError as error:
-            if str(error).startswith("Stop open services and review special objects"):
-                print("Backup refused an unrecognized special object in protected storage.", file=sys.stderr, flush=True)
-            raise
-
-
 def verify_private_backup(record, *, temporary=False):
     name = record["backup"]
     saved = managed_backup.backup_record(STATE, name, temporary=temporary)
@@ -999,7 +954,7 @@ def verify_private_backup(record, *, temporary=False):
 
 
 def clear_maintenance_copies(installation):
-    if pending_maintenance() or any(os.path.lexists(STATE / name) for name in ("pending-folder.json", "incident.json")):
+    if pending_maintenance() or any(os.path.lexists(STATE / name) for name in (CLEANUP, "pending-folder.json", "incident.json")):
         return
     if managed_runtime.mounts_below(STATE):
         raise PermissionError("Review unexpected mounts in protected storage.")
@@ -1125,6 +1080,26 @@ def agent_switch_runtime(record, side):
     return runtime
 
 
+def verify_agent_switch_data(record, runtime):
+    no_volume_writers()
+    root = Path(record["root"])
+    if managed_runtime.verify_daemon(runtime.owner) != root or runtime.volume_inventory(root) != record["volumes"]:
+        raise PermissionError("Protected volumes changed during the Agent switch. Preserve both generations and review recovery.")
+    if record["phase"] != "stopping":
+        expected = record.get("volumeDigests")
+        if expected is None and record.get("temporaryCopy") is True and record.get("snapshot"):
+            # Finish an already interrupted switch from this installation format.
+            verify_private_backup({"backup": record["snapshot"], "before": record["before"]}, temporary=True)
+            expected = managed_backup.backup_record(STATE, record["snapshot"], temporary=True)["digests"]
+            expected = {key: expected.get(key) for key in managed_runtime.VOLUMES}
+        if (not isinstance(expected, dict) or expected.keys() != managed_runtime.VOLUMES.keys()
+                or any(not isinstance(value, str) or not re.fullmatch("[a-f0-9]{64}", value)
+                       for value in expected.values())):
+            protected_engine.refuse("recovery-changed")
+        if any(managed_backup.tree_digest(runtime.volume(root, key)) != expected[key] for key in expected):
+            raise PermissionError("Protected data changed during the Agent switch. Keep both environments stopped and review recovery.")
+
+
 def finish_agent_switch(record):
     if record["phase"] not in {"stopping", "switching", "committed"}:
         protected_engine.refuse("recovery-changed")
@@ -1133,18 +1108,7 @@ def finish_agent_switch(record):
     current = agent_switch_runtime(record, "after") if committed else prior
     chosen = record["after"] if committed else record["before"]
     other = agent_switch_runtime(record, "after") if not committed and record["phase"] == "switching" else None
-    no_volume_writers()
-    if record.get("snapshot"):
-        verify_private_backup({"backup": record["snapshot"], "before": record["before"]},
-                              temporary=record.get("temporaryCopy", False))
-    if managed_runtime.verify_daemon(current.owner) != Path(record["root"]) or current.volume_inventory(
-            Path(record["root"])) != record["volumes"]:
-        raise PermissionError("Protected volumes changed during the Agent switch. Preserve both generations and review recovery.")
-    if record.get("snapshot"):
-        saved = managed_backup.backup_record(STATE, record["snapshot"], temporary=record.get("temporaryCopy", False))
-        if any(managed_backup.tree_digest(current.volume(Path(record["root"]), key)) != saved["digests"][key]
-               for key in managed_runtime.VOLUMES):
-            raise PermissionError("Protected data changed during the Agent switch. Keep both environments stopped and review recovery.")
+    verify_agent_switch_data(record, current)
 
     def containers():
         return set(managed_runtime.run_engine("container", "ls", "--all", "--format", "{{.Names}}").decode().splitlines())
@@ -1202,7 +1166,7 @@ def change_agent(operation, reviewed, deadline, receipt=None):
         root = guard.inspect(CODE)
         reference, version, predecessor = agent_switch_reference(guard)
         if reference != reviewed or version is None or guard.worker is None:
-            raise PermissionError("The protected installation or active sessions changed. Rescan Agents and review again.")
+            raise PermissionError("The protected installation or active sessions changed. Rescan Managed Hermes and review again.")
         old_owner = CONFIG.read_bytes()
         before = guard.expected
         if hashlib.sha256(old_owner).hexdigest() != before["files"][str(CONFIG)]:
@@ -1210,7 +1174,7 @@ def change_agent(operation, reviewed, deadline, receipt=None):
         if operation == "agent-upgrade":
             receipt = agent_release.review(receipt)
             if tuple(map(int, receipt["version"].split("."))) <= tuple(map(int, version.split("."))):
-                raise ValueError("Choose a verified newer Agent release in Agents.")
+                raise ValueError("Choose a verified newer Agent release in Managed Hermes.")
             target_owner = json.dumps({**config, "agent": receipt}, sort_keys=True).encode()
             target_version = receipt["version"]
         elif operation == "agent-rollback" and predecessor:
@@ -1222,18 +1186,11 @@ def change_agent(operation, reviewed, deadline, receipt=None):
             receipt = agent_release.identity(previous_config.get("agent"))
             target_version = predecessor["version"]
         else:
-            raise PermissionError("Review an available Agent upgrade or verified predecessor in Agents.")
+            raise PermissionError("Review an available Agent upgrade or verified predecessor in Managed Hermes.")
         target = managed_runtime.ManagedDocker(runtime.owner, runtime.installation, identity=receipt)
         roots = {key: runtime.volume(root, key) for key in managed_runtime.VOLUMES}
-        held = held_controls()
-        sources = [*roots.values(), *([held] if held is not None else [])]
-        def require_recovery_space():
-            needed = sum(managed_backup.tree_bytes(path) for path in sources) + 2 * 1024**2
-            managed_backup.require_space([(STATE, needed)])
-
-        require_recovery_space()
         print(f"Change Agent {version} to {target_version}. Stop Cloud, Local and Library publication during the switch.", flush=True)
-        print("HCM saves a temporary recovery copy. Save a backup before switching. The selected Agent may be unable to read newer work.", flush=True)
+        print("Save a backup before switching. The selected Agent may be unable to read newer work.", flush=True)
         if operation == "agent-upgrade":
             target_image = target.prepare_image(before_pull=lambda: agent_release.review(receipt))["Id"]
             agent_release.review(receipt)
@@ -1244,7 +1201,6 @@ def change_agent(operation, reviewed, deadline, receipt=None):
         if time.monotonic() >= deadline or agent_switch_reference(guard)[0] != reviewed:
             raise PermissionError("The Agent review expired or the installation changed. Rescan and review again.")
         guard.inspect(CODE)
-        require_recovery_space()
         after = {**before, "image": target_image,
                  "files": {**before["files"], str(CONFIG): hashlib.sha256(target_owner).hexdigest()}, "agent": receipt}
         record = {"operation": operation, "transaction": secrets.token_hex(16), "root": str(root),
@@ -1255,9 +1211,8 @@ def change_agent(operation, reviewed, deadline, receipt=None):
         quiesce(guard)
         quiet_volumes(root, managed_runtime.VOLUMES)
         guard.inspect(CODE)
-        require_recovery_space()
-        record["snapshot"] = snapshot_installation(guard, roots, temporary=True).name
-        record["temporaryCopy"] = True
+        discard_sockets(roots)
+        record["volumeDigests"] = {key: managed_backup.tree_digest(path) for key, path in roots.items()}
         agent_switch_checkpoint(record, "switching")
         for role, name in AGENT_RESOURCES.items():
             original = record["originals"][role]
@@ -1289,6 +1244,11 @@ def recover_agent_switch(reviewed):
                 or config["owner"] != record["before"]["owner"] or config["installation"] != record["before"]["installation"]
                 or os.path.lexists(STATE / "incident.json")):
             protected_engine.refuse("recovery-changed")
+        phase = record["phase"]
+        if phase != "stopping":
+            if phase not in {"switching", "committed"}:
+                protected_engine.refuse("recovery-changed")
+            verify_agent_switch_data(record, agent_switch_runtime(record, "after" if phase == "committed" else "before"))
         subprocess.run([SYSTEMD, "stop", SERVICE], check=True, timeout=190)
         if not managed_guard.halt([record["originals"]["copier"]]) and record["phase"] == "stopping":
             raise PermissionError("The previous Library copier could not be verified. Review Agent recovery.")
@@ -2666,6 +2626,8 @@ def used_update_homes(record, roots):
 
 
 def update_recovery_review(runtime, name, record):
+    if "modelMigration" in record or record.get("removeLegacyGuides"):
+        protected_engine.refuse("recovery-changed")
     cleanup = name == CLEANUP or name == ACTIVATION and record["phase"] == "verified"
     if not cleanup and name == ACTIVATION and record["side"] == "before":
         try:
@@ -2772,7 +2734,7 @@ def activate_update(guard, record, side):
     """Start the selected service with access gated, then verify it before success."""
     for role, original in record.get("guidance", {}).items():
         if original and not guidance(role, migrate=original if side == "before" else "current"):
-            raise PermissionError("Protected guidance disappeared. Check the service recovery records in Agents.")
+            raise PermissionError("Protected guidance disappeared. Check the service recovery records in Managed Hermes.")
     record["phase"] = "activating"
     record["side"] = side
     managed_guard.durable_record(STATE / "pending-policy.json", record)
@@ -2783,12 +2745,6 @@ def activate_update(guard, record, side):
         start_after_review()
         verify_activation(guard, record)
         unchanged_homes(record, home_roots(guard.runtime, managed_runtime.verify_daemon(guard.runtime.owner)))
-        if side == "after" and record.get("removeLegacyGuides"):
-            runtime = guard.runtime
-            root = managed_runtime.verify_daemon(runtime.owner)
-            with runtime.stop_writers("library", validate=guard.check), runtime.stores(root=root) as stores:
-                managed_folders.remove_guides(stores["library"], runtime.profiles(root, "cloud"),
-                                              rebound_folders(runtime, root, record) if record["folders"] else {})
     except BaseException:
         subprocess.run([SYSTEMD, "stop", SERVICE], check=False, timeout=190)
         move_record(ACTIVATION, "pending-policy.json")
@@ -2865,102 +2821,6 @@ def stage_package(record):
         os.fsync(target)
 
 
-def retired_binding(record):
-    return bool(record and (record.get("source") in ("llmster", "windows-llmster")
-                            or "localOnly" in record or "localOnly" in record.get("evidence", {})))
-
-
-def retire_binding(record):
-    """Retain the private before-image independently of later route replacements."""
-    if retired_binding(record):
-        # A crash before archiving must leave no enabled grant to roll back to.
-        managed_guard.durable_record(MODEL_ROUTE, {"role": record["role"], "enabled": False, "retired": record})
-    elif "retired" in record and not record["enabled"]:
-        record = record["retired"]
-    else:
-        return record
-    history = STATE / "retired-model.json"
-    if history.exists():
-        if managed_guard.private_record(history) != record:
-            raise PermissionError("Conflicting retired model history. Keep Hermes stopped and review recovery.")
-    else:
-        managed_guard.durable_record(history, record)
-    return {"role": record["role"], "enabled": False}
-
-
-def tuning_handoff(binding):
-    """Only the private review terminal can see previous overrides, including zero."""
-    values = managed_inference.generation_settings(binding.get("generation", {}))
-    if not values:
-        return
-    try:
-        with open("/dev/tty", "w", encoding="utf-8") as terminal:
-            print("Previous Local settings for manual entry in Hermes. Unlisted values were unset.", file=terminal)
-            for key in managed_inference.GENERATION:
-                if key in values:
-                    print(f"  {key} = {values[key]}", file=terminal)
-            terminal.flush()
-    except OSError:
-        print("No private display available. The previous settings remain in protected recovery storage.")
-
-
-def migrate_model_access(guard, record):
-    """Once the forward-only marker exists, recovery can only finish with the old grants closed."""
-    journal = STATE / "pending-policy.json"
-    path = policy_paths()["local"]
-    marker = record.get("modelMigration")
-    binding = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None
-    if marker is None and (not binding or binding.get("version") == 2 or not binding.get("enabled")):
-        return
-    if not managed_backup.ARCHIVE_ID.fullmatch(record["transaction"]):
-        raise PermissionError("Check the update transaction before retiring access.")
-    archive = STATE / ("legacy-model-" + record["transaction"] + ".json")
-    if marker is None:
-        if binding.get("role") != "local" or binding.get("source") not in STUDIOS:
-            raise PermissionError("Review the unknown model connection before updating.")
-        if binding.get("generation"):
-            managed_inference.generation_settings(binding["generation"])
-        dispatch = json.loads(path.read_bytes())["kanban"]["dispatch_profiles"]
-        closed = {"role": "local", "enabled": False, "version": 2, "revision": secrets.token_hex(8),
-                  "servers": {}, **used_ports(binding)}
-        if binding.get("cloudServers"):
-            closed["cloudServers"] = binding["cloudServers"]
-        checked_assignments(closed, guard.runtime.owner)
-        managed_guard.durable_record(archive, binding)
-        if managed_guard.private_record(archive) != binding:
-            raise PermissionError("Check the private model recovery copy.")
-        marker = {"digest": managed_guard.reference(binding), "closed": closed, "dispatch": dispatch, "shown": False}
-        record["modelMigration"] = marker
-        if len(json.dumps(record).encode()) > 512 * 1024:
-            raise PermissionError("The update journal would exceed its limit.")
-        managed_guard.durable_record(journal, record)
-    previous = managed_guard.private_record(archive)
-    if managed_guard.reference(previous) != marker["digest"] or binding not in (previous, marker["closed"]):
-        raise PermissionError("The previous approval changed. Keep both environments stopped.")
-    old = record["boundary"]
-    policy = assignment_policy({}, record["profiles"]["local"], marker["dispatch"])
-    changed = hashlib.sha256(json.dumps(policy, sort_keys=True, allow_nan=False).encode()).hexdigest()
-    new = {**old, "files": {**old["files"], str(path): changed}}
-    files = [Path(name) for name in old["files"]]
-    if managed_guard.inventory(guard.runtime, files) not in (old, new):
-        raise PermissionError("Check the installation and Local policy before continuing.")
-    if not marker["shown"]:
-        tuning_handoff(previous)
-        marker["shown"] = True
-        managed_guard.durable_record(journal, record)
-    managed_guard.durable_record(MODEL_ROUTE, marker["closed"])
-    managed_guard.durable_record(path, policy, 0o644)
-    if (managed_guard.private_record(MODEL_ROUTE) != marker["closed"]
-            or managed_guard.inventory(guard.runtime, files) != new):
-        raise PermissionError("Model access is closed. Review the interrupted service update.")
-    managed_guard.durable_record(STATE / "boundary.json", new)
-    record.update(boundary=new, after=new)
-    managed_guard.durable_record(journal, record)
-    guard.expected, guard.files = new, files
-    print("Single-model access withdrawn. Review server-wide access in Configure Local Providers.")
-    print("If a profile uses custom:hcm-local, choose an approved server and model again in Hermes.")
-
-
 def update_service(guard, reviewed, *, runs=None):
     """Install a reviewed package, then restore both homes from a temporary archive."""
     contents = payload()
@@ -2973,7 +2833,7 @@ def update_service(guard, reviewed, *, runs=None):
     changed[str(UNIT_PATH)] = hashes[SERVICE]
     after = {**before, "files": {**before["files"], **changed}}
     if after == before:
-        raise ValueError("The verified service is already current. Rescan Agents instead of applying the same update.")
+        raise ValueError("The verified service is already current. Rescan Managed Hermes instead of applying the same update.")
     if runs is not None and environment_run_reference(runtime, before) != runs:
         protected_engine.refuse("recovery-changed")
     if (STATE / CLEANUP).exists():
@@ -2988,22 +2848,12 @@ def update_service(guard, reviewed, *, runs=None):
         protected_engine.refuse("recovery-changed")
     print("Stopping managed Hermes for the update.", flush=True)
     quiesce(guard)
-    if MODEL_ROUTE.exists():
-        binding = managed_guard.private_record(MODEL_ROUTE)
-        if retired_binding(binding) or "retired" in binding:
-            # The service stop drains its channel. Verify the gateways independently.
-            for role in managed_runtime.ROLES:
-                status = runtime.role(role, before["image"])["State"]
-                if status["Running"] or status["Paused"]:
-                    raise PermissionError("Stop both managed environments before retiring model access.")
-            managed_guard.durable_record(MODEL_ROUTE, retire_binding(binding))
-            print("Retired model access disabled. Review LM Studio in Local Hermes.", flush=True)
     discard_sockets(roots)
     guard.check()
     bindings = STATE / "profile-folders.json"
     record = {"operation": UPDATE_OPERATION, "schema": 1, "transaction": secrets.token_hex(16), "phase": "backup",
               "before": before, "after": after, "package": None, "generations": [],
-              "guidance": prior_guidance, "removeLegacyGuides": "managed_folders.py" not in package_modules(before),
+              "guidance": prior_guidance,
               "units": {"before": base64.b64encode(previous_unit).decode(), "after": base64.b64encode(contents[SERVICE]).decode()},
               "profiles": {role: runtime.profiles(root, role) for role in managed_runtime.ROLES},
               "folders": managed_guard.private_record(bindings) if bindings.exists() else None,
@@ -3029,7 +2879,6 @@ def update_service(guard, reviewed, *, runs=None):
         if managed_guard.inventory(runtime, guard.files) != after:
             protected_engine.refuse("update-drift")
         restore_update(guard, record, "after")
-        migrate_model_access(guard, record)
         activate_update(guard, record, "after")
     except (OSError, RuntimeError, ValueError, KeyError, SyntaxError, subprocess.SubprocessError) as error:
         if isinstance(error, OSError) and error.errno == errno.ENOSPC:
@@ -3037,6 +2886,7 @@ def update_service(guard, reviewed, *, runs=None):
         print("Service update stopped (" + type(error).__name__ + ").", file=sys.stderr, flush=True)
         protected_engine.refuse("update-interrupted")
     finish_update(runtime, record)
+    clear_maintenance_copies(runtime.installation)
 
 
 def recovery_guard(runtime, record):
@@ -3051,7 +2901,7 @@ def update_recovery_action(record, cleanup):
         return "cleanup"
     if record["phase"] == "backup":
         return "restart"
-    return "finish" if "modelMigration" in record else "rollback"
+    return "rollback"
 
 
 def recover_update(reviewed, choice=None):
@@ -3074,27 +2924,26 @@ def recover_update(reviewed, choice=None):
                 move_record(ACTIVATION, CLEANUP)
             elif name == ACTIVATION:
                 finished_activation(record)
-            return finish_update(runtime, record)
+            finish_update(runtime, record)
+            clear_maintenance_copies(runtime.installation)
+            return
         guard = recovery_guard(runtime, record)
         try:
-            if record["phase"] != "backup" and "modelMigration" not in record:
+            if record["phase"] != "backup":
                 root = managed_runtime.verify_daemon(runtime.owner)
                 compare_update_homes(record, home_roots(runtime, root), update_archive_files(record))
             quiesce(guard)
             if name == ACTIVATION:
                 move_record(ACTIVATION, "pending-policy.json")
             if record["phase"] == "backup":
-                return restart_previous(guard, record)
+                restart_previous(guard, record)
+                clear_maintenance_copies(runtime.installation)
+                return
             check_archive(record["archive"])
-            if "modelMigration" in record:
-                print("Finishing the service update with earlier model access closed.", flush=True)
-                migrate_model_access(guard, record)
-                activate_update(guard, record, "after")
-            else:
-                print("Restoring the previous service version.", flush=True)
-                select_package(record, "before")
-                restore_update(guard, record, "before")
-                activate_update(guard, record, "before")
+            print("Restoring the previous service version.", flush=True)
+            select_package(record, "before")
+            restore_update(guard, record, "before")
+            activate_update(guard, record, "before")
         except protected_engine.EngineRefused:
             raise
         except (OSError, ValueError, KeyError, subprocess.SubprocessError, managed_runtime.RuntimeRefused) as error:
@@ -3103,6 +2952,7 @@ def recover_update(reviewed, choice=None):
             print("Update recovery stopped (" + type(error).__name__ + ").", file=sys.stderr, flush=True)
             protected_engine.refuse("update-interrupted")
         finish_update(runtime, record)
+        clear_maintenance_copies(runtime.installation)
 
 
 def restart_previous(guard, record):
@@ -4213,7 +4063,7 @@ def file_digest_changed(stream, reviewed):
 
 def publish_data_boundary(guard, journal, boundary):
     if managed_guard.inventory(guard.runtime, guard.files) != boundary:
-        raise PermissionError("The complete recovered boundary does not match the reviewed installation. Keep both environments stopped. Preserve the recovery data and review the verified pre-change backup in Agents before proceeding.")
+        raise PermissionError("The complete recovered boundary does not match the reviewed installation. Keep both environments stopped. Preserve the recovery data and review the verified pre-change backup in Managed Hermes before proceeding.")
     guard.expected = boundary
     guard.check()
     commit_boundary(journal, boundary)
@@ -4232,106 +4082,9 @@ def interrupted_change():
         record = managed_guard.private_record(journal)
         if (record.get("operation") != "assign-servers" or "before" not in record
                 or os.path.lexists(STATE / DATA_JOURNAL)):
-            raise PermissionError("Preserve the protected installation records and review service recovery in Agents.")
+            raise PermissionError("Preserve the protected installation records and review service recovery in Managed Hermes.")
         return record
     raise PermissionError("Review the current installation with a matching HCM package.")
-
-
-def recover_model_policy(guard, record):
-    if guard.blocked:
-        raise PermissionError("An independent security incident requires review before restoring model settings.")
-    runtime = guard.runtime
-    root = managed_runtime.verify_daemon(runtime.owner)
-    if guard.worker and not managed_guard.halt([guard.worker]):
-        raise PermissionError("Could not quiesce the reviewed Library copier for model recovery.")
-    no_volume_writers()
-    policy = policy_paths()[record.get("role", "local")]
-    previous = record["before"]
-    expected_policy = previous["files"][str(policy)]
-    policy_bytes = base64.b64decode(record["policy"], validate=True)
-    current = managed_guard.inventory(runtime, installed_files())
-    current["files"][str(policy)] = expected_policy
-    if current != previous or hashlib.sha256(policy_bytes).hexdigest() != expected_policy:
-        raise PermissionError("The protected boundary changed. Preserve the recorded model settings for recovery.")
-    if record["operation"] == "local-generation":
-        config = runtime.volume(root, "local-home") / "config.yaml"
-        previous_config = record["previousConfig"]
-        if previous_config is None:
-            config.unlink(missing_ok=True)
-            with descriptor(config.parent, DIRECTORY) as parent:
-                os.fsync(parent)
-        else:
-            replace_private(config, base64.b64decode(previous_config, validate=True), 0o600, managed_runtime.AGENT)
-    binding = record["binding"]
-    if (binding and binding.get("role") == "local" and binding.get("enabled")
-            and not retired_binding(binding) and binding.get("version") != 2):
-        # Finishing a legacy journal must not reinstate a revoked model or its locked tuning.
-        archive = STATE / ("legacy-model-" + managed_guard.reference(binding)[:16] + ".json")
-        if not archive.exists():
-            managed_guard.durable_record(archive, binding)
-            tuning_handoff(binding)
-        if managed_guard.private_record(archive) != binding:
-            raise PermissionError("Check the protected copy of the previous approval before continuing.")
-        closed = {"version": 2, "enabled": False, "role": "local", "servers": {},
-                  "revision": managed_guard.reference(record)[:16], **used_ports(binding)}
-        if binding.get("cloudServers"):
-            closed["cloudServers"] = binding["cloudServers"]
-        managed_guard.durable_record(MODEL_ROUTE, closed)
-        dispatch = json.loads(policy_bytes)["kanban"]["dispatch_profiles"]
-        empty = assignment_policy({}, runtime.profiles(root, "local"), dispatch)
-        managed_guard.durable_record(policy, empty, 0o644)
-        digest = hashlib.sha256(json.dumps(empty, sort_keys=True).encode()).hexdigest()
-        previous = {**previous, "files": {**previous["files"], str(policy): digest}}
-    else:
-        replace_private(policy, policy_bytes, 0o644)
-        if binding is None:
-            MODEL_ROUTE.unlink(missing_ok=True)
-        else:
-            managed_guard.durable_record(MODEL_ROUTE, retire_binding(binding))
-    publish_data_boundary(guard, STATE / "pending-policy.json", previous)
-
-
-def recover_service_update(guard, record):
-    if guard.blocked or not re.fullmatch(r"\.service-[a-z0-9_]{8}", record["package"]):
-        raise PermissionError("Review the protected service incident before recovering its previous package.")
-    if guard.worker and not managed_guard.halt([guard.worker]):
-        raise PermissionError("Could not quiesce the reviewed Library copier for service recovery.")
-    no_volume_writers()
-    verify_private_backup(record)
-    before, after = record["before"], record["after"]
-    live = CODE / "hcm"
-    stage = CODE / record["package"]
-    unit = str(UNIT_PATH)
-    old_modules = {Path(path).name: digest for path, digest in before["files"].items() if Path(path).parent == live}
-    new_modules = {Path(path).name: digest for path, digest in after["files"].items() if Path(path).parent == live}
-    untouched = [Path(path) for path in before["files"] if path != unit and Path(path).parent != live]
-    expected = {**before, "files": {str(path): before["files"][str(path)] for path in untouched}}
-    if managed_guard.inventory(guard.runtime, untouched) != expected:
-        raise PermissionError("The data or runtime changed independently of the service update.")
-    current_unit = managed_guard.fingerprint([UNIT_PATH])[unit]
-    old_unit = (STATE / "backups" / record["backup"] / "installation" / SERVICE).read_bytes()
-    if (current_unit not in (before["files"][unit], after["files"][unit])
-            or hashlib.sha256(old_unit).hexdigest() != before["files"][unit]):
-        raise PermissionError("The system service definition differs from both verified package states.")
-
-    def modules(directory):
-        with descriptor(directory, DIRECTORY):
-            files = [directory / name for name in new_modules if os.path.lexists(directory / name)]
-            return {Path(path).name: digest for path, digest in managed_guard.fingerprint(files).items()}
-
-    current = modules(live)
-    if current != old_modules:
-        if current != new_modules or modules(stage) != old_modules:
-            raise PermissionError("The service files differ from both reviewed package states.")
-        with descriptor(CODE, DIRECTORY) as parent:
-            exchange(stage.name, live.name, parent)
-            os.fsync(parent)
-    if current_unit != before["files"][unit]:
-        replace_private(UNIT_PATH, old_unit, 0o644)
-    subprocess.run([SYSTEMD, "daemon-reload"], check=True, timeout=30)
-    subprocess.run([SYSTEMD, "disable", SERVICE], check=True, timeout=30)
-    guard.files = [Path(path) for path in before["files"]]
-    publish_data_boundary(guard, STATE / "pending-policy.json", before)
 
 
 def start_after_review(*, restart=False):
@@ -4395,16 +4148,10 @@ def maintain(reviewed, role=None, names=None, credential_profile=None, remove_pr
     config = owner_configuration()
     if (account.pw_uid != config["owner"] or account.pw_uid == 0
             or (not (update or rollback) and Path(__file__).resolve() != CODE / "hcm/managed_service.py")):
-        raise PermissionError("Only the installed service can perform reviewed maintenance. Start maintenance from Agents using the original protected installation.")
+        raise PermissionError("Only the installed service can perform reviewed maintenance. Start maintenance from Managed Hermes using the original protected installation.")
     runtime = runtime_for(config)
     with state_lock() as state:
         files = installed_files()
-        if update:
-            previous = managed_guard.private_record(STATE / "boundary.json")["files"]
-            for name in sorted(LEGACY_UPDATE_OMISSIONS):
-                module = CODE / "hcm" / name
-                if str(module) not in previous:
-                    files.remove(module)
         guard = managed_guard.Guard(runtime, STATE, files)
         runs = None
         if repair:
@@ -4424,7 +4171,7 @@ def maintain(reviewed, role=None, names=None, credential_profile=None, remove_pr
         if rollback:
             record = interrupted_change()
             if record["operation"] != "assign-servers" or managed_guard.reference(record) != reviewed:
-                raise PermissionError("The interrupted transaction changed after review. Refresh Agents, check the current selection and approve a new plan.")
+                raise PermissionError("The interrupted transaction changed after review. Refresh Managed Hermes, check the current selection and approve a new plan.")
             remove_setup(runtime)
             subprocess.run([SYSTEMD, "stop", SERVICE], check=True, timeout=190)
             recover_servers(guard, record)
@@ -4432,7 +4179,7 @@ def maintain(reviewed, role=None, names=None, credential_profile=None, remove_pr
             return
         remove_setup(runtime)
         if pending_maintenance():
-            raise PermissionError("Interrupted maintenance requires reviewed recovery. Review the interrupted change in Agents and complete recovery before making further changes.")
+            raise PermissionError("Interrupted maintenance requires reviewed recovery. Review the interrupted change in Managed Hermes and complete recovery before making further changes.")
         binding = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None
         if update:
             proposed = digests(payload())
@@ -4462,7 +4209,7 @@ def maintain(reviewed, role=None, names=None, credential_profile=None, remove_pr
                 runs = environment_run_reference(runtime, guard.expected)
                 if (managed_guard.reference([credential_reference, runs]) != reviewed
                         or not names or set(names) - set(current["keys"])):
-                    raise PermissionError("The selected credentials changed. Refresh Agents, check the current selection and approve a new plan.")
+                    raise PermissionError("The selected credentials changed. Refresh Managed Hermes, check the current selection and approve a new plan.")
         elif not update and managed_guard.reference(guard.expected) != reviewed:
             raise PermissionError("Review the changed installation before maintenance.")
         if guard.blocked or managed_guard.inventory(runtime, files) != guard.expected:
@@ -4476,7 +4223,6 @@ def maintain(reviewed, role=None, names=None, credential_profile=None, remove_pr
             raise PermissionError("Could not quiesce the Library copier. Close active clients, stop affected environments and wait for Library transfers to finish before maintenance.")
         guard.check()
         root = managed_runtime.verify_daemon(config["owner"])
-        roots = {key: runtime.volume(root, key) for key in managed_runtime.VOLUMES}
         no_volume_writers()
         if remove_profile:
             try:
@@ -4485,14 +4231,13 @@ def maintain(reviewed, role=None, names=None, credential_profile=None, remove_pr
             except protected_engine.EngineRefused:
                 start_after_review()
                 raise
-        saved = snapshot_installation(guard, roots, temporary=role is not None)
         guard.check()
         if remove_profile:
             journal = STATE / "pending-policy.json"
             if journal.exists():
-                raise PermissionError("An interrupted change requires review. Review the interrupted change in Agents and complete recovery before making further changes.")
-            managed_guard.durable_record(journal, {"role": role, "backup": saved.name, "reference": reviewed})
-            managed_profiles.remove(runtime, root, role, remove_profile, guard.expected, allowed, profile_reference, saved)
+                raise PermissionError("An interrupted change requires review. Review the interrupted change in Managed Hermes and complete recovery before making further changes.")
+            managed_guard.durable_record(journal, {"role": role, "reference": reviewed})
+            managed_profiles.remove(runtime, root, role, remove_profile, guard.expected, allowed, profile_reference)
             guard.check()
             journal.unlink()
             os.fsync(state)
@@ -4503,14 +4248,14 @@ def maintain(reviewed, role=None, names=None, credential_profile=None, remove_pr
             path, policy = dispatch_policy(runtime, root, role, reviewed, names, guard.expected, runs=runs)
             journal = STATE / "pending-policy.json"
             if journal.exists():
-                raise PermissionError("An interrupted policy update requires review. Review the interrupted change in Agents and complete recovery before making further changes.")
-            managed_guard.durable_record(journal, {"role": role, "backup": saved.name, "reference": reviewed})
+                raise PermissionError("An interrupted policy update requires review. Review the interrupted change in Managed Hermes and complete recovery before making further changes.")
+            managed_guard.durable_record(journal, {"role": role, "reference": reviewed})
             managed_guard.durable_record(path, policy, 0o644)
             updated = managed_guard.inventory(runtime, installed_files())
             previous = guard.expected
             allowed = {**previous, "files": {**previous["files"], **managed_guard.fingerprint([path])}}
             if updated != allowed or json.loads(path.read_bytes()) != policy:
-                raise PermissionError("The new dispatch policy could not be verified. Keep affected agents stopped and review dispatch recovery in Agents.")
+                raise PermissionError("The new dispatch policy could not be verified. Keep affected agents stopped and review dispatch recovery in Managed Hermes.")
             managed_guard.durable_record(STATE / "boundary.json", updated)
             guard.expected = updated
             guard.check()
@@ -5523,7 +5268,7 @@ def review_assignments(reference, changes, deadline):
             old = prior or {}
             candidates = server_candidates(owner)
             session = assignment_session(guard)
-            if retired_binding(old) or old.get("enabled") and old.get("version") != 2:
+            if "retired" in old or (old.get("enabled") and old.get("version") != 2):
                 raise PermissionError("Finish recovery or withdraw the old model connection first. Rescan before applying.")
             if reference != assignment_reference(guard.expected, prior, owner, candidates, session):
                 raise AssignmentRefused("assignment-stale")
@@ -5868,63 +5613,27 @@ def recover_paused_writer(reference, role):
             or Path(__file__).resolve() != CODE / "hcm/managed_service.py"):
         raise PermissionError("Use the installed service through the verified owner login.")
     runtime = runtime_for(config)
-    with state_lock() as state:
+    with state_lock():
         guard = managed_guard.Guard(runtime, STATE, installed_files())
         prior = managed_guard.private_record(MODEL_ROUTE) if MODEL_ROUTE.exists() else None
-        if retired_binding(prior) or (prior and "retired" in prior):
-            raise PermissionError("Complete the reviewed service update before connecting LM Studio.")
+        if prior and ("retired" in prior or (prior.get("enabled") and prior.get("version") != 2)):
+            raise PermissionError("Keep the environments stopped and have an administrator review the unsupported model connection.")
         if guard.blocked or pending_maintenance():
             raise PermissionError("Review the current installation before changing the route.")
         if managed_guard.inventory(runtime, installed_files()) != guard.expected:
             guard.trip()
-            raise PermissionError("The managed installation changed. Refresh Agents, check the current selection and approve a new plan.")
-        # Paused file writers belong to a role. Stopping one does not withdraw
-        # server assignments or replace the protected provider list.
-        stop_only = (bool(prior and prior.get("version") == 2)
-                     or role == "cloud" and (not prior or prior["role"] != role or not prior["enabled"]))
-        if not stop_only and (not prior or not prior["enabled"] or prior["role"] != role):
-            raise ValueError("There is no configured model route to stop. Refresh Models or stop an independent server through its own controls.")
+            raise PermissionError("The managed installation changed. Refresh Managed Hermes, check the current selection and approve a new plan.")
+        if role == "local" and (not prior or prior.get("version") != 2):
+            raise ValueError("There is no reviewed Local model route. Open Configure model servers and check the current connection.")
         expected = paused_writer_reference(guard, prior, role)
         if expected is None or expected != reference:
-            raise PermissionError("The reviewed route or paused process changed. Refresh Agents and review the current affected environment.")
-        if not stop_only and role == "local" and runtime.role("cloud", guard.expected["image"])["State"]["Running"]:
-            raise PermissionError("Stop Cloud through Agents before changing Local model authority.")
+            raise PermissionError("The reviewed route or paused process changed. Refresh Managed Hermes and review the current affected environment.")
         subprocess.run([SYSTEMD, "stop", SERVICE], check=True, timeout=190)
         guard.check()
         stopped = runtime.role(role, guard.expected["image"])
         if (stopped["Id"] != guard.expected["roles"][role]
                 or stopped["State"]["Running"] or stopped["State"]["Paused"]):
-            raise PermissionError("The reviewed writer could not be verified stopped. Preserve the files and review recovery in Agents.")
-        if stop_only:
-            start_after_review()
-            return
-        path = policy_paths()[role]
-        original_policy = path.read_bytes()
-        profiles = runtime.profiles(managed_runtime.verify_daemon(config["owner"]), role)
-        dispatch = json.loads(original_policy)["kanban"]["dispatch_profiles"]
-        next_policy = managed_inference.policy(role, profiles, dispatch)
-        record = {"role": role, "enabled": False}
-        record.update(used_ports(prior or {}))
-        if prior and "cloudServers" in prior:
-            record["cloudServers"] = prior["cloudServers"]
-        journal = STATE / "pending-policy.json"
-        rollback = {"role": role, "operation": "model-route", "before": guard.expected,
-                    "binding": prior, "policy": base64.b64encode(original_policy).decode("ascii")}
-        managed_guard.durable_record(journal, rollback)
-        try:
-            managed_guard.durable_record(path, next_policy, 0o644)
-            managed_guard.durable_record(MODEL_ROUTE, record)
-            updated = managed_guard.inventory(runtime, installed_files())
-            allowed = {**guard.expected, "files": {**guard.expected["files"], **managed_guard.fingerprint([path])}}
-            if updated != allowed:
-                raise PermissionError("The boundary changed during model activation. Stop affected work and review the security incident in Agents before continuing.")
-            managed_guard.durable_record(STATE / "boundary.json", updated)
-        except Exception:
-            recover_model_policy(guard, rollback)
-            start_after_review()
-            raise
-        journal.unlink()
-        os.fsync(state)
+            raise PermissionError("The reviewed writer could not be verified stopped. Preserve the files and open Storage & Backups and choose Review recovery.")
         start_after_review()
 
 
@@ -6267,7 +5976,7 @@ def pair_helper(operation, reviewed=None):
         elif reason == "running":
             print("Ports were not rechecked. Stop both environments and pair again to recheck.")
         elif reason == "recovery":
-            print("Ports were not rechecked. Complete recovery in Agents, then pair again.")
+            print("Ports were not rechecked. Complete recovery in Managed Hermes, then pair again.")
         elif reason == "changed":
             print("The session or pairing changed. Keep reservations, stop both environments and pair again.")
     for server in helper.report()["servers"]:
@@ -6830,7 +6539,7 @@ class RunningModel:
                 print("Cloud supervision stopped the runtime (" + type(error).__name__ + ").", file=sys.stderr, flush=True)
                 self.close()
                 self.failures["cloud"] = (OWN_SERVER if str(error) == OWN_SERVER else
-                                          "Cloud settings could not be verified. Review the provider in Agents.")
+                                          "Cloud settings could not be verified. Review the provider in Managed Hermes.")
 
     def network_problem(self):
         """Why Cloud cannot start on this network, or None. NAT cannot change without restarting WSL."""
@@ -6976,7 +6685,7 @@ class RunningModel:
             except managed_runtime.RuntimeRefused:
                 pass
         if not managed_guard.halt([identity]):
-            raise managed_runtime.RuntimeRefused("The approved environment could not be stopped. Close Desktop and active Hermes sessions before stopping the environment in Agents.")
+            raise managed_runtime.RuntimeRefused("The approved environment could not be stopped. Close Desktop and active Hermes sessions before stopping the environment in Managed Hermes.")
         retire_session()
 
     def approved(self, current):
@@ -6996,7 +6705,7 @@ class RunningModel:
         provider_detail = None
         notes = None
         if current[role]["State"].get("Paused"):
-            notes = "Review paused writer recovery in Agents."
+            notes = "Review paused writer recovery in Managed Hermes."
         elif role == "cloud" and current[role]["HostConfig"].get("Dns") != list(managed_runtime.CLOUD_DNS):
             notes = OLD_CLOUD
         elif role == "cloud" and (self.network_problem() or self.boundary is None):
@@ -7032,7 +6741,7 @@ class RunningModel:
                 notes = "Restored Cloud choices require verified fresh sign-in before launch."
         active = [name for name, item in current.items() if item["State"]["Running"]]
         if len(active) > 1 or (active and (active[0] != self.role or not self.approved(current[active[0]]))):
-            notes = "The active roles could not be reconciled. Review the protection incident in Agents."
+            notes = "The active roles could not be reconciled. Review the protection incident in Managed Hermes."
         reference = (managed_guard.reference([role, model_reference(self.guard.expected, record), runs, fingerprint])
                      if notes is None else None)
         other = active[0] if len(active) == 1 and active[0] != role else None
@@ -7043,7 +6752,7 @@ class RunningModel:
                 switch = managed_guard.reference(["switch", reference, other, workers, digest])
             except (ValueError, managed_runtime.RuntimeRefused):
                 reference = None
-                notes = "Could not verify active workers. Refresh Agents and review the current session before switching."
+                notes = "Could not verify active workers. Refresh Managed Hermes and review the current session before switching."
         return {"actionReference": reference, "switchReference": switch, "switchFrom": other, "switchWorkers": workers,
                 "launchReason": notes, "providerState": provider, "providerDetail": provider_detail}, record, fingerprint
 
@@ -7062,7 +6771,7 @@ class RunningModel:
                 raise PermissionError("Could not confirm the gateway record. Check protected storage before starting.")
         except (OSError, RuntimeError, ValueError, KeyError):
             self.close()
-            self.failures.setdefault(role, "The protected runtime could not start. Review the environment in Checks.")
+            self.failures.setdefault(role, "The protected runtime could not start. Review the environment in System status.")
             raise
 
     def open_cloud(self, fingerprint):
@@ -7108,14 +6817,14 @@ class RunningModel:
             fingerprint, verdict, _detail = review_cloud_provider(runtime)
             if verdict not in {"absent", "configured"}:
                 print(f"Cloud provider verification returned {verdict}.", file=sys.stderr, flush=True)
-                raise PermissionError("Cloud cannot verify an allowed provider. Review the provider in Agents.")
+                raise PermissionError("Cloud cannot verify an allowed provider. Review the provider in Managed Hermes.")
             current = managed_runtime.cloud_policy_fingerprint(home)
             if current == observed:
                 if fingerprint == current:
                     return fingerprint
                 break  # The reader returned stale evidence for unchanged files.
             observed = current
-        raise PermissionError("Cloud settings changed during review. Check the provider in Agents.")
+        raise PermissionError("Cloud settings changed during review. Check the provider in Managed Hermes.")
 
     def verify_cloud_provider(self):
         runtime = self.guard.runtime
@@ -7134,7 +6843,7 @@ class RunningModel:
         try:
             guidance(role, create=True)
         except (OSError, RuntimeError):
-            self.failures[role] = "Unexpected protected folder guidance. Keep this environment stopped and review service recovery in Checks."
+            self.failures[role] = "Unexpected protected folder guidance. Keep this environment stopped and review service recovery in System status."
             raise
 
     def local_routes(self, record, work, *, launching=False):
@@ -7145,7 +6854,7 @@ class RunningModel:
         profiles = runtime.profiles(managed_runtime.verify_daemon(runtime.owner), "local")
         current = json.loads(policy_paths()["local"].read_bytes())
         if current != assignment_policy(servers, profiles, current["kanban"]["dispatch_profiles"]):
-            raise PermissionError("The locked Local list changed. Review the installation in Checks.")
+            raise PermissionError("The locked Local list changed. Review the installation in System status.")
         review_local_choices(runtime, profiles, current["providers"])
         return self.server_routes("local", record, servers, work, launching)
 
@@ -7215,7 +6924,7 @@ class RunningModel:
         current = guard.runtime.role(role, guard.expected["image"])
         state = current["State"]
         if current["Id"] != identity or not state["Running"] or not state["Pid"]:
-            raise managed_runtime.RuntimeRefused("The reviewed Hermes environment did not start. Check Docker, the approved image in Agents and server status in Models.")
+            raise managed_runtime.RuntimeRefused("The reviewed Hermes environment did not start. Check Docker, the approved image in Managed Hermes and server status in Models.")
         self.verify_no_interop(identity)
         self.attach_routes(record, identity, state, routes, directory)
         self.approval = (identity, state["Pid"], state["StartedAt"])
@@ -7414,7 +7123,7 @@ class RunningModel:
                     if not running and self.approval is None and not self.guard.blocked:
                         # A reviewed Stop can complete during readiness.
                         raise PermissionError("The gateway stopped during startup.") from error
-                    self.failures.setdefault(role, "The protected gateway failed to start. Review Checks and reopen Desktop.")
+                    self.failures.setdefault(role, "The protected gateway failed to start. Open System status and reopen Desktop.")
                     print("Desktop gateway readiness failed for " + role + " (" + type(error).__name__ + ").",
                           file=sys.stderr, flush=True)
                     if not running:
@@ -7428,7 +7137,7 @@ class RunningModel:
                 try:
                     self.verify_cloud_provider()
                 except (OSError, ValueError, RuntimeError) as error:
-                    self.failures["cloud"] = "Cloud settings changed. Review the provider in Agents."
+                    self.failures["cloud"] = "Cloud settings changed. Review the provider in Managed Hermes."
                     print("Cloud settings reread failed (" + type(error).__name__ + ").", file=sys.stderr, flush=True)
                     self.close()
                     raise
@@ -7465,7 +7174,7 @@ class RunningModel:
         with self.guard.lock:
             self.guard.check()
             if not reference or reference != self.stop_reference(role):
-                raise PermissionError("The running role changed. Rescan Agents before confirming Stop.")
+                raise PermissionError("The running role changed. Rescan Managed Hermes before confirming Stop.")
             self.stop_verified()
 
     def restart(self, role, reference):
@@ -7627,13 +7336,13 @@ class RunningModel:
             except (OSError, ValueError, RuntimeError) as error:
                 print("Cloud supervision stopped the runtime (" + type(error).__name__ + ").", file=sys.stderr, flush=True)
                 self.close()
-                self.failures["cloud"] = "Cloud settings could not be verified. Review the provider in Agents."
+                self.failures["cloud"] = "Cloud settings could not be verified. Review the provider in Managed Hermes."
         if self.channels:
             role = self.role
             current = self.guard.runtime.role(self.role, self.guard.expected["image"])
             if not current["State"]["Running"] or not self.approved(current):
                 self.close()
-                self.failures[role] = "The runtime changed. Review the affected environment in Checks."
+                self.failures[role] = "The runtime changed. Review the affected environment in System status."
                 return
             self.inspection_pass += 1
             deadline = time.monotonic() + self.CHECK_SECONDS
@@ -7652,7 +7361,7 @@ def file_access():
     # Hold through the final streamed byte, including independent socket clients.
     with state_lock(shared=True):
         if pending_maintenance() or os.path.lexists(RETAINED):
-            raise PermissionError("Review pending recovery in Agents before accessing files.")
+            raise PermissionError("Review pending recovery in Managed Hermes before accessing files.")
         yield
 
 
@@ -7693,7 +7402,7 @@ def serve():
             config = owner_configuration()
             runtime = runtime_for(config)
             managed_guard.Guard(runtime, STATE, installed_files()).trip()
-        raise PermissionError("Interrupted maintenance. Preserve the verified backup for recovery. Review the interrupted change in Agents and complete recovery before making further changes.")
+        raise PermissionError("Interrupted maintenance. Keep both environments stopped. Preserve the remaining files and have an administrator review the protected record before restoring from your own backup.")
     configuration = owner_configuration()
     runtime = runtime_for(configuration)
     guard = managed_guard.Guard(runtime, STATE, installed_files())
@@ -7753,13 +7462,13 @@ def serve():
             guard.copier(CODE)
             try:
                 if lifecycle.pending.exists():
-                    raise PermissionError("Review interrupted folder maintenance in Agents.")
+                    raise PermissionError("Review interrupted folder maintenance in Managed Hermes.")
                 runtime.assign_folders(remember, assignments)
                 folder_issue = None
             except managed_runtime.RetainedFolderRefused as error:
                 folder_issue = str(error)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                folder_issue = "The profile folder assignment is unresolved. Review the original profile assignment in Agents."
+                folder_issue = "The profile folder assignment is unresolved. Review the original profile assignment in Managed Hermes."
 
     def status():
         # Candidate discovery can wait on a different Windows connection. Never
@@ -7818,7 +7527,7 @@ def serve():
         if not binding or not binding.get("enabled") or binding.get("version") == 2:
             evidence["serverMode"] = server_mode(binding, runtime.owner)
             if binding != prior or model.helper.code is not pairing:
-                raise PermissionError("Server assignments or pairing changed. Refresh Agents.")
+                raise PermissionError("Server assignments or pairing changed. Refresh Managed Hermes.")
             if session_verified:
                 evidence["serverReview"] = assignment_reference(guard.expected, binding, runtime.owner, candidates, active)
                 if active:
@@ -7891,7 +7600,7 @@ def serve():
             row["personalHints"] = [name for name in hints if hints[name]]
             row["unverifiedHints"] = [name for name in hints if hints[name] is None]
             if sorted(profiles) != row["profiles"]:
-                raise PermissionError("Profiles changed during the scan. Refresh Agents, check the current selection and approve a new plan.")
+                raise PermissionError("Profiles changed during the scan. Refresh Managed Hermes, check the current selection and approve a new plan.")
             if (role == "local" and binding and binding.get("version") == 2
                     and any(item["authority"]["role"] == role for item in binding["servers"].values())):
                 row["reason"] = model.failures.get(role, "")
@@ -7983,7 +7692,7 @@ def serve():
             root = guard.check()
             if store == "imports":
                 if not os.path.samestat(os.fstat(home), runtime.volume(root, "cloud-home").stat()):
-                    raise PermissionError("Cloud home changed. Review the installation in Agents.")
+                    raise PermissionError("Cloud home changed. Review the installation in Managed Hermes.")
                 store = "library"  # Verify the shared private staging descriptor.
             with runtime.stores(root=root) as current:
                 for new, old in ((current[store].root, stores[store].root),
@@ -8010,7 +7719,7 @@ def serve():
             profiles = runtime.profiles(managed_runtime.verify_daemon(configuration["owner"]), role)
             recorded = managed_folders.bindings(assignments, role)
             if folder_issue or lifecycle.pending.exists():
-                raise PermissionError(folder_issue or "Review interrupted folder maintenance in Agents.")
+                raise PermissionError(folder_issue or "Review interrupted folder maintenance in Managed Hermes.")
             return {name.casefold() for name in (*profiles, *recorded)}
 
         def review_profile_removal(role, name):
@@ -8088,7 +7797,7 @@ def main():
     parser.add_argument("--key-selection")
     args = parser.parse_args()
     if os.geteuid() != 0:
-        raise SystemExit("The protected service operation requires the system installer. Launch protected setup from Agents as the original owner.")
+        raise SystemExit("The protected service operation requires the system installer. Launch protected setup from Managed Hermes as the original owner.")
     try:
         if os.path.lexists(CONFIG):
             owner_configuration()

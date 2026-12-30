@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import secrets
-import shutil
 import socket
 import subprocess
 import tarfile
@@ -336,15 +335,6 @@ class Exercise(Lifecycle):
 
     def refusals(self, args):
         self.refuse(args, "agent-unavailable", "agent-offline")
-        # A sparse synthetic input exceeds real free space without filling the disk.
-        path = self.home("local") / "sparse-input"
-        with path.open("xb") as output:
-            output.truncate(shutil.disk_usage(PROTECTED).free + 1024**3)
-        try:
-            assert path.stat().st_blocks < 1024
-            self.refuse(args, "storage-full")
-        finally:
-            path.unlink()
 
     def newer_work(self, marker, archive):
         try:

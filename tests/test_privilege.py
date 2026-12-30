@@ -664,6 +664,36 @@ class LifecyclePlanTest(unittest.TestCase):
         self.assertEqual(plan, current_plan(self.state, plan))
         return plan
 
+    def test_maintenance_prompts_describe_the_approved_effect(self):
+        profile = "research"
+        cases = (
+            ("remove-profile", dict(environment="local", profile=profile),
+             "Deleting the profile Local Hermes / research and its private sessions is permanent. Make a backup first and save any keys separately."),
+            ("credentials", dict(environment="local", profile=profile, keys=["TOKEN"]),
+             "Deleting the selected saved keys from Local Hermes / research is permanent. Back up the keys separately first because HCM backups exclude them."),
+            ("dispatch", dict(environment="local", profiles=[profile]), "Set the Local Kanban dispatch list."),
+            ("cloud-provider-online", dict(environment="cloud"), "Open Cloud network access to sign in to a Hermes provider."),
+            ("cloud-provider", dict(environment="cloud"), "Open Hermes provider settings without network access."),
+        )
+        for operation, kwargs, effect in cases:
+            with self.subTest(operation=operation):
+                self.assertEqual(self.plan(operation, **kwargs)["effect"], effect)
+
+    def test_restore_prompt_distinguishes_a_clean_destination_and_replacement(self):
+        source = self.state / "restore.zip"
+        self.make_reviewed_zip(source)
+        candidate = {"version": "1.2.3"}
+        with patch("hcm.agent_release.identity", return_value=candidate):
+            for reference, kwargs, effect in (
+                (None, dict(agent=candidate), "Install managed Hermes and restore the selected backup."),
+                (None, dict(destination_reference="a" * 64), "Replace both homes and stores with the selected backup."),
+                ("a" * 64, {}, "Continue the interrupted restore using the same ZIP."),
+            ):
+                with self.subTest(effect=effect):
+                    plan = privilege.managed_plan(self.state, "nonce", "portable-restore", reference,
+                                                  source=str(source), **kwargs)
+                    self.assertEqual(plan["effect"], effect)
+
     def test_external_zip_reports_only_fixed_refusals_to_terminal_and_activity(self):
         for op, marker in (("portable-inspect", "restore-preparation"), ("portable-restore", "agent-unavailable"),
                            ("portable-restore", "private-marker")):

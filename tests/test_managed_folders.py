@@ -214,31 +214,10 @@ class FolderTests(unittest.TestCase):
             with self.subTest(attack=attack), self.assertRaises(backup.BackupRejected):
                 backup.check_portable(altered, self.root, 1000000, classify=classify, summary=manifest["about"])
 
-    def test_states_and_cleanup(self):
+    def test_folder_assignment_states(self):
         listing = self.request("GET", "list", "library")[1]
         self.assertEqual({row["name"]: row["folderStatus"] for row in listing["entries"]},
                          {"default": "active", "retired": "retained", "other": "unassigned", "changed": "review"})
-        for path in ("default", "retired", "retired/empty", "other", "changed"):
-            (self.base / path / "README.md").write_bytes(managed_runtime.LEGACY_CLOUD_GUIDE)
-        cleanup = lambda: managed_folders.remove_guides(self.lifecycle.stores["library"], self.profiles["cloud"], self.lifecycle.records)
-        cleanup()
-        for name in ("default", "retired"):
-            self.assertFalse((self.base / name / "README.md").exists())
-        for name in ("other", "changed", "retired/empty"):
-            self.assertTrue((self.base / name / "README.md").exists())
-        guide = self.folder / "README.md"
-        guide.write_text("owner edits")
-        cleanup()
-        self.assertEqual(guide.read_text(), "owner edits")
-        guide.unlink()
-        guide.symlink_to(self.base / "other/README.md")
-        cleanup()
-        self.assertTrue(guide.is_symlink())
-        guide.unlink()
-        guide.hardlink_to(self.base / "other/README.md")
-        cleanup()
-        self.assertTrue(guide.exists())
-
     def test_private_portable_archive_keeps_only_admitted_bytes_in_both_stores(self):
         import hashlib
 

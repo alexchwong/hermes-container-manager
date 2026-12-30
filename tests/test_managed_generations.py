@@ -21,6 +21,10 @@ from hcm.privilege import current_plan, managed_plan
 
 
 class AgentSwitchTest(unittest.TestCase):
+    def setUp(self):
+        self.volume_digests = dict.fromkeys(managed_runtime.VOLUMES, "a" * 64)
+        self.enterContext(patch.object(managed_backup, "tree_digest", return_value="a" * 64))
+
     def test_stale_and_non_newer_upgrade_requests_leave_workloads_running(self):
         from test_guided_setup import agent_candidate
 
@@ -68,19 +72,11 @@ class AgentSwitchTest(unittest.TestCase):
               patch.object(service, "agent_switch_reference") as reference,
               patch.object(service.agent_release, "review", return_value=receipt),
               patch.object(service, "quiesce") as stop,
-              patch.object(service, "held_controls", return_value=None),
-              patch.object(service, "verify_private_backup"),
               patch("builtins.input", side_effect=AssertionError("Unexpected terminal approval")),
-              patch.object(managed_backup, "tree_bytes", return_value=0),
-              patch.object(managed_backup, "require_space") as space,
               patch.object(managed_runtime.ManagedDocker, "image", side_effect=managed_runtime.ImageMissing("missing predecessor"))):
             guard.return_value.expected = observed
             deadline = int(time.monotonic()) + 45
             reference.return_value = ("reviewed", "1.0.0", None)
-            space.side_effect = OSError(errno.ENOSPC, "fixture full disk")
-            with self.assertRaises(OSError):
-                service.change_agent("agent-upgrade", "reviewed", deadline, receipt)
-            space.side_effect = None
             with self.assertRaisesRegex(PermissionError, "verified predecessor"):
                 service.change_agent("agent-rollback", "reviewed", deadline)
             reference.return_value = ("reviewed", "1.3.0", predecessor)
@@ -116,7 +112,7 @@ class AgentSwitchTest(unittest.TestCase):
         record = {"phase": "switching", "before": old, "after": after, "originals": originals,
                   "beforeOwner": base64.b64encode(original_owner).decode(),
                   "afterOwner": base64.b64encode(changed_owner).decode(),
-                  "root": str(directory), "transaction": transaction, "volumes": {}}
+                  "root": str(directory), "transaction": transaction, "volumes": {}, "volumeDigests": self.volume_digests}
 
         def engine(kind, *args):
             if kind == "container":
@@ -157,7 +153,7 @@ class AgentSwitchTest(unittest.TestCase):
         roles = {name: "new-" + name for name in managed_runtime.ROLES}
         originals = {name: "old-" + name for name in service.AGENT_RESOURCES}
         archives = ["hcm-agent-" + transaction + "-" + name for name in originals]
-        record = {"phase": "committed", "transaction": transaction, "originals": originals,
+        record = {"phase": "committed", "volumeDigests": self.volume_digests, "transaction": transaction, "originals": originals,
                   "before": {"image": "old"}, "after": {"image": "new", "roles": roles},
                   "root": "/docker", "volumes": {}, "newCopier": "new-copier", "afterOwner": "e30="}
         runtime = Mock()
@@ -184,7 +180,7 @@ class AgentSwitchTest(unittest.TestCase):
             with self.subTest(change=change):
                 runtime = Mock(owner=1000)
                 runtime.volume_inventory.return_value = {"cloud-home": "data"}
-                record = {"phase": "committed", "transaction": "f" * 32, "originals": originals,
+                record = {"phase": "committed", "volumeDigests": self.volume_digests, "transaction": "f" * 32, "originals": originals,
                           "before": {"image": "old"}, "after": {"image": "new", "roles": roles},
                           "root": str(directory), "volumes": runtime.volume_inventory.return_value,
                           "newCopier": "new-copier", "afterOwner": "e30="}
@@ -213,6 +209,40 @@ class AgentSwitchTest(unittest.TestCase):
                         self.assertEqual(journal.read_bytes(), b"recorded switch")
                     publish.assert_not_called()
                     self.assertTrue(all(call.args[:2] == ("container", "ls") for call in engine.call_args_list))
+
+    def test_switch_checks_protected_contents_before_touching_containers(self):
+        service = managed_service
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Mock(owner=1000, installation="fixture")
+        volumes = {}
+        for key in managed_runtime.VOLUMES:
+            volumes[key] = root / key
+            volumes[key].mkdir()
+        runtime.volume.side_effect = lambda docker_root, name: volumes[name]
+        runtime.volume_inventory.return_value = {key: managed_backup.identity(path) for key, path in volumes.items()}
+        journal = root / service.DATA_JOURNAL
+        for phase in ("switching", "committed"):
+            for digests, code in ((None, "recovery-changed"), ({}, "recovery-changed"),
+                                  ({**self.volume_digests, "safe": "b" * 64}, None)):
+                with self.subTest(phase=phase, digests=bool(digests), code=code):
+                    record = dict(phase=phase, root=str(root), volumes=runtime.volume_inventory.return_value,
+                                  before={}, after={}, volumeDigests=digests)
+                    managed_guard.durable_record(journal, record)
+                    with (patch.object(service, "STATE", root),
+                          patch.object(service, "agent_switch_runtime", return_value=runtime),
+                          patch.object(service, "no_volume_writers"),
+                          patch.object(managed_runtime, "verify_daemon", return_value=root),
+                          patch.object(managed_runtime, "run_engine") as docker):
+                        if code:
+                            with self.assertRaises(protected_engine.EngineRefused) as refused:
+                                service.finish_agent_switch(record)
+                            self.assertEqual(refused.exception.code, code)
+                        else:
+                            with self.assertRaisesRegex(PermissionError, "Protected data changed"):
+                                service.finish_agent_switch(record)
+                        docker.assert_not_called()
+                    self.assertEqual(managed_guard.private_record(journal), record)
+                    self.assertFalse((root / "maintenance-copies").exists())
 
     def test_current_portable_source_must_name_an_approved_repository(self):
         reference = "docker.io/nousresearch/hermes-agent@sha256:" + "f" * 64
@@ -561,13 +591,9 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual([line for line in managed_service.UNIT.splitlines() if line.startswith("KillMode=")],
                          ["KillMode=mixed"])
         self.assertNotIn("SendSIGKILL=no", managed_service.UNIT)
-        for older in (managed_service.UNIT.encode(), managed_service.REVISION_8.encode(),
-                      managed_service.REVISION_5.encode(), managed_service.REVISION_4.encode(),
-                      managed_service.UNIT_WITH_LOOPBACK.encode()):
-            self.assertTrue(managed_backup.compatible(revision(older), current, units))
-        self.assertFalse(managed_backup.compatible(revision(managed_service.PREVIOUS_UNIT.encode()), current, units))
-        self.assertFalse(managed_backup.compatible(current, revision(units[1]), units))
-        self.assertFalse(managed_backup.compatible(revision(b"unknown"), current, units))
+        self.assertTrue(managed_backup.compatible(current, current, units))
+        self.assertFalse(managed_backup.compatible(revision(b"older unit"), current, units))
+        self.assertFalse(managed_backup.compatible(current, revision(b"unknown"), units))
         for changed in ("drift", None):
             other = revision(units[0])
             if changed:
@@ -703,7 +729,7 @@ class ServiceUpdateTest(unittest.TestCase):
         self.enterContext(patch.object(service, "owner_configuration", return_value={"owner": 1001}))
         self.enterContext(patch.object(service.pwd, "getpwuid", return_value=Mock(pw_uid=1001)))
         self.enterContext(patch.object(service.sys.stdin, "isatty", return_value=True))
-        self.enterContext(patch.multiple(service, UNIT_PATH=unit, SUPPORTED_UNITS={b"installed"}, LEGACY_UPDATE_OMISSIONS=set()))
+        self.enterContext(patch.multiple(service, UNIT_PATH=unit, SUPPORTED_UNITS={b"installed"}))
         self.enterContext(patch.object(service, "payload", return_value=payload))
         self.enterContext(patch.object(service, "runtime_for", return_value=self.runtime))
         self.enterContext(patch.object(service, "installed_files", return_value=[unit]))
@@ -739,6 +765,52 @@ class ServiceUpdateTest(unittest.TestCase):
         with patch.object(service, "installed_payload_matches", return_value=False):
             service.repair_service(package)
         update.assert_called_once_with(guard, package, runs=None)
+
+    def test_update_retires_old_copies_after_own_cleanup(self):
+        service = managed_service
+        roots = {home: self.state / home for home in managed_backup.HOMES}
+        for home, root in roots.items():
+            root.mkdir()
+            (root / "history").write_text(home)
+        unit = self.state / "service"
+        unit.write_bytes(b"installed unit")
+        before = {"files": {str(unit): hashlib.sha256(unit.read_bytes()).hexdigest()},
+                  "installation": self.runtime.installation}
+        old = managed_backup.snapshot(self.state, roots, before, temporary=True)
+        payload = {service.SERVICE: b"reviewed unit"}
+        after = {**before, "files": {str(unit): service.digests(payload)[service.SERVICE]}}
+        guard = Mock(expected=before, runtime=self.runtime)
+        self.runtime.profiles.return_value = {}
+        cleanup = self.state / service.CLEANUP
+
+        def activate(*_):
+            self.assertTrue(old.exists())
+            self.assertTrue((self.state / "pending-policy.json").exists())
+            service.move_record("pending-policy.json", service.CLEANUP)
+
+        def interrupt(*_):
+            self.assertTrue(old.exists())
+            raise SystemExit("interrupted before activation")
+
+        with (patch.multiple(service, UNIT_PATH=unit, CODE=self.state, SUPPORTED_UNITS=(b"installed unit",)),
+              patch.object(service, "payload", return_value=payload),
+              patch.object(service, "home_roots", return_value=roots),
+              patch.object(service, "archive_binding", return_value={
+                  "owner": self.runtime.owner, "installation": self.runtime.installation, "runtime": "fixture"}),
+              patch.object(service, "guidance", return_value=None), patch.object(service, "quiesce"),
+              patch.object(service, "stage_package"), patch.object(service, "select_package"),
+              patch.object(service, "restore_update"), patch.object(service, "activate_update", side_effect=activate),
+              patch.object(managed_runtime, "verify_daemon", return_value=self.state),
+              patch.object(managed_guard, "inventory", return_value=after)):
+            reviewed = managed_guard.reference(service.digests(payload))
+            service.update_service(guard, reviewed)
+            self.assertFalse(cleanup.exists())
+            self.assertFalse(old.exists())
+            old = managed_backup.snapshot(self.state, roots, before, temporary=True)
+            with patch.object(service, "activate_update", side_effect=interrupt), self.assertRaises(SystemExit):
+                service.update_service(guard, reviewed)
+            self.assertTrue(old.is_dir())
+            self.assertTrue((self.state / "pending-policy.json").exists())
 
     def test_update_reserves_archive_and_two_staged_home_pairs_before_stopping(self):
         roots = {}
@@ -782,7 +854,7 @@ class ServiceUpdateTest(unittest.TestCase):
               patch.object(service, "owner_configuration", return_value={"owner": 1001}),
               patch.object(service.pwd, "getpwuid", return_value=Mock(pw_uid=1001)),
               patch.object(service, "runtime_for", return_value=self.runtime),
-              patch.multiple(service, UNIT_PATH=unit, SUPPORTED_UNITS={b"installed"}, LEGACY_UPDATE_OMISSIONS=set()),
+              patch.multiple(service, UNIT_PATH=unit, SUPPORTED_UNITS={b"installed"}),
               patch.object(service, "installed_files", return_value=[]),
               patch.object(service, "payload", return_value=package),
               patch.object(managed_guard, "inventory", return_value=boundary),
@@ -837,6 +909,12 @@ class ServiceUpdateTest(unittest.TestCase):
         def inventory(*_):
             return {"files": {}, "volumes": {home: managed_backup.identity(path) for home, path in roots.items()}}
 
+        leftover = managed_backup.snapshot(self.state, roots, {"installation": self.runtime.installation},
+                                           temporary=True)
+        unknown = leftover.parent / ("e" * 32)
+        unknown.mkdir(mode=0o700)
+        marker = unknown / "owner-data"
+        marker.write_text("keep")
         before = inventory()
         record = {"operation": service.UPDATE_OPERATION, "phase": "saved", "archive": archive, "generations": [],
                   "before": before, "after": before, "folders": None, "package": None}
@@ -904,6 +982,7 @@ class ServiceUpdateTest(unittest.TestCase):
                 service.finish_update(self.runtime, record)
             self.assertEqual(cleanup_changed.exception.code, "restore-files-changed")
             self.assertTrue(cleanup.exists())
+            self.assertTrue(leftover.is_dir())
             (held / "new-data").unlink()
             archive_path, _, _ = managed_backup.archive_paths(self.state, archive)
             with archive_path.open("r+b") as output:
@@ -915,6 +994,8 @@ class ServiceUpdateTest(unittest.TestCase):
             self.assertFalse(cleanup.exists())
             self.assertEqual((cloud / "recent").read_text(), "live work")
             self.assertFalse(archive_path.exists())
+            self.assertFalse(leftover.exists())
+            self.assertEqual(marker.read_text(), "keep")
 
     def test_update_recovery_after_interrupted_exchanges(self):
         service = managed_service

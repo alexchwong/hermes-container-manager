@@ -8,7 +8,7 @@ import re
 import shutil
 import stat
 
-from hcm import discovery, maintenance, models, services, versions
+from hcm import discovery, hermes_assets, models, services, versions
 
 
 def binaries(commands, candidates):
@@ -356,16 +356,16 @@ def docker_compatibility(api):
 
 
 def scan(home, state, platform):
-    assets = maintenance.detected_assets(home, state)
+    launchers = hermes_assets.discovered_launchers(home)
     native = "WSL2" not in platform
     parts = packages(compare=native)
     checkout = home / ".hermes/hermes-agent"
-    paths = [p for row in assets["hermes"] for p in row.values() if p]
+    paths = list(dict.fromkeys([*launchers, *(path for path in launchers.values() if path)]))
     if (checkout / "hermes_cli").is_dir():
         paths.append(checkout)
     parts["hermes"] = component(paths)
     if native and paths:
-        sources = {row["checkout"] for row in assets["hermes"]}
+        sources = set(launchers.values())
         if checkout in paths:
             sources.add(str(checkout))
         if len(sources) == 1 and None not in sources:
@@ -381,29 +381,29 @@ def scan(home, state, platform):
     gateway = services.GATEWAY_UNIT
     user_names = {
         gateway,
-        *assets["userGateways"],
+        *(discovery.gateway_names(user=True) or []),
         *(
             p.name
             for p in unit_root.glob("hermes-gateway*.service")
             if re.fullmatch("hermes-gateway[-a-z0-9]*[.]service", p.name)
         ),
     }
-    system_names = {gateway, *assets["gateways"]}
+    system_names = {gateway, *(discovery.gateway_names() or [])}
     system_loads = {}
     user, known = unit_details(home, user_names, True, loads={} if native else None)
     system, system_known = unit_details(home, system_names | set(SYSTEM_MODEL_UNITS if native else SYSTEM_MODEL_UNITS[:1]),
                                         False, loads=system_loads if native else None)
-    assets["userGateways"] = sorted(
+    user_gateways = sorted(
         name for name in user if name in user_names and name.startswith("hermes-gateway")
     )
-    assets["gateways"] = sorted(name for name in system if name in system_names)
+    system_gateways = sorted(name for name in system if name in system_names)
     gateway_paths = [
         units[n]["path"]
-        for units, names in ((user, assets["userGateways"]), (system, assets["gateways"]))
+        for units, names in ((user, user_gateways), (system, system_gateways))
         for n in names
         if units[n]["path"]
     ]
-    installed = assets["userGateways"] or assets["gateways"]
+    installed = user_gateways or system_gateways
     parts["gateway"] = component(
         gateway_paths,
         "Installed" if installed else "Not detected" if known and system_known else "Unknown",
@@ -420,8 +420,6 @@ def scan(home, state, platform):
         studio_installs = installation_details(parts["studio"]["paths"])
         parts["studio"]["newestInstalledVersion"] = newest_version(studio_installs)
         parts["studio"]["installations"] = list(studio_installs.values())
-        for copy in parts["studio"]["installations"]:
-            copy["trashEligible"] = bool(versions.studio_copy(home, copy["path"]))
         for key, fields in inference_runtime(home.stat().st_uid, studio_installs).items():
             parts[key].update(fields)
         parts["units"]["scopes"] = {
@@ -445,7 +443,7 @@ def scan(home, state, platform):
         [*services.ENGINE, "ps", "--all", "--format", "state:{{.State}}"])) if engine else None
     parts["docker"] = component(
         docker.pop("paths"),
-        "Installed" if assets["docker"] or engine else "Not detected" if absence == "absent" else "Unknown",
+        "Installed" if discovery.docker_packages() or engine else "Not detected" if absence == "absent" else "Unknown",
         version=engine or None, compatibility=docker_compatibility(api), engineApi=api or None,
         absence=absence, connection=connection, containerCounts=counts, **docker,
     )
@@ -467,7 +465,6 @@ def scan(home, state, platform):
     return {
         **extra,
         "parts": parts,
-        "assets": assets,
         "member": member,
         "home": str(home),
     }

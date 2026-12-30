@@ -10,7 +10,7 @@ import unittest
 import hcm
 
 import test_server
-from hcm import dispatch, hermes_assets, maintenance, privilege, server, services
+from hcm import maintenance, privilege, server, services
 
 # Former module lookups. None of these whole functions had retained import aliases.
 WHOLE = {
@@ -54,22 +54,20 @@ def guarded(test, session, *, control=False):
         if control:
             bindings.enter_context(patch.object(services, "read_state", trap("hcm.services.read_state")))
         else:
-            # The deleted parent module exists only during this guarded journey.
-            privacy = ModuleType("hcm.privacy")
-            bindings.enter_context(patch.dict(sys.modules, {"hcm.privacy": privacy}))
-            bindings.enter_context(patch.object(hcm, "privacy", privacy, create=True))
+            # Supply the deleted parents only for these traps.
+            for name in ("privacy", "dispatch"):
+                module = ModuleType("hcm." + name)
+                bindings.enter_context(patch.dict(sys.modules, {module.__name__: module}))
+                bindings.enter_context(patch.object(hcm, name, module, create=True))
             for module, names in WHOLE.items():
                 for name in names.split():
                     symbol = f"hcm.{module}.{name}"
                     bindings.enter_context(patch(symbol, trap(symbol), create=True))
             # Check action selection only after HTTP refusal gates. The public
             # refusal paths and direct negative tests must remain callable.
-            branch(dispatch, "preview", lambda home, names: True)
-            branch(dispatch, "run", lambda home, state, plan, record: True)
             branch(services, "preview", lambda home, kind: kind in ("engine", "desktop"))
             branch(maintenance, "preview", lambda home, state, data:
                    data.get("action") in ("image", "hermes-update", "hermes-replace"))
-            branch(hermes_assets, "preview", lambda home, state, data: data.get("action") == "hermes-replace")
             for module in (privilege, server):
                 bindings.enter_context(patch.object(module, "legacy_gateway_plan",
                     trap(module.__name__ + ".legacy_gateway_plan"), create=True))

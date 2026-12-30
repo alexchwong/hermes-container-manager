@@ -49,33 +49,6 @@ def classify(files, name, profiles, known):
     return "active" if record.get("profile") == profiles[name] else "review"
 
 
-def remove_guides(files, profiles, records):
-    """Called only while gated and stopped during the first reviewed upgrade."""
-    known = bindings(records, "cloud")
-    guide = runtime.LEGACY_CLOUD_GUIDE
-    for name in known:
-        if classify(files, name, profiles, known) not in ("active", "retained"):
-            continue
-        with files.directory([name]) as folder:
-            if directory_identity(folder) != known[name]["folder"] or not runtime.agent_folder(folder, files.root):
-                continue
-            try:
-                with descriptor("README.md", os.O_PATH | os.O_NOFOLLOW, folder) as entry:
-                    info = os.fstat(entry)
-                    if (not regular_file(info) or mount_identity(entry) != files.mount
-                            or (info.st_uid, info.st_gid) != runtime.AGENT or info.st_size != len(guide)):
-                        continue
-                    with descriptor(f"/proc/self/fd/{entry}", os.O_RDONLY) as source:
-                        if os.read(source, len(guide) + 1) != guide:
-                            continue
-                    if signature(os.stat("README.md", dir_fd=folder, follow_symlinks=False)) != signature(info):
-                        continue
-                    os.unlink("README.md", dir_fd=folder)
-                    os.fsync(folder)
-            except FileNotFoundError:
-                continue
-
-
 def archives(files):
     with os.scandir(files.staging) as entries:
         return sorted(({"id": entry.name, "name": match[1], "created": int(match[2])}

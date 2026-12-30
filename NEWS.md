@@ -1,5 +1,7 @@
 # Development
 
+- Profile and saved-key removal warn of permanent loss. Dispatch and Agent switches no longer create recovery copies.
+
 - Approving LM Studio on Ubuntu no longer asks for a checksum. HCM records it on approval.
 
 - Portable ZIP checks distinguish a missing Agent image or Docker failure from a damaged backup.

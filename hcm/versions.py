@@ -1,19 +1,9 @@
-"""Explicit release checks and verified, side-by-side AppImage downloads."""
+"""Read-only version checks and official Hermes Desktop release evidence."""
 import base64
-import errno
-import grp
-import hashlib
 import http.client
 import json
-import os
-from pathlib import Path
 import platform
-import pwd
 import re
-import stat
-import subprocess
-import tempfile
-import time
 
 from hcm.agent_release import SUPPORTED_VERSION, VERSION_REQUIRED
 from hcm.confinement import private_text
@@ -21,7 +11,6 @@ from hcm.confinement import private_text
 
 RELEASE = r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}"
 BUILD = RELEASE + r"(?:-[0-9]{1,9})?"
-STUDIO_HOST = "installers.lmstudio.ai"
 HERMES_ASSETS = "hermes-assets.nousresearch.com"
 HERMES_RELEASE_PATH = "/repos/NousResearch/hermes-agent/releases/latest"
 
@@ -182,180 +171,3 @@ def check(app, installed):
     except (OSError, ValueError, http.client.HTTPException, RecursionError):
         candidate = None
     return {"latest": candidate, "status": comparison(app, installed, candidate)}
-
-
-def private_user_group(uid, gid):
-    """Recognize a user-private group, not just any group with one listed member."""
-    try:
-        owner, group = pwd.getpwuid(uid), grp.getgrgid(gid)
-        return (group.gr_name == owner.pw_name and owner.pw_gid == gid
-                and set(group.gr_mem) <= {owner.pw_name}
-                and all(account.pw_uid == uid and account.pw_name == owner.pw_name
-                        for account in pwd.getpwall() if account.pw_gid == gid))
-    except (KeyError, OSError):
-        return False
-
-
-def studio_owner_path(path, *, directory):
-    kind = "directory" if directory else "file"
-    info = path.lstat()
-    valid_type = stat.S_ISDIR if directory else stat.S_ISREG
-    if not valid_type(info.st_mode) or path.resolve(strict=True) != path:
-        raise ValueError(f"{path} must be a real {kind}, not a symlink or redirected path. Choose a writable private folder in your Linux home without links or shared write access.")
-    if info.st_uid != os.getuid():
-        raise ValueError(f"{path} is not owned by your user. Choose a writable private folder in your Linux home without links or shared write access.")
-    if info.st_mode & stat.S_IWOTH:
-        raise ValueError(f"{path} is writable by other users. Choose a writable private folder in your Linux home without links or shared write access.")
-    if info.st_mode & stat.S_IWGRP:
-        # On Linux the group permission bits include the POSIX ACL mask. A
-        # writable mask can give a named principal write access as well.
-        try:
-            os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
-        except OSError as error:
-            if error.errno not in (errno.ENODATA, errno.ENOTSUP):
-                raise ValueError(f"Could not verify access permissions for {path}. Choose a writable private folder in your Linux home without links or shared write access.") from error
-        else:
-            raise ValueError(f"{path} has an access ACL with a writable group mask. Choose a writable private folder in your Linux home without links or shared write access.")
-        if not private_user_group(info.st_uid, info.st_gid):
-            raise ValueError(f"{path} is writable by a shared or unverified group. Choose a writable private folder in your Linux home without links or shared write access.")
-    return info
-
-
-def upgrade_directory(home):
-    directory = home / "Applications"
-    try:
-        studio_owner_path(home, directory=True)
-        destination = home
-        if os.path.lexists(directory):
-            studio_owner_path(directory, directory=True)
-            destination = directory
-        if not os.access(destination, os.W_OK | os.X_OK):
-            raise ValueError(f"Your user cannot write to {destination}. Choose a writable private folder in your Linux home without links or shared write access.")
-    except (OSError, RuntimeError) as error:
-        raise ValueError(f"Could not verify the AppImage destination at {directory}. Choose a writable private folder in your Linux home without links or shared write access.") from error
-    return directory
-
-
-def studio_copy(home, path):
-    from hcm.inventory import APPIMAGE
-
-    if not isinstance(path, str) or not path or "\0" in path:
-        return None
-    candidate = Path(path)
-    match = APPIMAGE.fullmatch(candidate.name)
-    if not match or candidate.parent not in (home, home / "Applications", home / "Downloads"):
-        return None
-    try:
-        studio_owner_path(home, directory=True)
-        if candidate.parent != home:
-            studio_owner_path(candidate.parent, directory=True)
-        info = studio_owner_path(candidate, directory=False)
-        if info.st_nlink != 1 or not os.access(candidate.parent, os.W_OK | os.X_OK):
-            return None
-    except (ValueError, OSError, RuntimeError):
-        return None
-    return {"path": path, "installedVersion": match[1],
-            "identity": [info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns]}
-
-
-def studio_remove_plan(home, path):
-    from hcm.inventory import inference_runtime, installation_details, studio_paths
-
-    copy = studio_copy(home, path)
-    if not copy or not Path("/usr/bin/gio").is_file():
-        raise ValueError("This AppImage is not eligible for Move to Trash. Review the original owner-controlled file in your file manager before moving it.")
-    observed = inference_runtime(os.getuid(), installation_details(studio_paths(home)))["studio"]
-    if observed["runtime"] != "stopped":
-        raise ValueError("Close LM Studio first. HCM must verify it is stopped before moving an AppImage.")
-    if studio_copy(home, path) != copy:
-        raise ValueError("The AppImage changed while checking for running processes. Refresh the installed copies and review the selection again.")
-    return {**copy, "effect": "Move only this AppImage to Trash. Keep models, settings, and other installations."}
-
-
-def apply_studio_remove(home, plan):
-    if studio_remove_plan(home, plan["path"]) != plan:
-        raise ValueError("The AppImage changed. Review the copy again.")
-    result = subprocess.run(["/usr/bin/gio", "trash", "--", plan["path"]],
-                            capture_output=True, timeout=15, check=False)
-    if result.returncode or os.path.lexists(plan["path"]):
-        raise ValueError("Could not verify that the selected copy moved to Trash. No permanent deletion was attempted. Check the original location and Trash before repeating the move.")
-    return {"status": "verified", "message": "The selected AppImage moved to Trash."}
-
-
-def studio_plan(home, expected):
-    from hcm.inventory import studio_paths, installation_details, newest_version
-
-    directory = upgrade_directory(home)
-    installed = newest_version(installation_details(studio_paths(home)))
-    try:
-        release, path = studio_release()
-        if release != expected or comparison("studio", installed, release) != "Newer version available":
-            raise ValueError("The installed or offered version changed. Rescan and check again.")
-        checksum = fetch(STUDIO_HOST, path + ".sha512").strip()
-    except (OSError, http.client.HTTPException) as error:
-        raise ValueError("The official AppImage or checksum could not be verified. Use the official download instead.") from error
-    if not re.fullmatch(r"[a-fA-F0-9]{128}", checksum):
-        raise ValueError("The published AppImage checksum is unavailable. Use the official download instead.")
-    destination = directory / Path(path).name
-    if os.path.lexists(destination):
-        raise ValueError("That AppImage path already exists. HCM will not replace it. Review the existing copy and rename it if appropriate before downloading another.")
-    return {"effect": "Download and verify the new AppImage alongside existing installations. Do not launch it or change shortcuts.",
-            "installedVersion": installed, "targetVersion": release, "artifact": path,
-            "url": "https://" + STUDIO_HOST + path, "sha512": checksum.lower(), "path": str(destination)}
-
-
-def download_appimage(path, stream, record=None):
-    from hcm.privilege import transfer_progress
-    connection = http.client.HTTPSConnection(STUDIO_HOST, timeout=15)
-    digest = hashlib.sha512()
-    remaining = 4 * 1024**3
-    deadline = time.monotonic() + 1800
-    try:
-        connection.request("GET", path, headers={"User-Agent": "Hermes-Config-Manager"})
-        with connection.getresponse() as response:
-            if response.status != 200:
-                raise ValueError("The pinned AppImage download was unavailable. Refresh the release check, verify network access or use the official vendor download.")
-            length = response.getheader("Content-Length", "")
-            total = int(length) if length.isdecimal() and len(length) <= 10 else None
-            report = transfer_progress(record, "Downloading LM Studio", total)
-            while block := response.read1(1024 * 1024):
-                remaining -= len(block)
-                if remaining < 0 or time.monotonic() > deadline:
-                    raise ValueError("The AppImage download exceeded its size or time limit. Refresh the release check, verify network access or use the official vendor download.")
-                digest.update(block)
-                stream.write(block)
-                report(stream.tell())
-    finally:
-        connection.close()
-    return digest.hexdigest()
-
-
-def apply_studio(home, plan, record):
-    from hcm.privilege import progress, write_record
-
-    result = {"status": "failed", "message": "LM Studio upgrade did not complete. Check network access, disk space and existing files in the destination, then refresh installed versions."}
-    try:
-        progress(record, "Checking LM Studio release…")
-        if studio_plan(home, plan["targetVersion"]) != plan:
-            raise ValueError("The AppImage plan changed. Review a new plan.")
-        directory = upgrade_directory(home)
-        directory.mkdir(mode=0o700, exist_ok=True)
-        upgrade_directory(home)
-        with tempfile.TemporaryDirectory(prefix=".hcm-appimage-", dir=directory) as temp:
-            partial = Path(temp) / "appimage"
-            with partial.open("xb") as stream:
-                checksum = download_appimage(plan["artifact"], stream, record)
-            progress(record, "Verifying LM Studio checksum…")
-            if checksum != plan["sha512"]:
-                raise ValueError("The AppImage failed checksum verification. Nothing was installed. Do not run the file. Download a fresh verified copy from the vendor.")
-            progress(record, "Installing verified LM Studio…")
-            partial.chmod(0o700)
-            upgrade_directory(home)
-            os.link(partial, plan["path"])
-        result.update(status="verified", message="Verified AppImage installed alongside existing versions. No application was launched.")
-    except ValueError as error:
-        result["message"] = str(error)
-    except (OSError, http.client.HTTPException):
-        result["message"] = "The AppImage could not be downloaded or saved without replacing an existing file. Check network access, disk space and existing files in the destination, then refresh installed versions."
-    finally:
-        write_record(record, result)

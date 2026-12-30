@@ -98,7 +98,7 @@ class Screen:
         if path == "managed/plan" and not value:
             value = dict(kind="managed", code="synthetic", **body)
             op = body["operation"]
-            if op in self.direct_plans or op == "portable-restore":
+            if op in self.direct_plans or op in {"portable-restore", "remove-profile", "credentials"}:
                 value = {**self.plan_details(body), "code": "synthetic"}
             elif op == "portable-create-export":
                 value["stopImpact"] = []
@@ -107,6 +107,10 @@ class Screen:
     def plan_details(self, body):
         op = body["operation"]
         fields = {"reference": body.get("reference"), "backup": body.get("backup"), "choice": body.get("choice")}
+        if op in {"remove-profile", "credentials"}:
+            fields.update(environment=body["environment"], profile=body["profile"])
+            if "keys" in body:
+                fields["keys"] = body["keys"]
         if op == "dispatch":
             fields.update(environment=body["environment"], profiles=body["profiles"])
         if op in {"cloud-approve-servers", "cloud-withdraw-servers", "cloud-provider", "cloud-provider-online",
@@ -132,7 +136,8 @@ class Screen:
                 settings = ["Check contents with the destination Agent before restoring."]
             else:
                 effect = ("Continue the interrupted restore using the same ZIP." if body.get("reference")
-                          else "Inspect a trusted portable ZIP before replacing both homes and stores.")
+                          else "Install managed Hermes and restore the selected backup." if body.get("agent")
+                          else "Replace both homes and stores with the selected backup.")
                 settings = ["Use the reviewed Agent release." if body.get("agent") else "Use the recorded Agent for this restore."]
             return {"kind": "managed", **body, "effect": effect,
                     "backupReview": {"digest": item["digest"] if item else REF, "summary": about},
@@ -363,6 +368,7 @@ def profile_maintenance(t):
     expect(t.button("Remove retained")).to_have_count(0)
     t.click("Remove research")
     expect(t.button("Permanently remove profile")).to_be_visible()
+    expect(t.page.locator("dialog[open]")).to_contain_text("is permanent. Make a backup first")
     assert ("managed/profile-removal", {"environment": "cloud", "profile": "research"}) in t.calls
     assert ("managed/plan", {"operation": "remove-profile", "environment": "cloud",
                             "profile": "research", "reference": REF}) in t.calls, t.calls
@@ -387,6 +393,7 @@ def profile_maintenance(t):
         before = len(t.calls)
         t.click("Review key removal")
         expect(t.confirmation()).to_have_text("Remove selected keys")
+        expect(t.page.locator("dialog[open]")).to_contain_text("Back up the keys separately first")
         assert [(path, body) for path, body in t.calls[before:] if path.startswith("managed/")] == [
             ("managed/plan", {"operation": "credentials", "environment": "cloud", "profile": "default",
                               "keys": ["REMOVE"], "reference": REF})]
@@ -1215,12 +1222,11 @@ def A6(t):
     assert t.calls[-2:] == [("workflow/plan", {"operation": "upgrade"}), ("workflow/apply", {"code": "fresh"})]
     t.values["workflow/result"] = {"status": "idle"}
     for message, destination in (
-        ("Restart was not verified. Rescan Agents and review the current environment before retrying.", "Use Managed Hermes"),
-        ("Official Desktop installed. Open Agents to connect it to a managed gateway.", "Use Managed Hermes"),
-        ("Local model access or policy could not be verified. Review source and Checks.", "Use Managed Hermes"),
-        ("Another message naming Agents.", "Use Managed Hermes"),
+        ("Restart was not verified. Rescan Agents and review the current environment before retrying.", "Rescan Managed Hermes"),
+        ("Official Desktop installed. Open Agents to connect it to a managed gateway.", "Open Managed Hermes"),
+        ("Local model access or policy could not be verified. Review source and Checks.", "System status"),
         ("The protected runtime could not start. Review the environment in Checks.", "System status"),
-        ("The protected gateway failed to start. Review Checks and reopen Desktop.", "System status"),
+        ("The protected gateway failed to start. Review Checks and reopen Desktop.", "Open System status"),
         ("Cloud settings changed. Review the provider in Agents.", "Cloud Hermes → Providers"),
         ("The running role changed. Rescan Agents before confirming Stop.", "Check again"),
         ("The protected service and stored data are verified. Launch each gateway from Agents when needed.",
@@ -1228,8 +1234,8 @@ def A6(t):
     ):
         t.rows[0]["launchFailure"] = message
         t.focus()
-        t.see(message)
-        t.see(message + " " + destination if destination == "Use Managed Hermes" else destination)
+        t.see(destination)
+        expect(t.page.locator("body")).not_to_contain_text(message)
     t.status.update(folderIssue=True, folderRecovery="The profile folder assignment is unresolved. Review the original profile assignment in Agents.")
     t.focus()
     t.see("HCM kept the files and blocked the affected work.")
@@ -1260,7 +1266,6 @@ def update_recovery_outcomes(t):
     for action, description in (
         ("restart", "Restart the previous service with its current data."),
         ("rollback", "Restore the previous service and replace both homes with the saved copies."),
-        ("finish", "Finish activating the new service with model access closed."),
         ("cleanup", "Remove the temporary update copies."),
     ):
         inspect(t, "cleanup" if action == "cleanup" else "update", reference=REF, updateAction=action)
@@ -1429,12 +1434,12 @@ def A8(t):
     t.page.route("**/api/files/list?*", lambda route: route.fulfill(status=503, json={"error": message}))
     t.open()
     t.click("File System")
-    t.see(message)
-    t.see("See System status in Managed Hermes, then reopen File System.")
+    t.see("The protected file service is unavailable. See System status in Managed Hermes, then reopen File System.")
+    expect(t.page.locator("body")).not_to_contain_text(message)
     message = "Refresh the folder and archives before retrying. Check Agents for writer or service recovery."
     t.open()
     t.click("File System")
-    t.see(message + " Use Managed Hermes")
+    t.see("Refresh the folder and archives before retrying. Check Managed Hermes for writer or service recovery.")
     browser = t.page.context.browser
     for width in (1340, 420):
         for case in (
@@ -2823,7 +2828,7 @@ def windows_helper(t):
     failure = "Cloud settings changed. Review the provider in Agents."
     cloud.update(launchFailure=failure, exposureNotice="HCM could not check Windows")
     t.focus()
-    t.see(failure)
+    t.see("Cloud settings changed. Open Managed Hermes → Cloud Hermes → Providers.")
     t.see("HCM could not check Windows")
     t.click("Activity and diagnostics")
     with t.page.expect_download() as result:

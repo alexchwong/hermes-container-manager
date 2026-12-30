@@ -49,7 +49,7 @@ def assignment_failure(status):
 
 
 # Only these fixed descriptions may travel from the protected process to Activity.
-RECOVERY_FIRST = "Keep both environments stopped. Review recovery in Agents before retrying. "
+RECOVERY_FIRST = "Keep both environments stopped. Open Storage & Backups and choose Review recovery before retrying. "
 INSTALLATION_FORMAT = 1
 OLDER_INSTALLATION = "Remove the older managed installation with the HCM version that made it, then set up again."
 FAILURES = {
@@ -64,21 +64,21 @@ FAILURES = {
                           "HCM could not confirm that Ollama cloud was disabled. Check the Windows setting and "
                           "helper pairing, restart Ollama if needed, then rescan and review again."),
     "assignment-saved": ("Assignment changes were saved. Service startup could not be confirmed. "
-                         "Check service recovery in Agents, then rescan assignments before another review."),
+                         "Check service recovery in Managed Hermes, then rescan assignments before another review."),
     "assignment-cancelled": "Cancelled. No server assignments changed.",
     "assignment-stale": "The session, workers or server selection changed. Rescan in Configure Local Providers and review again.",
     "assignment-history": ("Windows worker history is incomplete. Withdraw any pending move and stop both environments. "
                            "Pair the updated helper and recheck on this PC before and after choosing Restart in Windows."),
     "assignment-workers": "Worker evidence changed. Complete recovery and review the grant again.",
-    "assignment-recovery": "Server access needs recovery. Keep both environments stopped and review recovery in Agents before retrying.",
+    "assignment-recovery": "Server access needs recovery. Keep both environments stopped. Open Storage & Backups and choose Review recovery.",
     "assignment-restart": "Prior workers may retain context. Stop the old server and its workers, restart it and rescan.",
-    "setup-busy": "Another protected operation is running. Wait for it to finish, then rescan Agents.",
-    "setup-maintenance": "Maintenance was interrupted. In Agents, open Review recovery and review interrupted maintenance before resuming setup.",
+    "setup-busy": "Another protected operation is running. Wait for it to finish, then rescan Managed Hermes.",
+    "setup-maintenance": "Maintenance was interrupted. In Storage & Backups, open Review recovery and review interrupted maintenance before resuming setup.",
     "setup-missing": "Setup files exist without an owner record. Preserve them and ask your administrator to review the installation.",
     "setup-invalid": "Setup records or files could not be verified. Preserve them and ask your administrator to check ownership and permissions.",
     "setup-conflict": "Managed Docker resources conflict with this setup. Preserve the data and ask your administrator to review Docker ownership.",
     "setup-unavailable": "Docker could not verify the setup resources. Check Docker access and service status before checking the previous installation again.",
-    "setup-owner": "A different account owns this installation. Sign in to Ubuntu as the original owner and rescan Agents.",
+    "setup-owner": "A different account owns this installation. Sign in to Ubuntu as the original owner and rescan Managed Hermes.",
     "wsl-mode": "This WSL networking mode is not supported. Return WSL to its default NAT networking, then rescan. Components › Windows Subsystem for Linux explains how.",
     "helper-closed": "The Windows helper is not connected. Choose Open Windows helper in Managed Hermes, then pair it.",
     "helper-changed": "The Windows helper changed. Check its current status before pairing or disconnecting.",
@@ -101,8 +101,8 @@ FAILURES = {
     "profile-removal-changed": "The profile, its dispatch assignment or the environment runs could not be verified. Stop the affected environment and review the profile again.",
     "backup-key": "Use the original backup key file. If it is missing or its ID differs, review the backup and select the matching key file.",
     "portable-creation": "The portable backup could not be verified. Check storage and existing backups before trying again.",
-    "docker-operation": "Docker could not complete the operation. Check systemctl status docker and available disk space, then rescan Agents.",
-    "docker-pull": "The approved Hermes image could not be pulled. Check registry connectivity and Docker storage, then rescan Agents.",
+    "docker-operation": "Docker could not complete the operation. Check systemctl status docker and available disk space, then rescan Managed Hermes.",
+    "docker-pull": "The approved Hermes image could not be pulled. Check registry connectivity and Docker storage, then rescan Managed Hermes.",
     "storage-full": "Storage is full. Check df -h in Ubuntu and free space before rescanning.",
     "backup-missing": "Required backup data is missing. Keep the snapshot and select another verified backup.",
     "backup-changed": "Backup contents differ from the verified snapshot. Choose another backup.",
@@ -120,11 +120,11 @@ FAILURES = {
     "recovery-changed": "The recovery records changed after review. Check them again before continuing.",
     "reinstall-choice": "An earlier reinstall already restored a different choice. Finish that reinstall first, using the choice shown in the recovery records.",
     "update-interrupted": "The service update did not finish. Both environments are stopped and recovery data is kept. Check the recovery records to restore the previous version and data.",
-    "update-storage-full": "The service update or recovery ran out of disk space. Check df -h in Ubuntu, free space, then check the recovery records in Agents and retry.",
+    "update-storage-full": "The service update or recovery ran out of disk space. Check df -h in Ubuntu, free space, then check the recovery records in Managed Hermes and retry.",
     "update-drift": "Files or stored data changed outside the update. Nothing further was switched. Keep the recovery data and have your administrator review the installation.",
     "update-cleanup": "The service and data are verified, but temporary recovery data remains. Check the recovery records to retry cleanup only.",
     "model-token": "The Local model API rejected the token before generation. Review Local access and enter a valid dedicated token in the private terminal.",
-    "protected-service": "Protected service verification failed. Check Docker and review service setup and recovery in Agents before retrying.",
+    "protected-service": "Protected service verification failed. Check Docker and review service setup and recovery in Managed Hermes before retrying.",
     "administrator-step": "An administrator command failed. Review completed steps and rescan before repeating any changes.",
 }
 
@@ -166,7 +166,7 @@ def connect(owner):
     configuration, alternate transports and effective access on each platform.
     """
     if os.geteuid() != 0 or type(owner) is not int or owner <= 0:
-        raise EngineRefused("Docker access requires the protected root service and an ordinary owner login. Launch HCM without sudo and complete protected service setup in Agents.")
+        raise EngineRefused("Docker access requires the protected root service and an ordinary owner login. Launch HCM without sudo and complete protected service setup in Managed Hermes.")
     path = DOCKER_SOCKET
     before = socket_snapshot(path)
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

@@ -1,5 +1,4 @@
 import base64
-import errno
 import hashlib
 import io
 import json
@@ -7,11 +6,10 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import official_desktop_inputs
-from hcm import desktop_client, inventory, models, vendor, versions
+from hcm import desktop_client, inventory, models, versions
 
 
 class VersionTest(unittest.TestCase):
@@ -115,103 +113,6 @@ class UpgradeTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
-
-    def test_studio_pins_release_and_checksum_and_never_overwrites(self):
-        previous = self.home / "LM-Studio-0.4.30-2-x64.AppImage"
-        previous.write_bytes(b"keep me")
-        artifact = "/linux/x64/0.4.31-1/LM-Studio-0.4.31-1-x64.AppImage"
-        record = self.home / "record.json"
-        with patch.object(inventory, "studio_paths", return_value=[previous]), \
-             patch.object(versions, "studio_release", return_value=("0.4.31-1", artifact)), \
-             patch.object(versions, "fetch", return_value="a" * 128) as fetch:
-            plan = versions.studio_plan(self.home, "0.4.31-1")
-            destination = Path(plan["path"])
-            with patch.object(versions, "download_appimage", return_value="b" * 128) as download:
-                fetch.return_value = "b" * 128
-                versions.apply_studio(self.home, plan, record)
-                download.assert_not_called()
-                fetch.return_value = "a" * 128
-                versions.apply_studio(self.home, plan, record)
-                self.assertIn("failed checksum", json.loads(record.read_text())["message"])
-                self.assertFalse(destination.exists())
-
-                def succeed(path, stream, record):
-                    stream.write(b"new appimage")
-                    return "a" * 128
-
-                download.side_effect = succeed
-                versions.apply_studio(self.home, plan, record)
-                self.assertEqual(json.loads(record.read_text())["status"], "verified")
-                self.assertEqual(destination.read_bytes(), b"new appimage")
-                self.assertEqual(previous.read_bytes(), b"keep me")
-                with self.assertRaisesRegex(ValueError, "already exists"):
-                    versions.studio_plan(self.home, "0.4.31-1")
-
-    def test_studio_trash_checks_runtime_and_identity(self):
-        image = self.home / "LM-Studio-0.4.31-1-x64.AppImage"
-        image.write_bytes(b"original")
-        image.chmod(0o700)
-        with patch.object(inventory, "studio_paths", return_value=[image]), \
-             patch.object(inventory, "inference_runtime", return_value={"studio": {"runtime": "running"}}) as runtime, \
-             patch.object(versions.Path, "is_file", return_value=True):
-            with self.assertRaisesRegex(ValueError, "Close LM Studio"):
-                versions.studio_remove_plan(self.home, str(image))
-            runtime.return_value["studio"]["runtime"] = "stopped"
-            plan = versions.studio_remove_plan(self.home, str(image))
-            image.write_bytes(b"changed file")
-            with patch.object(versions.subprocess, "run") as trash:
-                with self.assertRaisesRegex(ValueError, "changed"):
-                    versions.apply_studio_remove(self.home, plan)
-                trash.assert_not_called()
-                plan = versions.studio_remove_plan(self.home, str(image))
-                def move(*args, **kwargs):
-                    image.rename(self.home / "trashed")
-                    return type("Result", (), {"returncode": 0})()
-                trash.side_effect = move
-                self.assertEqual(versions.apply_studio_remove(self.home, plan)["status"], "verified")
-                self.assertEqual((self.home / "trashed").read_bytes(), b"changed file")
-
-    def test_studio_private_group_destination_and_trash_eligibility(self):
-        group, owner = "app-owner", SimpleNamespace(pw_name="app-owner", pw_uid=os.getuid(), pw_gid=os.getgid())
-        applications = self.home / "Applications"
-        applications.mkdir()
-        applications.chmod(0o775)
-        image = applications / "LM-Studio-0.4.31-1-x64.AppImage"
-        image.touch()
-        image.chmod(0o755)
-        with patch.object(versions.pwd, "getpwuid", return_value=owner), \
-             patch.object(versions.pwd, "getpwall", return_value=[owner]) as accounts, \
-             patch.object(versions.grp, "getgrgid", return_value=SimpleNamespace(gr_name=group, gr_mem=[])) as groups, \
-             patch.object(versions.os, "getxattr", side_effect=OSError(errno.ENODATA, "no ACL")) as acl:
-            self.assertEqual(versions.upgrade_directory(self.home), applications)
-            self.assertIsNotNone(versions.studio_copy(self.home, str(image)))
-            accounts.return_value = [owner, SimpleNamespace(pw_name="other", pw_uid=os.getuid() + 1, pw_gid=os.getgid())]
-            with self.assertRaisesRegex(ValueError, "shared or unverified group"):
-                versions.upgrade_directory(self.home)
-            self.assertIsNone(versions.studio_copy(self.home, str(image)))
-            accounts.return_value = [owner]
-            groups.return_value.gr_mem = ["other"]
-            with self.assertRaisesRegex(ValueError, "shared or unverified group"):
-                versions.upgrade_directory(self.home)
-            groups.return_value.gr_mem = []
-            acl.side_effect = None
-            acl.return_value = b"extended ACL"
-            with self.assertRaisesRegex(ValueError, "access ACL"):
-                versions.upgrade_directory(self.home)
-        applications.chmod(0o777)
-        with self.assertRaisesRegex(ValueError, "writable by other users"):
-            versions.upgrade_directory(self.home)
-        applications.rename(self.home / "Elsewhere")
-        applications.symlink_to(self.home / "Elsewhere", target_is_directory=True)
-        with self.assertRaisesRegex(ValueError, "symlink"):
-            versions.upgrade_directory(self.home)
-        self.assertIsNone(versions.studio_copy(self.home, str(image)))
-
-    def test_hermes_prefers_ptyxis_with_no_xterm(self):
-        with patch.object(vendor.os.path, "realpath", return_value="/usr/bin/ptyxis"), \
-             patch.object(vendor.Path, "is_file", autospec=True, side_effect=lambda p: p.name == "ptyxis"), \
-             patch.object(vendor.os, "access", return_value=True):
-            self.assertEqual(vendor.upgrade_terminal()[0], "/usr/bin/ptyxis")
 
     def test_docker_reports_baseline_without_a_vendor_lookup(self):
         for api, expected in (("1.43", "Below API baseline"), ("1.44", "Meets API baseline"),

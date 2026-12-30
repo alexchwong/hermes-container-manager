@@ -80,17 +80,6 @@ ROLES = {
 }
 HASH = re.compile(r"sha256:[0-9a-f]{64}\Z")
 VERSION = r"([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})"
-# Frozen bytes for the reviewed upgrade only. Never seed new folders.
-LEGACY_CLOUD_GUIDE = b"""# Cloud Library
-
-Publish material that another agent can use as a reference. Organise it as
-you see fit. Skills, reports, decision guides, templates, examples,
-troubleshooting notes, and checklists are possible starting points.
-
-Files may be read or edited by other Cloud agents. Safe data and credentials
-belong outside the Cloud Library. Local receives an independent read-only
-copy and does not automatically execute published material.
-"""
 
 
 class RuntimeRefused(RuntimeError):

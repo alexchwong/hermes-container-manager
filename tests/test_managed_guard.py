@@ -307,7 +307,7 @@ class MaintenanceTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 clear("cloud")
 
-    def test_remove_profile_requires_an_exact_private_copy_and_excludes_dispatch(self):
+    def test_remove_profile_checks_live_contents_without_a_copy_and_excludes_dispatch(self):
         from unittest.mock import Mock
         from hcm import managed_profiles
         runtime = Mock()
@@ -320,23 +320,132 @@ class MaintenanceTest(unittest.TestCase):
         for name, allowed in (("default", []), ("research", ["research"])):
             with self.assertRaises(ValueError):
                 managed_profiles.removal_review(runtime, None, "local", ids, name, self.boundary, allowed)
-        saved = backup.snapshot(self.state, {"local-home": runtime.volume.return_value}, self.boundary)
         _, ref, _ = managed_profiles.removal_review(runtime, None, "local", ids, "research", self.boundary, [])
         with self.assertRaises(ValueError):
-            managed_profiles.remove(runtime, None, "cloud", "research", self.boundary, [], ref, saved)
+            managed_profiles.remove(runtime, None, "cloud", "research", self.boundary, [], ref)
         target = profile / "state"
         before = target.stat()
         target.write_text("changed")
         os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
         with self.assertRaises(ValueError):
-            managed_profiles.remove(runtime, None, "local", "research", self.boundary, [], ref, saved)
+            managed_profiles.remove(runtime, None, "local", "research", self.boundary, [], ref)
         self.assertEqual(target.read_text(), "changed")
         target.write_text("private")
         os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
         self.assertTrue(profile.exists())
-        managed_profiles.remove(runtime, None, "local", "research", self.boundary, [], ref, saved)
+        managed_profiles.remove(runtime, None, "local", "research", self.boundary, [], ref)
         self.assertFalse(profile.exists())
-        self.assertEqual((saved / "local-home/profiles/research/state").read_text(), "private")
+        self.assertFalse((self.state / "maintenance-copies").exists())
+        self.assertFalse((self.state / "backups").exists())
+
+    def test_protected_maintenance_never_creates_a_recovery_copy(self):
+        from contextlib import ExitStack
+        import json
+        from types import SimpleNamespace
+        from hcm import managed_profiles, managed_service as service
+
+        for action in ("profile", "keys", "dispatch"):
+            for result in ("stale", "interrupted", "success"):
+                with self.subTest(action=action, result=result), TemporaryDirectory(dir=self.state) as folder:
+                    state = Path(folder)
+                    profile = state / "home/profiles/research"
+                    profile.mkdir(parents=True)
+                    credentials = profile / ".env"
+                    credentials.write_text("REMOVE=synthetic\nKEEP=synthetic\n")
+                    policy_path = state / "local/config.yaml"
+                    policy_path.parent.mkdir()
+                    policy_path.write_text('{"kanban":{"dispatch_profiles":[]}}')
+                    runtime = Mock(installation="test")
+                    runtime.volume.return_value = state / "home"
+                    identities = {"research": backup.identity(profile), "default": [1, 2]}
+                    runtime.profiles.return_value = identities
+                    runtime.role.side_effect = lambda role, _: {
+                        "Id": role, "State": {"Pid": 0, "StartedAt": "", "Running": False, "Paused": False}}
+                    owner = max(1, os.getuid())
+                    config = {"owner": owner, "key": "fixture"}
+                    def inventory(*_):
+                        return {"roles": {"cloud": "cloud", "local": "local"}, "image": "fixture",
+                                "files": guard.fingerprint([policy_path])}
+
+                    expected = inventory()
+                    broker = Mock(runtime=runtime, expected=expected, blocked=False, worker=None)
+                    runs = service.environment_run_reference(runtime, expected)
+                    journal = state / "pending-policy.json"
+                    if action == "profile":
+                        _, target, _ = managed_profiles.removal_review(
+                            runtime, state, "local", identities, "research", expected, [])
+                        reviewed = guard.reference([target, runs])
+                        options = {"remove_profile": "research"}
+                    elif action == "keys":
+                        with patch.object(managed_profiles, "AGENT", (os.getuid(), os.getgid())):
+                            target = managed_profiles.review(runtime, state, "local", identities, "research", config["key"])["reference"]
+                        reviewed = guard.reference([target, runs])
+                        options = {"credential_profile": "research", "names": ["REMOVE"]}
+                    else:
+                        _, reviewed = service.dispatch_target(runtime, state, "local", expected, runs=runs)
+                        options = {"names": ["research"]}
+
+                    persist = guard.durable_record
+                    def record(path, data, *args):
+                        persist(path, data, *args)
+                        if path == journal:
+                            self.assertNotIn("backup", data)
+                            self.assertFalse((state / "maintenance-copies").exists())
+                            if result == "interrupted":
+                                raise InterruptedError("after journal")
+
+                    def stop_key_replacement(*args, **kwargs):
+                        raise InterruptedError("before atomic credential replacement")
+
+                    with ExitStack() as stack:
+                        system = Mock()
+                        restart = Mock()
+                        for override in (
+                            patch.multiple(service, STATE=state, CODE=Path(service.__file__).resolve().parents[1]),
+                            patch.object(service.pwd, "getpwuid", return_value=SimpleNamespace(pw_uid=owner)),
+                            patch.object(service, "owner_configuration", return_value=config),
+                            patch.object(service, "runtime_for", return_value=runtime),
+                            patch.object(service, "installed_files", return_value=[policy_path]),
+                            patch.object(service, "remove_setup"), patch.object(service, "no_volume_writers"),
+                            patch.object(service.subprocess, "run", system),
+                            patch.object(service, "start_after_review", restart),
+                            patch.object(guard, "Guard", return_value=broker),
+                            patch.object(guard, "inventory", side_effect=inventory),
+                            patch.object(guard, "durable_record", side_effect=record),
+                            patch.object(guard.engine, "verify_daemon", return_value=state),
+                            patch.object(guard.engine, "mounts_below", return_value=[]),
+                            patch.object(guard.engine, "POLICY", state),
+                            patch.object(managed_profiles, "AGENT", (os.getuid(), os.getgid())),
+                            patch.object(backup, "snapshot", side_effect=AssertionError("maintenance made a copy")),
+                        ):
+                            stack.enter_context(override)
+                        if result == "stale":
+                            with self.assertRaises((PermissionError, service.protected_engine.EngineRefused)):
+                                service.maintain("old", role="local", **options)
+                            system.assert_not_called()
+                        elif result == "interrupted":
+                            if action == "keys":
+                                with patch.object(managed_profiles.os, "replace", side_effect=stop_key_replacement):
+                                    with self.assertRaises(InterruptedError):
+                                        service.maintain(reviewed, role="local", **options)
+                            else:
+                                with self.assertRaises(InterruptedError):
+                                    service.maintain(reviewed, role="local", **options)
+                                self.assertTrue(journal.is_file())
+                            restart.assert_not_called()
+                        else:
+                            service.maintain(reviewed, role="local", **options)
+                            restart.assert_called_once()
+                            self.assertFalse(journal.exists())
+                    self.assertFalse((state / "maintenance-copies").exists())
+                    self.assertFalse((state / "backups").exists())
+                    if action == "profile" and result == "success":
+                        self.assertFalse(profile.exists())
+                    else:
+                        dispatch = ["research"] if action == "dispatch" and result == "success" else []
+                        self.assertEqual(json.loads(policy_path.read_text())["kanban"]["dispatch_profiles"], dispatch)
+                        self.assertEqual(credentials.read_text(), "KEEP=synthetic\n" if action == "keys" and result == "success"
+                                         else "REMOVE=synthetic\nKEEP=synthetic\n")
 
     def test_incident_review_needs_original_boundary_and_preserves_evidence(self):
         active = guard.Guard(None, self.state, [])
@@ -375,7 +484,7 @@ class MaintenanceTest(unittest.TestCase):
         module.write_text("release = 1")
         module.chmod(0o644)
         unit = self.state / service.SERVICE
-        unit.write_text(service.PREVIOUS_UNIT)
+        unit.write_text(service.UNIT)
         source = {module.name: b"release = 2", added.name: b"enabled = True", service.SERVICE: service.UNIT.encode()}
         with patch("os.fchown"), patch.object(service, "CODE", package), patch.object(service, "STATE", self.state), \
                 patch.object(service, "payload", return_value=source), patch.object(service, "UNIT_PATH", unit), \
@@ -383,7 +492,7 @@ class MaintenanceTest(unittest.TestCase):
             before = {"files": guard.fingerprint([module, unit])}
             hashes = service.digests(source)
             record = {"before": before, "package": None, "units": {
-                          "before": base64.b64encode(service.PREVIOUS_UNIT.encode()).decode(),
+                          "before": base64.b64encode(service.UNIT.encode()).decode(),
                           "after": base64.b64encode(service.UNIT.encode()).decode()},
                       "after": {"files": {str(module): hashes[module.name], str(added): hashes[added.name],
                                           str(unit): hashes[service.SERVICE]}}}
@@ -396,7 +505,7 @@ class MaintenanceTest(unittest.TestCase):
             for _ in range(2):
                 service.select_package(record, "before")
                 self.assertEqual((module.read_text(), added.exists(), unit.read_text()),
-                                 ("release = 1", False, service.PREVIOUS_UNIT))
+                                 ("release = 1", False, service.UNIT))
             module.write_text("changed elsewhere")
             with self.assertRaises(service.protected_engine.EngineRefused) as refused:
                 service.select_package(record, "after")

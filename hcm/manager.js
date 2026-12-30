@@ -634,7 +634,6 @@
   const updateEffects = {
     cleanup: "Remove the temporary update copies.",
     restart: "Restart the previous service with its current data.",
-    finish: "Finish activating the new service with model access closed.",
     rollback: "Restore the previous service and replace both homes with the saved copies.",
   };
   function directPlan(body, p) {
@@ -651,15 +650,16 @@
       body.choice === "cleanup" ? [] : ["Both environments stay stopped until the restored service verifies."]);
     if (op === "dispatch" && roles.includes(body.environment)) {
       const environment = body.environment === "cloud" ? "Cloud" : "Local";
-      return fields(`Back up both environments and set the ${environment} Kanban dispatch list.`,
+      return fields(`Set the ${environment} Kanban dispatch list.`,
         body.profiles.length ? body.profiles : ["Disable all dispatch in this environment"],
-        ["File access and copying pause for backup. This does not start any agent."]);
+        ["File access and Library publication pause. This does not start any agent."]);
     }
     if (op === "cloud-approve-servers" || op === "cloud-withdraw-servers")
       return fields(op === "cloud-approve-servers" ? "Approve the reviewed private server for Cloud." :
         "Withdraw the reviewed private server from Cloud.", [], ["Managed sessions will stop. Launch separately."]);
     if (op === "cloud-provider-online" || op === "cloud-provider")
-      return fields("Open Hermes provider settings in the private Cloud home.", [],
+      return fields(op === "cloud-provider-online" ? "Open Cloud network access to sign in to a Hermes provider." :
+        "Open Hermes provider settings without network access.", [],
         ["The active managed environment will stop. Launch it explicitly after setup.",
           op === "cloud-provider-online" ? "The setup terminal will have Cloud network access for provider sign-in." :
             "The setup process has no network access."]);
@@ -678,7 +678,7 @@
       const current = boundary?.agentSwitch?.version;
       const target = body.agent?.version || boundary?.agentSwitch?.previousVersion;
       return current && target && p.target === "Agent " + target && fields(
-        "Stop both gateways and Library publication. Verify a recovery copy before switching Agent versions.",
+        "Stop both gateways and Library publication. Switch Agent versions and keep your current data.",
         ["Installed Agent " + current, "Reviewed Agent " + target, "Cloud and Local stay stopped."],
         ["The selected Agent may be unable to open newer work. Save a backup before changing versions."]);
     }
@@ -708,13 +708,10 @@
     if (op === "update") return p.sourceDigests && /^Package [a-f0-9]{64}$/.test(p.settings?.[0] || "") &&
       fields("Stop both environments, replace the protected service, then restore both homes automatically on the new version.",
         [p.settings[0], "Preserve the installed image, dispatch and five volumes",
-          "Withdraw single-model access and keep a private recovery copy. Note any previous tuning shown in the private terminal.",
           "Apply folder guidance for each role, taking precedence over personal environment hints."],
         ["This replaces the installed service with this ZIP’s code. Confirm you have the intended build.",
-          "Upgrading from the old folder layout removes exact copies of HCM’s original README.md in verified Cloud agent folders, including retained folders. Edited guides are kept.",
           "HCM saves a temporary private ZIP of both homes, including credentials. It is deleted after the update verifies.",
-          "Allow free space of about three times the combined size of both homes for the backup, update and rollback. HCM checks before stopping work.",
-          "After model migration, recovery finishes the update with old access closed. Earlier failures can return to the previous package."]);
+          "Allow free space of about three times the combined size of both homes for the backup, update and rollback. HCM checks before stopping work."]);
     if (op === combinedBackup || op === "portable-create") {
       const backup = op === combinedBackup ? "Create and export an encrypted backup" : "Create an encrypted backup";
       const effect = backup + (p.retained ? " from retained data." :
@@ -732,7 +729,8 @@
       ["Ubuntu contacts the approved registry only if the recorded image needs downloading."]);
     if (op === "portable-restore" || op === "portable-inspect") return fields(
       op === "portable-restore" ? body.reference ? "Continue the interrupted restore using the same ZIP." :
-        "Inspect a trusted portable ZIP before replacing both homes and stores." :
+        body.agent ? "Install managed Hermes and restore the selected backup." :
+        "Replace both homes and stores with the selected backup." :
         "Check the selected portable ZIP without replacing any data.",
       [op === "portable-restore" ? body.agent ? "Use the reviewed Agent release." : "Use the recorded Agent for this restore." :
         "Check contents with the destination Agent before restoring."], [zipPlanWarning]);
@@ -1179,19 +1177,18 @@
   function guide(text) {
     if (text === "Install nftables before launching Cloud Hermes. Use Resume installation in Managed Hermes, or run sudo apt install nftables in Ubuntu. Local Hermes works without it.")
       return "Use Repair prerequisites in Managed Hermes to install nftables before launching Cloud Hermes. Local Hermes works without it.";
+    text = text
+      .replace(/(?:Check|Review) service setup in Agents, then reopen the store[.]?/i,
+        "See System status in Managed Hermes, then reopen File System.")
+      .replace(/Check the protected environment in Agents and reopen the store before retrying[.]?/i,
+        "See System status in Managed Hermes, then reopen File System.")
+      .replace(/Review the provider in Agents[.]?/i, "Open Managed Hermes → Cloud Hermes → Providers.")
+      .replace(/Rescan Agents before confirming Stop[.]?/i, "Use Check again in Managed Hermes before confirming Stop.")
+      .replace(/Launch each gateway from Agents/i, "Use the gateway launch controls in Managed Hermes")
+      .replace(/\bReview Checks\b/g, "Open System status")
+      .replace(/\bAgents\b/g, "Managed Hermes")
+      .replace(/\bChecks\b/g, "System status");
     const extra = [
-      [/Refresh Agents and review the current session|Rescan Agents before confirming Stop/i,
-        "Use Managed Hermes → Check again and review the running gateway."],
-      [/provider in Agents|Cloud provider configuration in Agents/i, "Use Managed Hermes → Cloud Hermes → Providers."],
-      [/(?:security|protection) incident in Agents/i, "Review the incident in Managed Hermes."],
-      [/(?:recovery records|service recovery|pending recovery|interrupted (?:change|folder maintenance)|paused writer recovery) in (?:Agents|Checks)/i,
-        "See System status in Managed Hermes."],
-      [/pre-change backup in Agents/i, "Review any recovery options in Managed Hermes and keep the verified backup."],
-      [/Review Checks and reopen Desktop/i, "See System status in Managed Hermes, then reopen Desktop once ready."],
-      [/(?:service setup|review its status) in Agents/i, "See System status in Managed Hermes, then reopen File System."],
-      [/Launch each gateway from Agents/i, "Use the gateway launch controls in Managed Hermes."],
-      [/Review the environment in Checks|Check the protected environment in Agents|Review the affected writer in Agents/i,
-        "See System status in Managed Hermes."],
       [
         /X11|Xephyr/i,
         "Managed Hermes → Repair prerequisites for display prerequisites. Check your graphical session.",
@@ -1203,7 +1200,6 @@
         /Activity|terminal closed/i,
         "Check Managed Hermes → Advanced → Activity and diagnostics.",
       ],
-      [/\b(?:Agents|Checks)\b/, "Use Managed Hermes to check status and recovery."],
     ].find(([pattern]) => pattern.test(text));
     return text + (extra ? " " + extra[1] : "");
   }
@@ -1406,7 +1402,7 @@
       form.innerHTML = line(title + " now", row.dispatch.join(", ") || "Off") +
         row.profiles.map(name => '<p><label><input type="checkbox" ' +
           (row.dispatch.includes(name) ? "checked" : "") + '> ' + esc(name) + '</label></p>').join("") +
-        desc("Both environments are backed up. Active work can be interrupted. File access and publication pause. Gateways stay stopped.") +
+        desc("Active work can be interrupted. File access and publication pause. Gateways stay stopped.") +
         '<button class="hc-btn hc-primary">Save ' + title + ' dispatch</button>';
       form.onsubmit = e => {
         e.preventDefault();
@@ -3203,7 +3199,7 @@
         renderFileBrowser();
         if (result.environment === "recovery-required") {
           op.recovery = true;
-          op.message = "The file was saved. Review the affected writer in Agents before another upload.";
+          op.message = "The file was saved. Review the affected writer in Managed Hermes before another upload.";
           break;
         }
       } catch (error) {
@@ -3329,7 +3325,7 @@
       ]);
       if (reply.environment === "recovery-required") {
         op.recovery = true;
-        op.message = "Review the affected writer in Agents before making another change.";
+        op.message = "Review the affected writer in Managed Hermes before making another change.";
       } else if (reply.results.some((row) => row.outcome === "unstarted"))
         op.message = "Check the folders and select a smaller group to finish unstarted deletions.";
     } catch (error) {
@@ -3475,7 +3471,7 @@
         renderFileBrowser();
         if (reply.environment === "recovery-required") {
           op.recovery = true;
-          op.message = "Review the affected writer in Agents. Completed moves have been kept.";
+          op.message = "Review the affected writer in Managed Hermes. Completed moves have been kept.";
           break;
         }
         if (tail === 0) op.message = "No progress in this batch. Check the writer and review a smaller selection.";

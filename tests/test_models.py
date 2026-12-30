@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hcm import maintenance, managed_guard, managed_service, models, privilege
+from hcm import confinement, discovery, maintenance, managed_service, models, privilege
 
 
 class Retirement(unittest.TestCase):
@@ -40,33 +40,6 @@ class Retirement(unittest.TestCase):
             self.assertIn("retired", result.stderr)
         self.assertFalse(list(self.state.iterdir()))
 
-    def test_private_evidence_survives_interruption(self):
-        for source in ("llmster", "windows-llmster", "lmstudio"):
-            history = self.state / "retired-model.json"
-            old = dict(role="local", enabled=True, source=source, evidence={"model": "one"})
-            if source == "lmstudio":
-                old["evidence"]["localOnly"] = True
-            write = managed_guard.durable_record
-            write(self.route, old)
-
-            def interrupt(path, record):
-                if path == history:
-                    raise OSError("interrupted")
-                write(path, record)
-
-            with patch.object(managed_guard, "durable_record", interrupt), self.assertRaises(OSError):
-                managed_service.retire_binding(old)
-            frozen = managed_guard.private_record(self.route)
-            self.assertFalse(frozen["enabled"])
-            disabled = managed_service.retire_binding(frozen)
-            self.assertEqual(disabled, {"role": "local", "enabled": False})
-            self.assertEqual(managed_guard.private_record(history), old)
-            self.assertEqual(managed_service.retire_binding(old), disabled)
-            history.unlink()
-        for source in ("lmstudio", "windows-lmstudio"):
-            current = dict(role="local", enabled=True, source=source, evidence={"model": "one"})
-            self.assertIs(managed_service.retire_binding(current), current)
-
     def test_retired_user_units_are_not_read_or_changed(self):
         files = {}
         for legacy in (False, True):
@@ -76,9 +49,9 @@ class Retirement(unittest.TestCase):
                 path.write_text(contents)
                 files[path] = contents
             command = {"action": "retire-model-units"}
-            with (patch.object(maintenance, "query") as query,
-                  patch.object(maintenance.confinement, "private_text") as read,
-                  self.assertRaisesRegex(ValueError, "Unknown maintenance operation")):
+            with (patch.object(discovery, "query") as query,
+                  patch.object(confinement, "private_text") as read,
+                  self.assertRaisesRegex(ValueError, "retired")):
                 maintenance.preview(self.home, self.state, command)
             query.assert_not_called()
             read.assert_not_called()

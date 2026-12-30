@@ -29,14 +29,7 @@ import os, sys
 sys.path.insert(0, sys.argv[1])
 from hcm import managed_backup, managed_guard, managed_service
 from pathlib import Path
-if sys.argv[2] == "retirement":
-    original = managed_guard.durable_record
-    def interrupt_retirement(path, record, *args, **kwargs):
-        original(path, record, *args, **kwargs)
-        if path == managed_service.MODEL_ROUTE and "retired" in record:
-            os._exit(73)
-    managed_guard.durable_record = interrupt_retirement
-elif sys.argv[2] == "activation":
+if sys.argv[2] == "activation":
     managed_service.start_after_review = lambda: os._exit(73)
 else:
     limit, count = int(sys.argv[2]), 0
@@ -781,6 +774,65 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         assert self.active() and self.backups() == kept and self.homes() == homes
         print("PASS browser uninstall and reinstall kept both homes and the existing backups", flush=True)
 
+    def browser_install(self):
+        from playwright.sync_api import expect
+
+        assert not PROTECTED.exists() and not CODE.exists()
+        with self.approved_page() as page:
+            page.get_by_role("button", name="Install Managed Hermes", exact=True).click()
+            expect(page.locator("#outcome")).to_contain_text("Setup complete", timeout=720000)
+        assert self.active() and self.records()["state"] == "installed"
+        assert not any(row["running"] for row in self.status()["environments"])
+
+    def browser_backup(self):
+        from playwright.sync_api import expect
+
+        before = self.backups()
+        with self.approved_page() as page:
+            page.get_by_role("button", name="Storage & Backups", exact=True).click()
+            if not self.active():
+                page.get_by_role("button", name="Check storage", exact=True).click()
+                page.locator("dialog[open]").wait_for(state="hidden", timeout=300000)
+                page.get_by_role("button", name="Review recovery", exact=True).first.click()
+            page.get_by_role("button", name="Create backup", exact=True).click()
+            expect(page.locator("#outcome")).to_contain_text("Portable ZIP verified", timeout=300000)
+            expect(page.get_by_text("Saved backup", exact=True).first).to_be_visible()
+        assert self.backups() > before
+
+    def browser_close_running_hermes(self):
+        from installed_model_route import activate_role
+        from playwright.sync_api import expect
+
+        activate_role(self.owner, "cloud")
+        assert any(row["running"] for row in self.status()["environments"])
+        with self.approved_page() as page:
+            page.get_by_role("button", name="Storage & Backups", exact=True).click()
+            page.get_by_role("button", name="Review closing Hermes", exact=True).click()
+            page.get_by_role("button", name="Close Hermes", exact=True).click()
+            expect(page.locator("#outcome")).to_contain_text("Cloud Hermes stopped.", timeout=90000)
+        assert not any(row["running"] for row in self.status()["environments"])
+
+    def interrupted_restore_preserves_docker_file(self):
+        record = self.guard.private_record(PROTECTED / self.service.DATA_JOURNAL)
+        image = record["before"]["image"]
+        volume = self.runtime.VOLUMES["cloud-home"]
+        name = "hcm-restore-interruption-probe"
+        path = self.home("cloud") / name
+        assert not path.exists()
+        previous = self.records()["reference"]
+        self.docker("run", "--rm", "--pull=never", "--network=none", "--user", "10000:10000",
+                    "--mount", f"type=volume,source={volume},target=/fixture",
+                    "--entrypoint", "/bin/sh", image, "-c",
+                    "printf '%s' 'docker restore probe' > /fixture/hcm-restore-interruption-probe")
+        assert path.read_text() == "docker restore probe"
+        seen = self.records()
+        assert seen["reference"] != previous
+        assert any(issue["area"] == "cloud-home" and issue["file"] == name for issue in seen["restoreIssues"]), seen
+        self.call("portable-recover", self.state, "--reference", previous, failure="recovery-changed")
+        self.call("portable-recover", self.state, "--reference", seen["reference"], failure="restore-files-changed")
+        assert path.read_text() == "docker restore probe" and not self.active()
+        path.unlink()
+
     def browser_restore(self, identifier, *, replacing):
         from playwright.sync_api import expect
 
@@ -979,6 +1031,9 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                     if target:
                         exercise.remember(target["image"])
                     exercise.boundary(operation + " " + cut, interrupted=True, pulls=int(cold))
+                journal = self.guard.private_record(PROTECTED / self.service.DATA_JOURNAL)
+                assert set(journal["volumeDigests"]) == set(self.runtime.VOLUMES)
+                assert "snapshot" not in journal and not (PROTECTED / "maintenance-copies").exists()
                 interrupted = self.records()
                 assert interrupted["resume"] == "agent-recover", interrupted
                 assert interrupted["phase"] == ("committed" if cut == "agent-after" else "switching")
@@ -991,6 +1046,7 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                         exercise.boundary("interrupted recovery", interrupted=True)
                 self.approve_private(recovery, [])
                 assert self.active() and self.records()["state"] == "installed"
+                assert not (PROTECTED / "maintenance-copies").exists()
                 assert all(not row["running"] for row in self.status()["environments"])
                 if cut != "agent-after":
                     assert config.read_bytes() == reviewed_owner
@@ -1202,7 +1258,7 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                 child = cache / ("x" * 64 + str(index))
                 child.touch()
                 os.chown(child, *self.runtime.AGENT)
-            self.create_portable()
+            self.browser_backup()
             item, = self.records()["portable"]
             archive, receipt = self.backup.portable_record(PROTECTED, item["id"])
             assert archive.stat().st_size == receipt["size"]
@@ -1238,11 +1294,14 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                 (self.home(role) / "transfer-marker").write_text("newer")
             prior = self.policies()
             for phase in ("prepared", "staging"):
+                self.browser_close_running_hermes()
                 self.restore_portable(archive, cut=phase)
                 assert not self.active() and self.records()["phase"] == phase
+                self.interrupted_restore_preserves_docker_file()
                 self.recover_portable()
                 assert self.active() and [self.backup.identity(path) for path in roots] == identities
                 assert not any(item["running"] for item in self.status()["environments"])
+            self.browser_close_running_hermes()
             self.restore_portable(archive, cut=True)
             journal = self.guard.private_record(PROTECTED / self.service.DATA_JOURNAL)
             assert journal["phase"] == "switching" and len(journal["exchanged"]) == 2
@@ -1250,6 +1309,7 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             assert self.records()["resume"] == "portable-recover" and not self.active()
             assert subprocess.run(["systemctl", "start", SERVICE], timeout=190).returncode != 0
             assert not self.active()
+            self.interrupted_restore_preserves_docker_file()
             used_reference = self.records()["reference"]
             self.recover_portable()
             assert [self.backup.identity(path) for path in roots] == identities and self.policies() == prior
@@ -1459,22 +1519,7 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         files = [Path(name) for name in boundary["files"]]
         unit = UNIT.read_bytes()
         digest, reference = self.update_review(self.package)
-        route = PROTECTED / "model-route.json"
-        history = PROTECTED / "retired-model.json"
-        retired = dict(role="local", source="llmster", enabled=True, secret=None,
-                       evidence=dict(localOnly=True, model="private-fixture", port=1234))
-        self.guard.durable_record(route, retired)
-        assert self.crash("retirement", reference, digest, self.package)
-        assert not self.active() and self.installed(baseline)
-        assert self.guard.private_record(route) == dict(role="local", enabled=False, retired=retired)
-        assert not history.exists()
-
-        def disabled():
-            assert self.guard.private_record(route) == dict(role="local", enabled=False)
-            assert self.guard.private_record(history) == retired
-
         assert self.crash("activation", reference, digest, self.package)
-        disabled()
         assert self.installed(self.package) and not self.active()
         found = self.records()
         assert found["state"] == "update" and found["saved"], found
@@ -1488,7 +1533,6 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         assert self.homes() == homes
         self.call("recover-update", found["reference"])
         assert self.installed(baseline) and self.active()
-        disabled()
         assert self.guard.fingerprint(files) == boundary["files"] and UNIT.read_bytes() == unit
         assert self.homes() == homes and self.documents() == documents and self.policies() == policies
         restored = self.status(require_assignments=False)
@@ -1500,39 +1544,11 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         digest, reference = self.update_review(self.package)
         self.call("update", reference, "--digest", digest)
         assert self.installed(self.package) and self.active() and self.homes() == homes
-        disabled()
-        print("PASS retirement survived interruption, service restart, rollback and upgrade", flush=True)
         assert self.documents() == documents, "documents"
         assert self.policies() == policies, "policies"
         assert self.backups() == backups, "backups"
         self.no_update_remains()
         print("PASS same-format service update preserved both homes, documents, policies and backups", flush=True)
-
-        # A second package transition covers legacy LM Studio independently of
-        # llmster retirement. Stop after the grant is closed, before activation.
-        import tempfile
-        with tempfile.TemporaryDirectory(dir=self.package.parent) as location:
-            alternate = Path(location) / "candidate"
-            shutil.copytree(self.package, alternate)
-            with (alternate / "hcm/managed_guard.py").open("a") as module:
-                module.write("\n# disposable migration build\n")
-            before_images = set(PROTECTED.glob("legacy-model-*.json"))
-            legacy = dict(role="local", source="windows-lmstudio", enabled=True, secret="private-fixture",
-                          generation={"temperature": 0, "seed": 0}, evidence={"nativePort": 1234, "model": "old"})
-            self.guard.durable_record(route, legacy)
-            digest, reference = self.update_review(alternate)
-            assert self.crash("activation", reference, digest, alternate)
-            closed = self.guard.private_record(route)
-            assert not closed["enabled"] and closed["withdrawnWindows"] == [1234] and not closed["servers"]
-            copy, = set(PROTECTED.glob("legacy-model-*.json")) - before_images
-            assert self.guard.private_record(copy) == legacy
-            self.call("recover-update", self.records()["reference"], package=alternate)
-            assert self.installed(alternate) and self.active() and self.guard.private_record(route) == closed
-            digest, reference = self.update_review(self.package)
-            self.call("update", reference, "--digest", digest)
-            assert self.guard.private_record(route) == closed and self.homes() == homes
-            self.no_update_remains()
-            print("PASS interrupted single-model migration recovered forward with no restored grant or tuning", flush=True)
 
     def updates(self):
         """R7-R8: automatic restore, rollback, retained recovery data and cleanup."""
@@ -1638,11 +1654,14 @@ if __name__ == "__main__":
     mode.add_argument("--deletion-recovery", action="store_true")
     mode.add_argument("--failure-recovery", action="store_true")
     mode.add_argument("--clean", action="store_true")
+    mode.add_argument("--browser-install", action="store_true")
     mode.add_argument("--keep", action="store_true")
     mode.add_argument("--file-transition", action="store_true")
     arguments = parser.parse_args()
     lifecycle = Lifecycle(arguments.owner, arguments.package.resolve(strict=True))
-    if arguments.clean:
+    if arguments.browser_install:
+        timed("Install through the packaged main page", lifecycle.browser_install)
+    elif arguments.clean:
         timed("Resume a clean restore from an independent source", lifecycle.clean_restore)
     elif arguments.file_transition:
         timed("Uninstall and reinstall through the main page", lifecycle.interface)
