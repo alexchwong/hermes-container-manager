@@ -715,9 +715,13 @@
           "HCM saves a temporary private ZIP of both homes, including credentials. It is deleted after the update verifies.",
           "Allow free space of about three times the combined size of both homes for the backup, update and rollback. HCM checks before stopping work.",
           "After model migration, recovery finishes the update with old access closed. Earlier failures can return to the previous package."]);
-    if (op === combinedBackup || op === "portable-create")
-      return fields(p.retained ? "Verify the retained data before creating a backup." : stopCopy,
+    if (op === combinedBackup || op === "portable-create") {
+      const backup = op === combinedBackup ? "Create and export an encrypted backup" : "Create an encrypted backup";
+      const effect = backup + (p.retained ? " from retained data." :
+        " after stopping managed sessions and Library copying. Both gateways stay stopped.");
+      return fields(effect,
         [protectedOriginal], [op === combinedBackup ? combinedCopy : "Encrypted backup. Keep the backup key file separate from your backups."]);
+    }
     if (op === "install-after-purge") return fields(emptyStores, [], ["Setup stops if protected records do not verify completed deletion."]);
     if (op === "reinstall" && body.choice === "fresh") return fields(
       "Reinstall Hermes with two new, empty homes.", ["Use the recorded Agent version.", "Existing Library and Safe stay unchanged. Backups-only setup creates empty stores."],

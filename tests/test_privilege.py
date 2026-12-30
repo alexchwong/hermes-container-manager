@@ -311,6 +311,67 @@ create_export_portable([sys.executable, '-c', sys.argv[2]], Path(sys.argv[1]), {
 
 
 class PrivilegeTest(unittest.TestCase):
+    def test_backup_and_deletion_password_wording_names_the_operation(self):
+        import io
+        from contextlib import nullcontext
+        from hcm import inventory, managed_files, managed_service
+
+        reference = "a" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            for operation, words in (
+                ("delete-backup", "the selected backup"),
+                ("delete-backups", "all protected backups"),
+                ("delete-retained", "retained data"),
+                ("delete-all", "all managed data and protected backups"),
+            ):
+                with self.subTest(operation=operation):
+                    plan = privilege.managed_plan(state, "fixture", operation, reference,
+                                                  backup="b" * 32 if operation == "delete-backup" else None)
+                    self.assertEqual(plan["effect"], f"Permanently delete {words}.")
+            for retained in (False, True):
+                status = {"uninstall": {"reference": reference}, "backupStop": {"binding": reference, "roles": []}}
+                with (patch.object(privilege, "retained_status", return_value="retained" if retained else None),
+                      patch.object(inventory, "managed_installation", return_value="Missing" if retained else "Installed"),
+                      patch.object(managed_service, "service_version", return_value="current"),
+                      patch.object(managed_service, "UNIT_PATH", state / "absent.service"),
+                      patch.object(managed_files.FileClient, "request") as request):
+                    for operation, action in (("portable-create", "Create"),
+                                              (privilege.COMBINED_BACKUP, "Create and export")):
+                        with self.subTest(operation=operation, retained=retained):
+                            response = io.StringIO(json.dumps(status))
+                            response.status = 200
+                            request.return_value = nullcontext(response)
+                            plan = privilege.managed_plan(state, "fixture", operation, reference)
+                            expected = ("from retained data." if retained else
+                                        "after stopping managed sessions and Library copying. Both gateways stay stopped.")
+                            self.assertEqual(plan["effect"], f"{action} an encrypted backup {expected}")
+
+    @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
+    def test_terminal_closed_during_backup_authentication_reports_interruption(self):
+        from contextlib import redirect_stdout
+        import io
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            plan = {**privilege.with_sudo([["/usr/bin/true"]], "Create an encrypted backup."),
+                    "kind": "managed", "operation": "portable-create"}
+            code = privilege.code_for(plan)
+            record = state / f"privilege-{code}.json"
+            privilege.write_record(record, {"status": "pending", "plan": plan})
+            with (redirect_stdout(io.StringIO()), patch("builtins.open", mock_open()), patch("builtins.input", return_value=""),
+                  patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+                  patch("signal.signal"), patch.object(privilege, "current_plan", return_value=plan),
+                  patch.object(privilege, "verify_policy", side_effect=lambda _: privilege.stop_for_signal()),
+                  patch.object(privilege, "invoke", return_value=result()) as invoke,
+                  patch.object(privilege.backup_envelope, "ensure_key") as ensure_key):
+                self.assertEqual(privilege.run(state, code), 1)
+            saved = json.loads(record.read_text())
+            self.assertEqual(saved["status"], "interrupted")
+            self.assertEqual(saved["completed"], [])
+            ensure_key.assert_not_called()
+            invoke.assert_called_once_with([SUDO, "-k"], capture=True)
+
     def test_accepts_only_qualified_default(self):
         default = listing()
         self.assertTrue(supported_listing(default, "operator"))

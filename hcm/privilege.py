@@ -329,12 +329,13 @@ def backup_creation_plan(state, nonce, operation, reference, deadline):
     entry = Path(__file__).resolve().with_name("managed_service.py")
     action = ["/usr/bin/python3", "-I", str(entry), operation, "--reference", reference,
               "--review-until", str(deadline), *backup_version_args(state)]
+    backup = "Create and export an encrypted backup" if operation == COMBINED_BACKUP else "Create an encrypted backup"
     roles = []
     retained = retained_status(state) == "retained"
     if retained:
         if os.path.lexists(UNIT_PATH) or managed_installation() not in {"Missing", "Incomplete"}:
             raise ValueError("Review recovery, then review the backup for the current installation.")
-        effect = "Verify the retained data before creating a backup."
+        effect = backup + " from retained data."
     else:
         refusal = "Use Check again in System status and review current Cloud and Local sessions before backing up."
         if managed_installation() != "Installed" or service_version() != "current":
@@ -348,7 +349,7 @@ def backup_creation_plan(state, nonce, operation, reference, deadline):
             raise ValueError(refusal)
         roles = impact["roles"]
         action += ["--stop-binding", binding]
-        effect = "Stop managed sessions and the Library copier. Both gateways stay stopped."
+        effect = backup + " after stopping managed sessions and Library copying. Both gateways stay stopped."
     warning = ("An encrypted copy goes to a new file you choose in the terminal." if operation == COMBINED_BACKUP else
                "Encrypted backup. Keep the backup key file separate from your backups.")
     return {**with_sudo([action], effect), "kind": "managed", "operation": operation, "nonce": nonce, "retained": retained,
@@ -481,9 +482,11 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         args = ["/usr/bin/python3", "-I", str(entry), operation, "--reference", reference]
         if backup:
             args.extend(["--backup", backup])
-        return {**with_sudo([args], "Permanently delete the reviewed data."),
+        target = DELETE_TARGETS[operation]
+        scope = {"delete-backup": "the selected backup", "delete-all": "all managed data and protected backups"}
+        return {**with_sudo([args], f"Permanently delete {scope.get(operation, target.lower())}."),
                 "kind": "managed", "operation": operation, "backup": backup, "nonce": nonce, "reference": reference,
-                "target": DELETE_TARGETS[operation], "settings": [],
+                "target": target, "settings": [],
                 "warnings": ["Permanent deletion. No backup is made. External copies remain."]}
 
     if operation in {"portable-inspect", "portable-restore", "portable-recover"}:
@@ -1481,6 +1484,8 @@ def run(state, code):
               and isinstance(error, (InterruptedError, EOFError))):
             result["message"] = "Backup interrupted. Start Create and export backup again when ready."
         elif isinstance(error, InterruptedError):
+            if operation != COMBINED_BACKUP:
+                result["status"] = "interrupted"
             result["message"] = "Administrator operation interrupted. Rescan before retrying and keep the terminal open until completion."
         elif isinstance(error, subprocess.TimeoutExpired):
             result["message"] = "Administrator operation timed out. Check Activity and rescan before repeating any steps."
