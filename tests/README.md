@@ -60,6 +60,8 @@ Run `PYTHONPATH=. python3 tests/browser_manager.py phase3b phase3d` for assignme
 
 Platform procedures live in [local composite actions](../.github/actions/). The workflows own the gates, matrices, boot and step timeouts, and artifacts.
 
+Run `PYTHONPATH=tests:. python3 -m unittest test_managed_folders.FolderTests.test_stale_approvals_and_reassignment` for the short offline check of delayed folder refusals and stale approvals.
+
 The offline suite includes `PYTHONPATH=tests:. python3 -m unittest test_saved_removal test_retired_calls`. The removal fixture preserves a synthetic pre-retirement approval. The removable guard in test_retired_calls.py covers exercised lookups in its own process. An unexpected hit fails with `HCM_RETIRED_CALL` and the symbol. Keep normal package checks unguarded.
 
 ### Foundation

@@ -400,6 +400,9 @@ class FileHandler(BaseHTTPRequestHandler):
                 self.profiles = files.profiles
             if operation in ("/folder", "/folder-zip"):
                 if service.lifecycle is None or store == "imports":
+                    # Drain the bounded POST so closing the socket cannot reset the refusal.
+                    if operation == "/folder":
+                        self.rfile.read(body_size(self.headers, BODY_LIMITS[operation]))
                     raise FileRequestError("Choose Cloud Library or Local Safe and check the service update in Agents.")
                 if operation == "/folder":
                     self.maintain_folder(store, relative, session)

@@ -4,11 +4,12 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import zipfile
 
-from hcm import managed_folders, managed_guard, managed_runtime
+from hcm import managed_files, managed_folders, managed_guard, managed_runtime
 from hcm.store_files import directory_identity
 from test_managed_files import FilesFixture
 
@@ -302,7 +303,17 @@ class FolderTests(unittest.TestCase):
     def test_stale_approvals_and_reassignment(self):
         for name in ("default", "other", "changed", "../retired", "retired/empty"):
             self.action("delete", name=name, status=409)
-        self.action("archive", store="imports", status=409)
+        # Let the broker see the headers before the folder body arrives.
+        read = managed_files.RequestBody.read
+
+        def delayed_body(body, size):
+            if body.remaining:
+                time.sleep(0.05)
+            return read(body, size)
+
+        with patch.object(managed_files.RequestBody, "read", delayed_body):
+            refusal = self.action("archive", store="imports", status=409)
+            self.assertEqual(refusal["outcome"], "refused")
         self.action("reassign", "other", status=409)
         ticket = self.action("delete")["approval"]
         self.action("delete", approval=ticket, store="safe", status=409)
