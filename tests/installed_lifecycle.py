@@ -125,9 +125,6 @@ def independent_source(parent, archive, owner, key, image):
         for store, role in managed_folders.ROLES.items():
             home, folder = roots[role + "-home"], roots[store]
             (home / "clean-marker").write_text(role)
-            if role == "cloud":
-                # Keep first-run settings creation out of the restored gateway stop test.
-                (home / "config.yaml").write_text("{}\n")
             for folder_name in ("cron", "scripts", "skills/transfer", "plugins/transfer", "hooks/transfer"):
                 (home / folder_name).mkdir(parents=True)
             (home / "cron/jobs.json").write_bytes(database)
@@ -869,6 +866,10 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             page.get_by_role("button", name="Storage & Backups", exact=True).click()
             page.get_by_role("button", name="Check storage", exact=True).click()
             expect(page.locator("#outcome")).to_contain_text("Online estimate only", timeout=300000)
+            if not self.active():
+                # Command-line removal does not publish the browser's retained-data hint.
+                page.get_by_role("button", name="Review recovery", exact=True).first.click()
+                expect(page.locator("#outcome")).to_contain_text("Recovery records checked", timeout=300000)
             if identifier:
                 selected = page.locator("article").filter(has=page.get_by_role("heading", name=re.compile(identifier[:8])))
             else:
@@ -1241,6 +1242,11 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
 
     def retained_round_trip(self, *, portable=False):
         if portable:
+            # Keep first-run settings creation out of the restored gateway stop test.
+            config = self.home("cloud") / "config.yaml"
+            with config.open("x") as stream:
+                stream.write("{}\n")
+                os.fchown(stream.fileno(), *self.runtime.AGENT)
             self.dispatch_round_trip()
         status = self.status()
         assert not any(item["running"] for item in status["environments"])
