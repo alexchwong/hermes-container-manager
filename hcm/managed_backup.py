@@ -1782,6 +1782,9 @@ def stage_portable(stream, destination, stores, manifest, decisions, reviewed=()
     for path in roots.values():
         path.mkdir(mode=0o700)
     for store in managed_folders.ROLES:
+        # The container user must traverse the root-owned mount to reach files.
+        # Only root may list the mount or enter its private staging directory.
+        roots[store].chmod(0o711)
         (roots[store] / ".staging").mkdir(mode=0o700)
         (roots[store] / "files").mkdir(mode=0o700)
     with bounded_zip(stream, MAX_ENTRIES + 1) as archive:

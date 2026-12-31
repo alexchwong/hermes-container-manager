@@ -155,6 +155,9 @@ class FolderTests(unittest.TestCase):
             self.assertEqual((stage / "held" / source / "plugins/init.py").read_bytes(), b"plugin")
             self.assertEqual((restored[source] / "history.txt").read_text(), "ordinary")
         for store in ("library", "safe"):
+            self.assertEqual(restored[store].stat().st_mode & 0o777, 0o711)
+            self.assertEqual((restored[store] / ".staging").stat().st_mode & 0o777, 0o700)
+            self.assertEqual((restored[store] / "files").stat().st_mode & 0o777, 0o700)
             self.assertEqual(len(list((restored[store] / ".staging").glob("*.zip"))), 2)
             self.assertFalse(list((restored[store] / "files").rglob("*.zip")))
         self.assertFalse(list((restored["copy"] / "current").rglob("*.zip")))

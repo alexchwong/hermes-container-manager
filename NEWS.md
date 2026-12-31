@@ -1,5 +1,7 @@
 # Development
 
+- After a portable restore, Cloud and Local can reach their own files while private staging stays protected.
+
 - Portable restore now accepts its verified review files during staging and reports damaged encrypted contents as a rejected backup.
 
 - Encrypted backups work when Ubuntu keeps the GnuPG agent socket in the user runtime directory.
