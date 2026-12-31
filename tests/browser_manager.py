@@ -431,7 +431,7 @@ def main():
         "foundation": ["A1", "A2", "deadlines", "loss", "workflow_refusals", "privileged_progress"],
         "managed": ["partial_setup", "installed_failure", "A3", "first_install", "setup_guards", "setup_successor", "agent_version_actions", "A4", "A5", "phase3a", "A6", "recovery_control_names", "interrupted_switches", "offline_recovery", "A7", "permissions", "desktop", "desktop_refresh", "handoff", "private_servers", "offline_withdrawal", "assignment_results", "ollama_assignment_gates", "phase3b", "phase3c", "phase3d", "profile_maintenance", "windows_helper"],
         "files": ["A8"],
-        "storage": ["keep_choices", "A9", "A10", "A11", "restore_reuse", "restore_into_empty", "backup_actions", "backup_key_reminder", "desktop_cleanup"],
+        "storage": ["keep_choices", "A9", "A10", "A11", "restore_reuse", "restore_into_empty", "backup_actions", "slow_delete_plan", "backup_key_reminder", "desktop_cleanup"],
         "package": ["A12"],
     }
     names = [n for arg in sys.argv[1:] for n in groups.get(arg, [arg])] or sum(groups.values(), [])
@@ -1699,6 +1699,30 @@ def A10(t):
         t.see(expected)
         t.values["managed/result"] = {"status": "verified"}
         t.click_direct("Keep it as it is", {"operation": "portable-recover", "reference": OTHER, "choice": "keep"})
+
+
+def slow_delete_plan(t):
+    from installed_lifecycle import Lifecycle
+
+    # The plan can arrive after Playwright's default five-second assertion.
+    t.page.add_init_script("""
+      const fetchNow = window.fetch;
+      window.fetch = async (...args) => {
+        const response = await fetchNow(...args);
+        if (response.url.endsWith("/managed/plan") && args[1]?.body?.includes("delete-backup"))
+          await new Promise(done => setTimeout(done, 5500));
+        return response;
+      };
+    """)
+    t.open()
+    t.click("Storage & Backups")
+    scan(t, inventory())
+    t.values["managed/plan"] = lambda route, body: route.fulfill(json=dict(kind="managed", code="synthetic", **body))
+    before = len(t.calls)
+    confirm = Lifecycle.storage_plan(t.page, t.button("Delete").first, "delete-backup", ID)
+    assert not any(path == "managed/apply" for path, _ in t.calls[before:])
+    expect(confirm).to_be_visible()
+    t.page.keyboard.press("Escape")
 
 
 def backup_actions(t):

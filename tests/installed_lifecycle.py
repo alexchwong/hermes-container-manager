@@ -855,6 +855,36 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         assert path.read_text() == "docker restore probe" and not self.active()
         path.unlink()
 
+    @staticmethod
+    def storage_plan(page, button, operation, identifier):
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+
+        # The result notice precedes the final status refresh. A plan needs fresh evidence.
+        stage = "status refresh"
+        destination = []
+        started = time.monotonic()
+        try:
+            page.locator("#setup-progress[hidden]").wait_for(state="attached", timeout=60000)
+            stage = "plan response"
+            started = time.monotonic()
+            page.on("response", lambda reply: destination.append(reply.status)
+                    if reply.url.endswith("/api/backup/restore-review") else None)
+            with page.expect_response("**/api/managed/plan", timeout=60000) as plan:
+                button.click(timeout=60000)
+            assert plan.value.ok, (operation, plan.value.status)
+            body = plan.value.request.post_data_json
+            assert body["operation"] == operation and body.get("backup") == identifier
+            if operation.startswith("delete-"):
+                stage = "warning"
+                started = time.monotonic()
+                confirm = page.locator("dialog[open]").get_by_role("button", name="Permanently delete", exact=True)
+                confirm.wait_for(state="visible", timeout=60000)
+                return confirm
+        except BrowserTimeout:
+            elapsed = time.monotonic() - started
+            raise AssertionError(f"{operation} {stage} timed out (limit 60s, elapsed {elapsed:.1f}s, "
+                                 f"destination review HTTP {destination})") from None
+
     def browser_restore(self, identifier, *, replacing):
         from playwright.sync_api import expect
 
@@ -865,10 +895,8 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             expect(page.locator("#outcome")).to_contain_text("Online estimate only", timeout=300000)
             article = page.locator("article").filter(has=page.get_by_role("heading", name=re.compile(identifier[:8])))
             label = "Replace current data from backup" if replacing else "Restore"
-            with page.expect_request(lambda request: request.url.endswith("/api/managed/plan") and
-                                     request.post_data_json.get("operation") == "portable-restore") as plan:
-                article.get_by_role("button", name=label, exact=True).click()
-            assert plan.value.post_data_json["backup"] == identifier
+            self.storage_plan(page, article.get_by_role("button", name=label, exact=True),
+                              "portable-restore", identifier)
             if replacing:
                 page.locator("dialog[open] [data-confirm]").click()
             expect(page.locator("#outcome")).to_contain_text("Restore returned", timeout=300000)
@@ -890,11 +918,12 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                 selected = page.locator("#storage-danger")
                 selected.locator("summary").click()
             before = self.backups()
-            selected.get_by_role("button", name=label, exact=True).click()
-            dialog = page.locator("dialog[open]")
-            expect(dialog).to_be_visible()
+            operation = {"Delete": "delete-backup", "Delete all backups": "delete-backups",
+                         "Delete retained data": "delete-retained", "Delete all managed data": "delete-all"}[label]
+            confirm = self.storage_plan(page, selected.get_by_role("button", name=label, exact=True),
+                                        operation, identifier)
             assert self.backups() == before
-            dialog.get_by_role("button", name="Permanently delete", exact=True).click()
+            confirm.click()
             message = ("The reviewed deletion finished." if identifier or label == "Delete all backups"
                        else "Deletion and setup readiness verified.")
             expect(page.locator("#outcome")).to_contain_text(message, timeout=300000)

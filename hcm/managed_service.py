@@ -6826,10 +6826,10 @@ class RunningModel:
         self.recheck_exposure(limited=True)
 
     @staticmethod
-    def checked_cloud_profile(runtime, home, observed):
-        # Cloud can initialise a second file during or just after the read.
-        # Repeat the whole review once against the latest observed snapshot.
-        for _ in range(2):
+    def checked_cloud_profile(runtime, home, observed, *, restored_session=False):
+        # A restored gateway can rewrite the same settings during two successive
+        # reviews. Require a complete stable review even after the last write.
+        for _ in range(3 if restored_session else 2):
             check_restored_cloud(runtime)
             fingerprint, verdict, _detail = review_cloud_provider(runtime)
             if verdict not in {"absent", "configured"}:
@@ -6848,7 +6848,8 @@ class RunningModel:
         home = runtime.cloud_home()
         observed = managed_runtime.cloud_policy_fingerprint(home)
         if observed != self.cloud_fingerprint:
-            self.cloud_fingerprint = self.checked_cloud_profile(runtime, home, observed)
+            restored = self.approval is not None and os.path.lexists(STATE / PORTABLE_AUTH)
+            self.cloud_fingerprint = self.checked_cloud_profile(runtime, home, observed, restored_session=restored)
 
     def verify_no_interop(self, identity):
         """On WSL, refuse a role that could start or command a Windows program."""

@@ -935,6 +935,51 @@ class AssignmentTest(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     verify()
 
+    def test_restored_cloud_supervision_requires_stable_settings_after_startup_writes(self):
+        home = self.one.home
+        config = home / "config.yaml"
+        self.guard.runtime.cloud_home.return_value = home
+        session = service.RunningModel(self.guard)
+        session.approval = ("a" * 64, 20, "now")
+        session.cloud_fingerprint = service.managed_runtime.cloud_policy_fingerprint(home)
+        (service.STATE / service.PORTABLE_AUTH).touch()
+        config.write_text("{}")
+
+        def snapshot():
+            return service.managed_runtime.cloud_policy_fingerprint(home)
+
+        def rewrite(runtime):
+            config.write_text(config.read_text() + " ")
+            return snapshot(), "absent", None
+
+        with (patch.object(service, "check_restored_cloud") as restored,
+              patch.object(service, "review_cloud_provider") as review):
+            def initialise(runtime):
+                return rewrite(runtime) if review.call_count <= 2 else (snapshot(), "absent", None)
+
+            review.side_effect = initialise
+            session.verify_cloud_provider()
+            self.assertEqual(restored.call_count, 3)
+            self.assertEqual(session.cloud_fingerprint, snapshot())
+
+            config.write_text("{}")
+            review.reset_mock()
+            original = session.cloud_fingerprint
+            review.side_effect = rewrite
+            with self.assertRaises(PermissionError):
+                session.verify_cloud_provider()
+            self.assertEqual(review.call_count, 3)
+            self.assertEqual(session.cloud_fingerprint, original)
+
+            review.side_effect = None
+            for result in [(snapshot(), "blocked", "model"), (original, "absent", None)]:
+                review.reset_mock()
+                review.return_value = result
+                with self.assertRaises(PermissionError):
+                    session.verify_cloud_provider()
+                review.assert_called_once()
+                self.assertEqual(session.cloud_fingerprint, original)
+
     def test_cloud_grant_refuses_changed_profile_before_next_delivery(self):
         home = self.one.home
         self.guard.runtime.cloud_home.return_value = home
