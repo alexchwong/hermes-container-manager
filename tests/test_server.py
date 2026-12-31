@@ -960,6 +960,22 @@ class LocalSessionTest(unittest.TestCase):
         _, result = self.request("/api/managed/result", **self.auth())
         self.assertNotIn("file", result["recovery"]["restoreIssues"][0])
 
+    def test_verified_backup_result_supplies_only_page_receipt_fields(self):
+        from hcm import privilege
+
+        record = self.server.workspace.state / "privilege-result.json"
+        self.server.popup = (SimpleNamespace(poll=lambda: 0), record)
+        for exported in (False, True):
+            receipt = {"id": "a" * 32, "size": 42, "digest": "b" * 64, "exported": exported}
+            privilege.write_record(record, {"status": "verified", "portable": {**receipt, "private": "/private.zip"}})
+            status, result = self.request("/api/managed/result", **self.auth())
+            self.assertEqual(status, 200)
+            self.assertEqual(result["portable"], receipt)
+            for invalid in ({"size": True}, {"digest": "invalid"}):
+                privilege.write_record(record, {"status": "verified", "portable": {**receipt, **invalid}})
+                _, result = self.request("/api/managed/result", **self.auth())
+                self.assertNotIn("portable", result)
+
     def test_combined_backup_shapes_and_single_use(self):
         import io
         from contextlib import nullcontext

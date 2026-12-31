@@ -740,7 +740,9 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                 page = browser.new_page()
                 page.set_default_timeout(60000)
                 page.route("**/api/versions/check", lambda route: route.abort())
-                page.goto(address[0])
+                with page.expect_response("**/api/overview"):
+                    page.goto(address[0])
+                page.locator("#setup-progress[hidden]").wait_for(state="attached")
                 yield page
         finally:
             try:

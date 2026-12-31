@@ -740,13 +740,21 @@ class Handler(BaseHTTPRequestHandler):
             if (not isinstance(portable, dict) or not isinstance(portable.get("id"), str)
                     or not re.fullmatch(r"[a-f0-9]{32}", portable["id"]) or type(portable.get("exported")) is not bool):
                 portable = None
+            elif result["status"] == "verified":
+                if (type(portable.get("size")) is not int or not 0 < portable["size"] < 2**63
+                        or not isinstance(portable.get("digest"), str) or not re.fullmatch(r"[a-f0-9]{64}", portable["digest"])):
+                    portable = None
+                else:
+                    portable = {key: portable[key] for key in ("id", "exported", "size", "digest")}
+            else:
+                portable = {key: portable[key] for key in ("id", "exported")}
             self.reply(200, {"status": result["status"], "message": result.get("message", "Terminal is running."),
                              "completedCount": len(result.get("completed", [])),
                              "remainingCount": len(result.get("remaining", initial_steps)),
                              **({"detailState": result["detailState"]} if result["status"] == "verified" and "detailState" in result else {}),
                              **({"removalMode": "keep"} if result.get("status") == "verified"
                                 and result.get("removalMode") == "keep" and result.get("detailState") == "removed" else {}),
-                             **({"portable": {"id": portable["id"], "exported": portable["exported"]}} if portable else {}),
+                             **({"portable": portable} if portable else {}),
                              **({"backupSetup": result["backupSetup"]} if result["status"] == "verified" and "backupSetup" in result else {}),
                              **({"providers": public_providers(result["providers"])}
                                 if self.path == "/api/managed/result" and result["status"] == "verified"
