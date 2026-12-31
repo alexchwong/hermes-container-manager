@@ -293,7 +293,12 @@ def transform(source, destination, key, scratch, *, encrypt, max_output=0):
             result = subprocess.run(args, stdin=source, stdout=destination, stderr=subprocess.DEVNULL,
                                     pass_fds=(read_fd,), timeout=7200, env={"LANG": "C"})
             if result.returncode:
-                raise ValueError("The backup contents could not be verified. Use the matching key and check available storage.")
+                from hcm.managed_backup import rejected
+
+                message = "The backup contents could not be verified. Use the matching key and check available storage."
+                if not encrypt:
+                    raise rejected(message)
+                raise ValueError(message)
             destination.seek(0)
         finally:
             os.close(read_fd)

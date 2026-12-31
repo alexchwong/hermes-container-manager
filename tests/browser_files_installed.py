@@ -308,6 +308,8 @@ if __name__ == "__main__":
                     raise SystemExit(0)
                 page.set_default_timeout(30000)
                 if args.fresh_review:
+                    page.route("**/api/versions/check", lambda route: route.abort())
+                    page.route("**/api/workflow/apply", lambda route: route.abort())
                     page.goto(address)
                     endpoint = address.split("/#")[0] + "/api/"
                     headers = {"X-HCM-Token": urlsplit(address).fragment}
@@ -317,19 +319,19 @@ if __name__ == "__main__":
                           ("managedInstallation", "clientIsolation", "desktopDisplay", "x11IsolationRequired")},
                           {key: engine.get(key) for key in ("status", "absence", "connection", "socketState", "snapState")},
                           flush=True)
-                    with page.expect_response("**/api/managed/plan") as response:
-                        page.get_by_role("button", name="Review installation", exact=True).click()
+                    assert engine["connection"] == "restricted" and engine["socketState"] == "valid"
+                    assert startup["managedInstallation"] == "Missing"
+                    expect(page.get_by_text("Ubuntu Docker (docker.io)", exact=False)).to_be_visible()
+                    expect(page.get_by_text("Existing data or interrupted setup", exact=False)).to_be_visible()
+                    with page.expect_request("**/api/workflow/apply") as apply:
+                        with page.expect_response("**/api/workflow/plan") as response:
+                            page.get_by_role("button", name="Install Managed Hermes", exact=True).click()
                     assert response.value.ok
-                    panel = page.get_by_role("region", name="Review setup change")
-                    expect(panel.get_by_text("Docker Engine 25", exact=False)).to_be_visible()
-                    expect(panel.get_by_text("Server API 1.44", exact=False)).to_be_visible()
-                    expect(panel.get_by_text("Ubuntu needs your password", exact=False)).to_be_visible()
-                    expect(panel.locator("details[open]")).to_have_count(0)
-                    panel.get_by_role("button", name="Cancel", exact=True).click()
-                    page.get_by_role("button", name="Docker details", exact=True).click()
-                    expect(page.get_by_text("Active containers · local engine", exact=True)).to_be_visible()
-                    expect(page.get_by_text("Unavailable", exact=True).first).to_be_visible()
-                    print("PASS fresh restricted Docker review was cancelled before apply")
+                    plan = response.value.json()
+                    assert plan["operation"] == "setup" and plan["stage"] == "review"
+                    assert plan["steps"][0].get("operation") == "inspect-recovery"
+                    assert apply.value.post_data_json == {"code": plan["code"]}
+                    print("PASS fresh restricted Docker setup checked protected records first, apply intercepted")
                     raise SystemExit(0)
                 if args.resume:
                     # Startup release reads share the POST lock. This exercise uses the installed planner.

@@ -158,6 +158,7 @@ def independent_source(parent, archive, owner, key, image):
                    "owner": owner, "versions": {"hcm": None, "agent": None, "desktop": None}, "keyId": key["id"]}
         with archive.open("xb") as output, (parent / "payload.zip").open("x+b") as payload:
             manifest, _ = managed_backup.portable_zip(payload, roots, profiles, stores, assignments, parent,
+                                                       classify=lambda paths: managed_runtime.private_path_batch(paths, image=image),
                                                        runtime=image, summary=summary)
             backup_envelope.pack(output, payload, manifest["about"], key, parent)
 
@@ -737,6 +738,7 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             with sync_playwright() as playwright, playwright.chromium.launch(executable_path=shutil.which("chromium")) as browser:
                 page = browser.new_page()
                 page.set_default_timeout(60000)
+                page.route("**/api/versions/check", lambda route: route.abort())
                 page.goto(address[0])
                 yield page
         finally:
@@ -838,6 +840,9 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
 
         with self.approved_page() as page:
             page.get_by_role("button", name="Storage & Backups", exact=True).click()
+            if not replacing:
+                page.get_by_role("button", name="Review recovery", exact=True).first.click()
+                page.locator("dialog[open]").wait_for(state="hidden", timeout=300000)
             page.get_by_role("button", name="Check storage", exact=True).click()
             article = page.locator("article").filter(has=page.get_by_role("heading", name=re.compile(identifier[:8])))
             label = "Replace current data from backup" if replacing else "Restore"
@@ -970,17 +975,9 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
 
-    def agent_versions(self, exercise=None):
-        from datetime import datetime, timezone
+    def previous_release(self, latest):
         from unittest.mock import patch
         from hcm import agent_release
-
-        latest = agent_release.discover()
-        driver = self.docker("info", "--format", "{{.Driver}} {{json .DriverStatus}}").strip()
-        store = "containerd" if "io.containerd.snapshotter.v1" in driver else "classic"
-        if os.environ.get("HCM_TEST_IMAGE_STORE"):
-            assert store == os.environ["HCM_TEST_IMAGE_STORE"], (store, driver)
-        print("Agent switch test image store", store, driver, flush=True)
 
         def recent_releases():
             for page in range(1, 11):
@@ -1006,6 +1003,16 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                 except ValueError:
                     continue
         assert previous is not None, "A genuine earlier official Agent receipt is required"
+        return previous
+
+    def agent_versions(self, exercise, previous, latest):
+        from datetime import datetime, timezone
+        driver = self.docker("info", "--format", "{{.Driver}} {{json .DriverStatus}}").strip()
+        store = "containerd" if "io.containerd.snapshotter.v1" in driver else "classic"
+        if os.environ.get("HCM_TEST_IMAGE_STORE"):
+            assert store == os.environ["HCM_TEST_IMAGE_STORE"], (store, driver)
+        print("Agent switch test image store", store, driver, flush=True)
+
         if exercise:
             for receipt in (previous, latest):
                 print("Verified Agent", receipt["version"], receipt["commit"], receipt["indexDigest"],
@@ -1061,13 +1068,9 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             return sum(pulls)
 
         initial = self.guard.private_record(config)["agent"]
-        assert initial == latest, "Begin with an official, current Agent"
+        assert initial == previous, "Begin with the verified earlier Agent"
         original_documents = self.documents()
-        self.approve_private(args("agent-upgrade", previous), [], fixture="agent-historical")
-        assert self.guard.private_record(config)["agent"] == previous
         if exercise:
-            exercise.remember(previous["image"])
-            exercise.boundary("earlier official start", pulls=1)
             exercise.refusals(args("agent-upgrade", latest))
         saved = self.create_portable()["id"]
         archive, _ = self.backup.portable_record(PROTECTED, saved)
@@ -1077,7 +1080,7 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         prior_image = self.docker("image", "inspect", "--format", "{{.Id}}", prior_reference)
         cuts = ("agent-before", "agent-between", "agent-boundary")
         upgrade_pulls = switch_with_recovery("agent-upgrade", cuts, latest)
-        assert upgrade_pulls == 0, upgrade_pulls
+        assert upgrade_pulls == 1, upgrade_pulls
         assert self.guard.private_record(config)["agent"] == latest
         expected_id = latest["image"].split("@", 1)[1] if store == "containerd" else latest["configDigest"]
         assert self.guard.private_record(boundary)["image"] == expected_id

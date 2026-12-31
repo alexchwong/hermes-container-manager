@@ -55,7 +55,8 @@ def ubuntu():
             change_shortcut(owner, helper, key, port, mode, enable)
         print("ENABLED" if enable else "DISABLED", flush=True)
         assert input().strip() == "checked"
-    helper.unpair()
+    from installed_model_route import role_status
+    helper.unpair(role_status(owner, "pairing"))
 
 
 def open_console(work):

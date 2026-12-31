@@ -22,7 +22,7 @@ from hcm import managed_guard, managed_runtime, protected_engine
 from hcm.managed_desktop import LOCAL_TEST_TIMEOUT
 from hcm.managed_service import (
     CODE, MODEL_ROUTE, SERVICE, STATE, discard_sockets, dispatch_target, home_roots, installed_files, model_reference,
-    owner_configuration, paused_writer_reference, replace_private,
+    owner_configuration, paused_writer_reference, replace_private, runtime_for,
 )
 from hcm.vendor_model import TOKEN_REFUSED_EXIT
 
@@ -273,7 +273,7 @@ def wait_until_stopped(identity):
 def verify_closed_publication(owner, cloud):
     # run-installed-browser.sh has closed the dashboard. Only the service and
     # approved containers are needed for publication and access enforcement.
-    runtime = managed_runtime.ManagedDocker(owner.pw_uid, owner_configuration()["installation"])
+    runtime = runtime_for(owner_configuration())
     root = managed_runtime.verify_daemon(owner.pw_uid)
     published = runtime.volume(root, "copy") / "current" / "hcm-publication.txt"
     worker = managed_guard.private_record(STATE / "copier.json")["id"]
@@ -331,7 +331,7 @@ with Path('/safe/files/hcm-private.txt').open('x') as output:
 
 def verify_cloud_drift(owner, cloud, local):
     config = owner_configuration()
-    runtime = managed_runtime.ManagedDocker(owner.pw_uid, config["installation"])
+    runtime = runtime_for(config)
     path = runtime.cloud_home() / "config.yaml"
     previous = path.read_bytes() if path.is_file() else None
     try:
@@ -378,6 +378,8 @@ with FileClient(Path(sys.argv[1])).request('GET', '/status?store=library&path=',
     status = json.load(response)
     if sys.argv[2] == 'assignments':
         print(json.dumps(status["localServers"]))
+    elif sys.argv[2] == 'pairing':
+        print(json.dumps(status["windowsHelper"]["reference"]))
     elif sys.argv[2] == 'server-review':
         print(json.dumps([status['serverReview'], status.get('serverStop')]))
     else:
@@ -390,7 +392,7 @@ with FileClient(Path(sys.argv[1])).request('GET', '/status?store=library&path=',
 
 def verify_cloud_provider_terminal(owner, cloud):
     configuration = owner_configuration()
-    runtime = managed_runtime.ManagedDocker(owner.pw_uid, configuration["installation"])
+    runtime = runtime_for(configuration)
     home = runtime.cloud_home()
     paths = [home / name for name in ("config.yaml", ".env", "auth.json")]
     original = {path: path.read_bytes() if path.is_file() else None for path in paths}
@@ -535,7 +537,7 @@ assert ollama["claimedVersion"] == "1.2.3" and ollama["version"] is None
 
 def stop_during_transfer(owner):
     from hcm.managed_service import state_lock, protected_engine
-    runtime = managed_runtime.ManagedDocker(owner.pw_uid, owner_configuration()["installation"])
+    runtime = runtime_for(owner_configuration())
     root = managed_runtime.verify_daemon(owner.pw_uid)
     source = runtime.volume(root, "safe") / "files/hcm-stop-test.bin"
     data = bytes(range(256)) * 16384
@@ -792,7 +794,7 @@ def exercise(owner, identity, source, part, reboot=None):
     args = ["runuser", "-u", owner.pw_name, "--", str(target), "-c", VENDOR, "127.0.0.1", str(settings), str(received)]
     desktop_error = None
     if desktop:
-        runtime = managed_runtime.ManagedDocker(owner.pw_uid, owner_configuration()["installation"])
+        runtime = runtime_for(owner_configuration())
         root = managed_runtime.verify_daemon(owner.pw_uid)
 
         def dispatch(names):
@@ -1296,7 +1298,7 @@ def cloud_routing(owner, identity):
     from installed_boundary import proof_until
     from hcm.managed_service import review_cloud_provider
 
-    runtime = managed_runtime.ManagedDocker(owner.pw_uid, owner_configuration()["installation"])
+    runtime = runtime_for(owner_configuration())
     home = runtime.cloud_home()
     instances = [ollama_fixture(owner, f"cloud-{index}") for index in range(2)]
     keys = [key for key, _, _, _ in instances]
@@ -1643,7 +1645,7 @@ def main():
         assignment_recovery(owner, roles["local"])
     if part == "--check":
         # Later tests compare whole homes. HCM drops these stale sockets before its own home operations.
-        runtime = managed_runtime.ManagedDocker(owner.pw_uid, owner_configuration()["installation"])
+        runtime = runtime_for(owner_configuration())
         discard_sockets(home_roots(runtime, managed_runtime.verify_daemon(owner.pw_uid)))
     assert not (STATE / "incident.json").exists()
     if desktop_error is not None:
@@ -1824,7 +1826,7 @@ def windows_servers(owner):
     before = managed_guard.private_record(MODEL_ROUTE)
     assert set(ports) <= set(before["withdrawnWindows"])
     started = time.monotonic()
-    result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code)])
+    result, output = terminal(command(owner, "helper-pair", "--reference", role_status(owner, "pairing")), [("pairing code: ", code)])
     elapsed = time.monotonic() - started
     after = managed_guard.private_record(MODEL_ROUTE)
     exited, wait = exits["windows-llama-cpp"]
@@ -1841,7 +1843,7 @@ def windows_servers(owner):
     windows_concurrency(owner, roles["local"], serving, ports, port)
     withdraw_studio(owner)
     def recheck():
-        result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code)])
+        result, output = terminal(command(owner, "helper-pair", "--reference", role_status(owner, "pairing")), [("pairing code: ", code)])
         assert result == 0 and "Checking prior Windows use" in output
         record = managed_guard.private_record(MODEL_ROUTE)
         assert not record["servers"] and not record["enabled"]
@@ -1856,7 +1858,7 @@ def windows_servers(owner):
         notice = status.get("exposureNotice") or ""
         return str(port) in notice and "public address" in notice
     proof_until(exposed, "Missing Windows warning for the replacement listener.")
-    result, output = terminal(command(owner, "helper-pair"), [("pairing code: ", code)])
+    result, output = terminal(command(owner, "helper-pair", "--reference", role_status(owner, "pairing")), [("pairing code: ", code)])
     assert result == 0 and "The Windows helper is connected" in output and "Checking prior Windows use" not in output
     assert "Stop both environments and pair again" in output and port in managed_guard.private_record(MODEL_ROUTE)["withdrawnWindows"]
     activate_role(owner, "cloud", endpoint="stop")

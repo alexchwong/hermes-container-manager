@@ -91,7 +91,7 @@ def main():
         try:
             maintenance.preview(home, state, {"action": "retire-model-units"})
         except ValueError as error:
-            assert "Unknown maintenance operation" in str(error)
+            assert "This maintenance action has retired." in str(error)
         else:
             raise AssertionError("Retired automation action still offered")
         scanned = inventory.scan(home, state, "Native Ubuntu")

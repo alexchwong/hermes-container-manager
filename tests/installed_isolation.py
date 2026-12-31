@@ -402,9 +402,13 @@ class Exercise(Lifecycle):
         self.unrelated()
         self.absent("before install")
         fresh = part == "lifecycle-fresh"
-        receipt = agent_release.discover()
+        latest = agent_release.discover()
+        receipt = latest if fresh else self.previous_release(latest)
         options = ["--choice", "fresh", "--agent", json.dumps(receipt)]
-        self.call("install", self.state, *options)
+        if fresh:
+            self.call("install", self.state, *options)
+        else:
+            self.approve_private(["install", self.state, *options], [], fixture="agent-historical")
         config = self.guard.private_record(PROTECTED / "owner.json")
         assert config.get("agent") == receipt
         ref = receipt["image"]
@@ -427,7 +431,7 @@ class Exercise(Lifecycle):
         if fresh:
             self.fresh()
         else:
-            self.agent_versions(self)
+            self.agent_versions(self, receipt, latest)
         assert self.active() and self.installed(self.package)
 
     def seed_safe(self):

@@ -26,6 +26,11 @@ case $part in
     --after-reboot) after_reboot=true ;;
     *) echo "Choose files, lifecycle-fresh, lifecycle-switch, upgrade-maintenance, service-maintenance, restore-reinstall, deletion-recovery, failure-recovery, desktop, recovery, writer-recovery, cloud-recovery, model-routing, server-moves, cloud-routing, assignment-recovery, windows-relay, --install-only or --after-reboot." >&2; exit 2 ;;
 esac
+if [ "${HCM_TEST_DESKTOP_WSLG:-}" != 1 ] && [ -z "${DISPLAY:-}" ]; then
+    case $part in
+        files|deletion-recovery) exec xvfb-run -a bash "$0" "$@" ;;
+    esac
+fi
 owner=hcm-browser-owner
 unit=hermes-config-manager.service
 protected=/var/lib/hermes-config-manager
@@ -54,7 +59,7 @@ stop_browser() {
 }
 start_browser() {
     : >"$fixture/launcher-output"
-    runuser -u "$owner" -- env HCM_UI="${2:-manager}" DISPLAY=:99 "${1:-$fixture/candidate/hermes-config-manager}" --no-open >"$fixture/launcher-output" &
+    runuser -u "$owner" -- env HCM_UI="${2:-manager}" DISPLAY="${DISPLAY:-:99}" "${1:-$fixture/candidate/hermes-config-manager}" --no-open >"$fixture/launcher-output" &
     app_pid=$!
     attempt=0
     until grep -Em 1 '^http://127[.]0[.]0[.]1:[0-9]+/#[A-Za-z0-9_-]{43}$' "$fixture/launcher-output" >"$fixture/session"; do

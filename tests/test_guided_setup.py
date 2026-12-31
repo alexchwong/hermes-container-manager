@@ -256,6 +256,9 @@ class SetupTest(unittest.TestCase):
                    zip_bytes([(about[0], " " * (service.backup_envelope.SUMMARY_LIMIT + 1)), data]),
                    zip_bytes([(about[0], json.dumps({**summary, "format": 3})), data])]
         with patch.object(docker, "verify_daemon") as daemon:
+            with self.assertRaises(service.managed_backup.BackupRejected) as error:
+                service.restore_input(self.state, io.BytesIO(damaged), len(damaged))
+            self.assertEqual(error.exception.code, "archive-rejected")
             for data, evidence in ((packed, {"reviewed_digest": "0" * 64}),
                                    (packed, {"summary_reference": "0" * 64}),
                                    *((entry, {}) for entry in invalid)):
