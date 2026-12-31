@@ -717,7 +717,7 @@ class LifecyclePlanTest(unittest.TestCase):
         for code in protected_engine.FAILURES:
             with self.subTest(code=code):
                 self.check_refusal("repair-service", code)
-                self.assertNotRegex(protected_engine.FAILURES[code], r"\b(Components|Backup and recovery|Agents|Checks|Models|Inference)\b")
+                self.assertNotRegex(protected_engine.FAILURES[code], r"\b(Components|Backup and recovery|Agents|Checks|Models|Inference|Configure Local Providers|Check official Linux release)\b")
 
     def test_external_zip_reports_only_fixed_refusals_to_terminal_and_activity(self):
         for op, marker in (("portable-inspect", "restore-preparation"), ("portable-restore", "agent-unavailable"),

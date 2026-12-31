@@ -66,7 +66,7 @@ FAILURES = {
     "assignment-saved": ("Assignment changes were saved. Service startup could not be confirmed. "
                          "Check service recovery in Managed Hermes, then rescan assignments before another review."),
     "assignment-cancelled": "Cancelled. No server assignments changed.",
-    "assignment-stale": "The session, workers or server selection changed. Rescan in Configure Local Providers and review again.",
+    "assignment-stale": "The session, workers or server selection changed. Open Local Hermes → Configure model servers → Rescan servers, then review again.",
     "assignment-history": ("Windows worker history is incomplete. Withdraw any pending move and stop both environments. "
                            "Pair the updated helper and recheck on this PC before and after choosing Restart in Windows."),
     "assignment-workers": "Worker evidence changed. Complete recovery and review the grant again.",

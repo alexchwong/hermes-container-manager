@@ -1,5 +1,7 @@
 # Development
 
+- Local server and Desktop recovery messages point to the controls on the main page.
+
 - Restore prompts distinguish installing with only backups left from replacing existing data.
 - File System keeps the original filename in download notices.
 

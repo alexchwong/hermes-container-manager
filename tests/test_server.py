@@ -403,7 +403,7 @@ class LocalSessionTest(unittest.TestCase):
         with patch("hcm.server.versions.linux_desktop_release", return_value=self.release("1.10.0", b"new")):
             code, body = self.request("/api/desktop/plan", "POST", {"operation": "repair"}, **self.auth())
             self.assertEqual(code, 409)
-            self.assertIn("Check official Linux release", body["error"])
+            self.assertIn("System status → Check again", body["error"])
         with patch("hcm.server.versions.linux_desktop_release", side_effect=OSError):
             self.assertEqual(self.request("/api/desktop/plan", "POST", {}, **self.auth())[0], 409)
 

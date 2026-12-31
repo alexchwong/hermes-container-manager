@@ -1298,7 +1298,7 @@ class Handler(BaseHTTPRequestHandler):
                         release = (versions.linux_desktop_repair_release(desktop["version"]) if repair
                                    else versions.linux_desktop_release())
                     except versions.DesktopSuperseded:
-                        raise ValueError("No exact-version Desktop metadata is available. Check official Linux release and review the newer package separately.") from None
+                        raise ValueError("No exact-version Desktop metadata is available. Use System status → Check again, then review the newer package separately.") from None
                     except (ValueError, OSError, HTTPException, RecursionError):
                         if repair:
                             raise ValueError("Repair requires a verified installed version and exact-version official metadata. "
@@ -1312,7 +1312,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("Repair requires a verified installed version and exact-version official metadata. "
                                          "Check official Linux release; use Upgrade only if a newer package is offered.")
                     if request.get("operation", operation) != operation:
-                        raise ValueError("This operation does not match the current versions. Select Check official Linux release and review again.")
+                        raise ValueError("This operation does not match the current versions. Use System status → Check again, then review the offered version.")
                     effect = "Verify and install the packaged Desktop."
                     if operation == "repair":
                         effect = f"Repair the same Desktop version ({release['version']})."

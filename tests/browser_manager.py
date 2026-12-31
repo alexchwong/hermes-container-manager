@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
@@ -429,7 +429,7 @@ def desktop_cleanup(t):
 def main():
     groups = {
         "foundation": ["A1", "A2", "deadlines", "loss", "workflow_refusals", "privileged_progress"],
-        "managed": ["partial_setup", "installed_failure", "A3", "first_install", "setup_guards", "setup_successor", "agent_version_actions", "A4", "A5", "phase3a", "A6", "interrupted_switches", "offline_recovery", "A7", "permissions", "desktop", "desktop_refresh", "handoff", "private_servers", "offline_withdrawal", "assignment_results", "ollama_assignment_gates", "phase3b", "phase3c", "phase3d", "profile_maintenance", "windows_helper"],
+        "managed": ["partial_setup", "installed_failure", "A3", "first_install", "setup_guards", "setup_successor", "agent_version_actions", "A4", "A5", "phase3a", "A6", "recovery_control_names", "interrupted_switches", "offline_recovery", "A7", "permissions", "desktop", "desktop_refresh", "handoff", "private_servers", "offline_withdrawal", "assignment_results", "ollama_assignment_gates", "phase3b", "phase3c", "phase3d", "profile_maintenance", "windows_helper"],
         "files": ["A8"],
         "storage": ["keep_choices", "A9", "A10", "A11", "restore_reuse", "restore_into_empty", "backup_actions", "backup_key_reminder", "desktop_cleanup"],
         "package": ["A12"],
@@ -2282,6 +2282,65 @@ def permissions(t):
         expect(t.confirmation()).to_have_count(0)
         assert len(t.app.plans["workflow"][1]["steps"]) == 1
         assert all(path in ("versions/check", "workflow/plan", "workflow/apply") for path, _ in t.calls)
+
+
+def recovery_control_names(t):
+    retired = ("Configure Local Providers", "Check official Linux release")
+
+    def current_guidance():
+        for label in retired:
+            expect(t.page.locator("body")).not_to_contain_text(label)
+
+    observed = {"local": {"State": {"Running": False}}}
+    with (patch.object(managed_service, "MODEL_ROUTE") as route,
+          patch.object(managed_service.managed_guard, "private_record", return_value={"version": 2}),
+          patch.object(managed_service, "checked_assignments", return_value={}),
+          patch.object(managed_service, "environment_run_reference", return_value=REF)):
+        for recorded in (False, True):
+            route.exists.return_value = recorded
+            plan, _, _ = managed_service.RunningModel.plan(Mock(), "local", observed)
+            t.rows[1].update(plan)
+            t.open()
+            expect(t.button("Configure model servers")).to_be_visible()
+            expect(t.button("Start Local Hermes")).to_have_count(0)
+            current_guidance()
+            t.see("Approve a Local server before launching.")
+
+    for code, message in protected_engine.FAILURES.items():
+        t.rows[1]["launchFailure"] = message
+        t.focus()
+        expect(t.page.locator("#work")).to_contain_text(message)
+        current_guidance()
+        if code == "assignment-stale":
+            t.see("Configure model servers → Rescan servers")
+
+    t.rows[1].pop("launchFailure")
+    installed = dict(status="installed", version="1.9.0", path="/fixture/old.AppImage")
+    for operation, reviewed, current, button, reason in (
+        ("repair", "1.9.0", "1.10.0", "Repair Hermes Desktop", "No exact-version Desktop metadata"),
+        ("update", "1.10.0", "1.9.0", "Upgrade Hermes Desktop", "This operation does not match"),
+    ):
+        t.feeds["desktop-linux"] = dict(latest=reviewed, reference=OTHER,
+                                       status="Official Linux package identified. Verify package bytes before installation.",
+                                       comparison=NEW if operation == "update" else "Up to date")
+        t.open()
+        t.page.locator("#managed-advanced summary").click()
+
+        def forward_plan(route, body):
+            assert body == {"operation": operation}
+            response = route.fetch()
+            assert response.status == 409
+            route.fulfill(response=response)
+
+        t.values["desktop/plan"] = forward_plan
+        with (patch("hcm.desktop_client.installed_package_evidence", return_value=installed),
+              patch("hcm.versions.linux_desktop_release", return_value={"version": current})):
+            t.click(button)
+            expect(t.page.locator("#outcome")).to_contain_text(reason)
+        expect(t.page.locator("#outcome")).to_contain_text("System status → Check again")
+        expect(t.button("Check again")).to_be_visible()
+        current_guidance()
+        assert not any(path == "desktop/apply" for path, _ in t.calls)
 
 
 def desktop(t):

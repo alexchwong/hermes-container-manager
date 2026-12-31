@@ -6720,12 +6720,12 @@ class RunningModel:
             local = [item["authority"] for item in checked_assignments(record, self.guard.runtime.owner).values()
                      if item["authority"]["role"] == "local"]
             if not local:
-                notes = "Approve a Local server in Configure Local Providers before launching."
+                notes = "In Local Hermes, open Configure model servers. Approve a Local server before launching."
             elif all(auth["source"].startswith("windows-") for auth in local):
                 notes = self.network_problem() or (HELPER_NEEDED if self.helper.state() != "connected" else None)
         elif role == "local":
             notes = ("Complete the reviewed service update before assigning servers." if record and record.get("enabled")
-                     else "Approve a Local server in Configure Local Providers before launching.")
+                     else "In Local Hermes, open Configure model servers. Approve a Local server before launching.")
         elif role == "cloud":
             if record and record["enabled"] and record["role"] == "cloud":
                 provider = "blocked"
