@@ -45,12 +45,12 @@ HCM opens on **Managed Hermes**. It refreshes status after actions and when you 
 
 1. For a first installation, read the setup panel before choosing **Install Managed Hermes**. One click approves the listed prerequisites, protected inspection, Cloud and Local installation and official Linux Desktop. Start HCM in a foreground Ubuntu terminal and keep it open for lifecycle password prompts. Without an interactive launcher, HCM uses xterm. Desktop needs no additional approval. HCM refreshes **System status** automatically without sudo and pauses for existing data, interrupted setup or unexpected steps. After a reload, review pending work explicitly. If interrupted, HCM checks visible setup markers and labeled Docker resources without sudo. These clues do not prove ownership or absence. Choose **Rescan installation** to refresh these results without a password. If protected verification is needed, use **Recovery options → Review recovery** from the original Ubuntu account. Use Alt+Tab to find **Hermes Container Manager** if needed. Review resumption separately. Check again after cancellation or expiry. If no installation remains, approve fresh setup separately. A missing socket alone cannot establish a clean installation. If the owner record is missing but setup files remain, preserve the files for administrator review. If Docker resources conflict, preserve them and ask your administrator to check ownership.
 2. Start Cloud or Local. You can open an eligible Cloud Desktop before choosing a provider. Chat needs a provider. Use **Providers** for status, optional sign-in or offline repair. Saved choices cannot prove sign-in. Select models in Desktop. For Local, start LM Studio yourself. Review which sessions and Kanban tasks will stop when you apply server changes. Relaunch manually afterwards.
-3. Only one gateway can run. Switching interrupts work. Check the worker count and, when switching to Local, the age of the published Library. Closing Desktop may leave the gateway running. Use **Reopen Desktop** or **Stop**. Verified storage isolation does not establish LAN or VPN protection.
+3. Only one gateway can run. Switching interrupts work. Check the worker count and, when switching to Local, the age of the published Library. Closing Desktop may leave the gateway running. Choose **Reopen Desktop** to reconnect. To stop the running gateway, choose **Stop Cloud Hermes** or **Stop Local Hermes**. Verified storage isolation does not establish LAN or VPN protection.
 4. **Update HCM** reviews the manager first. After restart use the new address, verify the running version and review remaining steps afresh. If no Windows tab opens, use the same distro’s Start menu entry. For a refused HCM review check the real paths, links, ownership and intended sharing of all three directories below. Only for your own personal directories without symbolic links where removing shared write access is safe, run `chmod go-w ~/.local ~/.local/share ~/.local/share/hermes-config-manager`. Otherwise ask the installation owner. Recheck deliberately. HCM never changes these permissions for you.
-5. Open **Advanced** for managed service repair and Desktop maintenance. The Desktop row shows **Upgrade** when a verified newer package is available. **Repair** requires official metadata for the exact installed version. Explicit Desktop installation, repair and upgrade offer **Download**, **Select AppImage** and **Cancel** in one review. Both sources must match the reviewed official size and checksum.
+5. Open **Advanced** for managed service repair and Desktop maintenance. The Desktop row shows **Upgrade** when a verified newer package is available. **Repair** requires official metadata for the exact installed version. For installation, repair or upgrade, choose the Desktop action to use the official package or **Select AppImage** to supply a local copy. HCM verifies the official size and checksum for either source.
 6. **Advanced → Uninstall Managed Hermes** removes the managed runtimes, service and Desktop. Both homes, Library, Safe, assignments and backups stay. On the retained-data screen, choose **Reinstall Hermes**, **Create and export backup** or **Delete retained data**. After reinstalling, check Desktop and renew Local approval. For an interrupted reuse, choose **Review recovery** in **Storage & Backups**, then **Resume reinstallation**. Remove an older managed installation with the HCM version that made it, then set up again.
 
-Use **Read log** for launch failures. In **Configure model servers**, choose **Exit without saving** to discard edits or **Review assignments** to continue. Check the result and any required restarts before reconnecting.
+Use **Read log** for launch failures. In **Configure model servers**, choose **Exit without saving** to discard edits or **Save server assignments** to apply the changes. Check the result and any required restarts before reconnecting.
 
 In File System, **Archive and remove folder** saves a private archive before removal. **Recheck and continue upload** checks the destination again. In Storage & Backups, verify the source before choosing **Replace current data from backup**. **Create empty Hermes environments** creates new homes when offered during reinstall.
 
@@ -125,7 +125,7 @@ Use Ctrl/Cmd or Shift to select multiple entries. **Move to…** supports keyboa
 
 Profiles in one runtime share its files and credentials. Treat Cloud publications as untrusted reference material. Owner credentials, administrator privileges and direct Windows control of WSL are outside the ordinary access boundary.
 
-On Ubuntu, bind each LM Studio server to a different port on 127.0.0.1. In **Managed Hermes → Local Hermes → Configure model servers**, choose **Local** for each server you trust, then **Apply**. Review the server and port in the private terminal. Use a dedicated token if authentication is enabled. Without authentication, other users on the same computer could use the server. Servers can log requests.
+On Ubuntu, bind each LM Studio server to a different port on 127.0.0.1. In **Managed Hermes → Local Hermes → Configure model servers**, choose **Local** for each server you trust. Review each server and port on the page, then choose **Save server assignments**. Use a dedicated token if authentication is enabled. Without authentication, other users on the same computer could use the server. Servers can log requests.
 
 For Ubuntu Ollama or llama.cpp, choose **Local**, **Cloud** or **Neither**. Cloud keeps internet access. Moving a server between environments takes two reviews. After access closes, stop the server and its workers, restart it yourself and review again. HCM checks that the previous processes have exited.
 
@@ -143,7 +143,7 @@ On Ubuntu, disable LM Link in LM Studio first. HCM records the checksum of `~/.l
 
 Cloud and Local save separate Desktop preferences when their windows close. These include theme, zoom, window layout and supported onboarding dismissals. HCM restores reviewed UI settings into a fresh session, not browser storage, drafts, credentials, connection choices or tool approvals. Older Desktop builds without the shared UI store may remember fewer settings.
 
-After installing the intended HCM ZIP, go to **Managed Hermes → Advanced → Update Managed Hermes**. A verified update restores both homes automatically. A service update does not upgrade the Agent. If System status reports an incompatible service, use the matching HCM build. You can still launch an eligible environment. A pending restart fingerprint does not block the current session.
+After installing the intended HCM ZIP, go to **Managed Hermes → Update Managed Hermes**. A verified update restores both homes automatically. A service update does not upgrade the Agent. If System status reports an incompatible service, use the matching HCM build. You can still launch an eligible environment. A pending restart fingerprint does not block the current session.
 
 After restarting LM Studio, check the server in Local Hermes. Changes to the executable, launch or authentication require review.
 
@@ -195,7 +195,7 @@ Use the Desktop or storage screen to review unused AppImages. The installed pack
 
 If an update or uninstall is interrupted, Hermes stays blocked. Open **Storage & Backups → Review recovery** and enter your password. The check changes nothing and shows the safe next step. If HCM cannot tell whether a change started or finished, it hides earlier instructions until you check the protected records again.
 
-If HCM refuses a change before opening the terminal, follow the displayed instructions and review the action again. If the change was verified but the inventory refresh failed, use **Rescan**. Check the refreshed status before starting another review.
+If HCM refuses a change before opening the terminal, follow the displayed instructions and review the action again. If the change was verified but the inventory refresh failed, choose **Check again** in **Managed Hermes**. Check the refreshed status before starting another review.
 
 | State | What you can do |
 | --- | --- |
@@ -213,8 +213,8 @@ Cloud Hermes and every tool it runs can reach public internet addresses only. HC
 **An Ollama or llama.cpp server at a private address**, on another computer or on Windows on this PC, needs your approval once. LM Studio is for Local Hermes only.
 
 1. Let the server listen on your network, then set it up in Cloud Hermes by its numeric address, such as `http://192.168.1.50:8080/v1`. Computer names stay blocked.
-2. Open **Managed Hermes → Cloud Hermes → Providers → Approve private servers** and approve each reviewed address on the page.
-3. Launch Cloud. A changed address or port needs a new approval. **Advanced → Withdraw private servers** blocks a server again.
+2. Open **Managed Hermes → Cloud Hermes → Providers**. Check the address and port, then choose **Approve** for that address. This gives every Cloud agent access to that server.
+3. Start Cloud. A changed address or port needs a new approval. To block a server again, return to **Providers** and choose **Withdraw** for its address and port.
 
 HCM opens a server only while it is in Cloud's settings, approved and answers as Ollama or llama.cpp. It asks for the server's front page every five seconds, without a key or chat data. A stopped server closes within 15 seconds. **Providers** says why a server is closed. That never stops Cloud. Ubuntu's own network address stops Cloud from launching, with the repair.
 
@@ -264,7 +264,7 @@ Setup creates a key if needed and copies only the public key to the clipboard. I
 
 Earlier development versions set mirrored networking. `-Setup` then asks you to run `-Uninstall` first. That restores your original `.wslconfig` if it has not changed since, and otherwise leaves it alone and explains how to check the mode. Save your work in all WSL distros before running `wsl --shutdown` to apply a change. That command stops them all.
 
-If WSLg is unavailable, start HCM with `./hermes-config-manager --no-open` and open the printed URL in a browser. **Check Ubuntu display** shows the selected distro and recovery steps. Restore the display before launching managed Desktop or using a private terminal. HCM opens the official Linux package through WSLg. Launch of the Windows package requires separate confinement verification.
+If WSLg is unavailable, start HCM with `./hermes-config-manager --no-open` and open the printed URL in a browser. Restore WSLg in the Ubuntu distribution running HCM before launching managed Desktop or opening a graphical terminal. HCM opens the official Linux package through WSLg. Launch of the Windows package requires separate confinement verification.
 
 **Windows taskbar icons:** Launch managed Desktop from Managed Hermes first. If Windows shows a generic icon, check that `hcm-hermes-cloud.desktop` and `hcm-hermes-local.desktop` exist under `${XDG_DATA_HOME:-$HOME/.local/share}/applications` in Ubuntu. WSLg may not scan this directory by default. For Store WSL, add its absolute Linux path to `%UserProfile%\.wslgconfig` on Windows, replacing `YOUR_USER` below. Merge with any existing section and keep other configured paths separated by colons. This makes other launchers in that directory discoverable too.
 
@@ -278,10 +278,10 @@ Save work in **all** WSL distributions before running `wsl --shutdown` in PowerS
 **Model servers on Windows** stay on `127.0.0.1`. The HCM helper, a window on Windows, connects them to Ubuntu. HCM changes no Windows Firewall, PowerShell or WSL setting.
 
 1. Turn off LM Link. Start LM Studio on `127.0.0.1`. Leave it idle or load your models. Enable authentication to restrict other local users.
-2. In **Managed Hermes → Local Hermes → Providers** choose **Open Windows helper**. If Ubuntu cannot start Windows programs, for example after WSL hardening, HCM shows a command to paste into Windows PowerShell.
+2. In **Managed Hermes → Local Hermes → Configure model servers** choose **Open Windows helper**. If Ubuntu cannot start Windows programs, for example after WSL hardening, HCM shows a command to paste into Windows PowerShell.
 3. In that window check each program's location, SHA-256 and address, then type `yes`.
 4. Choose **Pair Windows helper** and paste the window's code into the private terminal.
-5. In **Configure model servers** choose **Local** for each Windows LM Studio server, then **Apply**. Review the server and port in the private terminal. Enter a dedicated API token if prompted.
+5. In **Configure model servers** choose **Local** for each Windows LM Studio server. Review each server and port on the page, then choose **Save server assignments**. Enter a dedicated API token if prompted.
 
 HCM uses that CLI through the paired window to check LM Link. Keep Link off. Enabling it between checks can expose prompts to other devices for up to two minutes. A missing CLI or uncertain result blocks access. Disable Link, check the CLI and rescan.
 
