@@ -755,6 +755,14 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             subprocess.run(["gpasswd", "-d", name, "sudo"], check=True, stdout=subprocess.DEVNULL)
             subprocess.run(["passwd", "-l", name], check=True, stdout=subprocess.DEVNULL)
 
+    def browser_uninstall(self, page):
+        from playwright.sync_api import expect
+
+        page.locator("#managed-advanced summary").click()
+        page.get_by_role("button", name="Uninstall Managed Hermes", exact=True).click()
+        expect(page.get_by_role("heading", name="Managed Hermes is uninstalled")).to_be_visible(timeout=180000)
+        assert not self.active()
+
     def interface(self):
         """Uninstall and reuse the retained volumes through the packaged main page."""
         from playwright.sync_api import expect
@@ -765,10 +773,8 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             def button(name):
                 return page.get_by_role("button", name=name, exact=True)
 
-            page.locator("#managed-advanced summary").click()
-            button("Uninstall Managed Hermes").click()
-            expect(page.get_by_role("heading", name="Managed Hermes is uninstalled")).to_be_visible(timeout=180000)
-            assert not self.active() and self.backups() == kept and self.homes() == homes
+            self.browser_uninstall(page)
+            assert self.backups() == kept and self.homes() == homes
             button("Reinstall Hermes").click()
             outcome = page.locator("#outcome").get_by_text(re.compile("Reinstalled"))
             review = button("Review reinstall")
@@ -813,6 +819,10 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         assert any(row["running"] for row in self.status()["environments"])
         with self.approved_page() as page:
             page.get_by_role("button", name="Storage & Backups", exact=True).click()
+            if (self.state / "managed-retained.json").exists():
+                # A command-line reinstall leaves the browser's retained-data hint in place.
+                page.get_by_role("button", name="Review recovery", exact=True).first.click()
+                expect(page.locator("#outcome")).to_contain_text("Recovery records checked", timeout=300000)
             page.get_by_role("button", name="Review closing Hermes", exact=True).click()
             page.get_by_role("button", name="Close Hermes", exact=True).click()
             expect(page.locator("#outcome")).to_contain_text("Cloud Hermes stopped.", timeout=90000)
@@ -867,7 +877,7 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             page.get_by_role("button", name="Check storage", exact=True).click()
             expect(page.locator("#outcome")).to_contain_text("Online estimate only", timeout=300000)
             if not self.active():
-                # Command-line removal does not publish the browser's retained-data hint.
+                # Match the retained-data hint to a current protected inspection.
                 page.get_by_role("button", name="Review recovery", exact=True).first.click()
                 expect(page.locator("#outcome")).to_contain_text("Recovery records checked", timeout=300000)
             if identifier:
@@ -1451,7 +1461,9 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             assert not any(row["running"] for row in self.status()["environments"])
 
         def purge(scope):
-            self.call("remove-managed", self.status()["uninstall"]["reference"], "--mode", "keep", package=CODE)
+            # Include owner-side Desktop cleanup before reviewing permanent deletion.
+            with self.approved_page() as page:
+                self.browser_uninstall(page)
             import socket
             home = self.home("cloud")
             link = home / "outside-link"
