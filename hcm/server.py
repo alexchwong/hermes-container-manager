@@ -29,7 +29,8 @@ from hcm.privilege import COMBINED_BACKUP, DOCKER_REMOVAL_RETIRED, code_for, cur
 from hcm.workspace import Workspace, private_directory
 
 
-LIFECYCLE = {"install", "remove-managed", "resume-removal", "reinstall", "inspect-recovery", "install-after-purge"}
+LIFECYCLE = {"install", "remove-managed", "resume-removal", "reinstall", "inspect-recovery", "install-after-purge",
+             "portable-restore", "delete-backup", "delete-backups", "delete-retained", "delete-all"}
 STORAGE_TERMINAL = {"inspect-storage", "portable-create", COMBINED_BACKUP, "portable-export"}
 
 

@@ -1076,6 +1076,32 @@ class LocalSessionTest(unittest.TestCase):
             self.assertEqual(process.call_args.args[0][1:3], ["-m", "hcm.privilege"])
             xterm.assert_not_called()
 
+    def test_restore_and_deletion_use_foreground_terminal_with_popup_fallback(self):
+        with (patch("hcm.server.sudo_terminal", return_value="/usr/bin/xterm") as popup,
+              patch("hcm.server.launcher_terminal") as tty,
+              patch("hcm.backup_envelope.summary_record", return_value={"summary": {}, "digest": "f" * 64}),
+              patch("hcm.server.subprocess.Popen") as process):
+            self.addCleanup(setattr, self.server, "popup", None)
+            for foreground in (True, False):
+                tty.return_value = foreground
+                for op in ("portable-restore", "delete-backup", "delete-backups", "delete-retained", "delete-all"):
+                    with self.subTest(operation=op, foreground=foreground):
+                        self.server.popup = None
+                        request = {"operation": op, "reference": "d" * 64}
+                        if op in ("portable-restore", "delete-backup"):
+                            request["backup"] = "a" * 32
+                        status, plan = self.request("/api/managed/plan", "POST", request, **self.auth())
+                        self.assertEqual(status, 200, plan)
+                        status, result = self.request("/api/managed/apply", "POST", {"code": plan["code"]}, **self.auth())
+                        self.assertEqual(status, 202, result)
+                        self.assertEqual(result["terminal"], "launcher" if foreground else "window")
+                        command = process.call_args.args[0]
+                        if foreground:
+                            popup.assert_not_called()
+                            self.assertEqual(command[1:3], ["-m", "hcm.privilege"])
+                        else:
+                            self.assertEqual(command[0], "/usr/bin/xterm")
+
     def test_deletion_requires_review_before_launching_sudo(self):
         with (patch("hcm.server.sudo_terminal", return_value="/usr/bin/xterm"),
               patch("hcm.server.subprocess.Popen") as process):

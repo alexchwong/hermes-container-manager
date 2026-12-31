@@ -125,6 +125,9 @@ def independent_source(parent, archive, owner, key, image):
         for store, role in managed_folders.ROLES.items():
             home, folder = roots[role + "-home"], roots[store]
             (home / "clean-marker").write_text(role)
+            if role == "cloud":
+                # Keep first-run settings creation out of the restored gateway stop test.
+                (home / "config.yaml").write_text("{}\n")
             for folder_name in ("cron", "scripts", "skills/transfer", "plugins/transfer", "hooks/transfer"):
                 (home / folder_name).mkdir(parents=True)
             (home / "cron/jobs.json").write_bytes(database)
@@ -865,6 +868,7 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         with self.approved_page() as page:
             page.get_by_role("button", name="Storage & Backups", exact=True).click()
             page.get_by_role("button", name="Check storage", exact=True).click()
+            expect(page.locator("#outcome")).to_contain_text("Online estimate only", timeout=300000)
             if identifier:
                 selected = page.locator("article").filter(has=page.get_by_role("heading", name=re.compile(identifier[:8])))
             else:
@@ -876,7 +880,9 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             expect(dialog).to_be_visible()
             assert self.backups() == before
             dialog.get_by_role("button", name="Permanently delete", exact=True).click()
-            expect(page.locator("#outcome")).to_contain_text(re.compile(r"verified|deleted", re.I), timeout=300000)
+            message = ("The reviewed deletion finished." if identifier or label == "Delete all backups"
+                       else "Deletion and setup readiness verified.")
+            expect(page.locator("#outcome")).to_contain_text(message, timeout=300000)
 
     def removal(self):
         """Interrupt kept-data removal without dropping files or allowing an unreviewed retry."""
