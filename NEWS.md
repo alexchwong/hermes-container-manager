@@ -1,5 +1,7 @@
 # Development
 
+- Encrypted backups work when Ubuntu keeps the GnuPG agent socket in the user runtime directory.
+
 - File System reliably reports refused folder actions when the request arrives in stages.
 
 - Local server and Desktop recovery messages point to the controls on the main page.

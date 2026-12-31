@@ -1,6 +1,6 @@
 """Read a bounded public summary and protect portable backup bytes with GnuPG."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -16,6 +16,7 @@ from zipfile import BadZipFile, ZIP_STORED, ZipFile
 
 
 GPG = "/usr/bin/gpg"
+GPGCONF = "/usr/bin/gpgconf"
 GPG_AGENT = "/usr/bin/gpg-agent"
 FORMAT = 4
 SUMMARY_LIMIT = 64 * 1024
@@ -226,7 +227,7 @@ def saved_summaries(state):
 
 
 def require_gpg():
-    if not all(os.access(binary, os.X_OK) for binary in (GPG, GPG_AGENT)):
+    if not all(os.access(binary, os.X_OK) for binary in (GPG, GPG_AGENT, GPGCONF)):
         raise ValueError("Install the Ubuntu gnupg package before backing up or restoring data.")
 
 
@@ -244,8 +245,17 @@ os.execv(binary, [binary, "--homedir", home, "--no-options", "--supervised"])
 
 @contextmanager
 def private_agent(home):
-    with socket.socket(socket.AF_UNIX) as listener:
-        listener.bind(os.fspath(Path(home) / "S.gpg-agent"))
+    # GnuPG may use a per-home directory under /run/user instead of the home itself.
+    raw = subprocess.check_output([GPGCONF, "--homedir", home, "--null", "--list-dirs", "agent-socket"],
+                                  stderr=subprocess.DEVNULL, timeout=10, env={"LANG": "C"})
+    path = Path(os.fsdecode(raw.removesuffix(b"\0")))
+    if not path.is_absolute() or path.name != "S.gpg-agent":
+        raise ValueError("Check the Ubuntu gnupg installation before retrying the backup.")
+    with ExitStack() as cleanup, socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(os.fspath(path))
+        if path.parent != Path(home):
+            cleanup.callback(path.parent.rmdir)
+            cleanup.callback(path.unlink, missing_ok=True)
         listener.listen()
         fd = listener.fileno()
         with subprocess.Popen([sys.executable, "-I", "-c", AGENT_BOOTSTRAP, str(fd), str(os.getpid()), GPG_AGENT, home],

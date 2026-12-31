@@ -62,6 +62,8 @@ Platform procedures live in [local composite actions](../.github/actions/). The 
 
 Run `PYTHONPATH=tests:. python3 -m unittest test_managed_folders.FolderTests.test_stale_approvals_and_reassignment` for the short offline check of delayed folder refusals and stale approvals.
 
+The Ubuntu owner checker exercises rejected approval on its pinned historical fixture. The current offline server tests require both retired workspace routes to return 410. Run the backup cases with and without a per-user runtime directory to exercise both GnuPG socket locations.
+
 The offline suite includes `PYTHONPATH=tests:. python3 -m unittest test_saved_removal test_retired_calls`. The removal fixture preserves a synthetic pre-retirement approval. The removable guard in test_retired_calls.py covers exercised lookups in its own process. An unexpected hit fails with `HCM_RETIRED_CALL` and the symbol. Keep normal package checks unguarded.
 
 ### Foundation

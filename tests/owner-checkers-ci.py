@@ -50,10 +50,14 @@ def exercise_workspace(address, home):
             return response.status, json.loads(response.read())
 
     path = home / "workspace"
-    for step in ("plan", "apply"):
-        status, _ = request("/api/workspace/" + step, {"path": str(path)})
-        if status != 410 or path.exists():
-            raise AssertionError("The retired workspace endpoint changed the owner's files.")
+    # This pinned historical fixture predates retirement. Current routes are
+    # checked for 410 in test_server, against the actual candidate.
+    status, plan = request("/api/workspace/plan", {"path": str(path)})
+    if status != 200 or path.exists():
+        raise AssertionError("Workspace preview changed state or was unavailable.")
+    status, _ = request("/api/workspace/apply", {"id": plan["id"], "code": "wrong"})
+    if status != 409 or path.exists():
+        raise AssertionError("The pinned fixture accepted an invalid approval.")
     status, report = request("/api/report")
     if status != 200 or report.get("platform") != "Native Ubuntu" or not isinstance(report.get("operations"), list):
         raise AssertionError("The app did not provide its diagnostic report.")
@@ -78,7 +82,7 @@ def check_ubuntu(work, source, revision, record):
                 raise AssertionError("The source application did not report a loopback URL.")
             exercise_workspace(address, home)
             record("AC1.1, AC1.6", "Source app confirmation and diagnostics", "PASS",
-                   "Temporary workspace created only after correct confirmation. Replay refused. Report exported.")
+                   "Preview left files unchanged. Invalid approval refused. Report exported.")
             run = subprocess.run([sys.executable, OWNER / "check-linux.py", "--platform", "native",
                                   "--source", source, "--app", "--output", REPORT],
                                  input=address + "\n", env=environment, text=True,
