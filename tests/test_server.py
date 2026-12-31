@@ -336,6 +336,13 @@ class LocalSessionTest(unittest.TestCase):
             priv.write_record(record, {"status": "verified", "detailState": "incomplete"})
             with patch("hcm.server.inventory.managed_installation", return_value="Incomplete"):
                 self.assertEqual(overview(), ("Incomplete", None, None))
+                marker.unlink()
+                priv.write_record(record, {"status": "verified", "detailState": "backups-only"})
+                self.assertEqual(overview(), review)
+                priv.write_record(record, {"status": "verified", "storage": {"detailState": "backups-only"}})
+                self.assertEqual(overview(), review)
+                priv.write_record(record, {"status": "failed", "storage": {"detailState": "backups-only"}})
+                self.assertEqual(overview(), ("Incomplete", None, None))
 
     def test_bare_keep_actions_bind_to_exact_recovery_without_snapshot_fallback(self):
         record = self.server.workspace.state / "privilege-result.json"

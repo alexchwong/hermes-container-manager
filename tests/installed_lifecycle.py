@@ -509,7 +509,8 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         return status
 
     def installed(self, package):
-        return (CODE / "hcm/managed_guard.py").read_bytes() == (package / "hcm/managed_guard.py").read_bytes()
+        return all((CODE / "hcm" / (name + ".py")).read_bytes() == (package / "hcm" / (name + ".py")).read_bytes()
+                   for name in self.service.MODULES)
 
     def update_target(self):
         target = self.other if self.installed(self.package) else self.package
@@ -1005,8 +1006,11 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         assert previous is not None, "A genuine earlier official Agent receipt is required"
         return previous
 
-    def agent_versions(self, exercise, previous, latest):
+    def agent_versions(self, exercise=None, previous=None, latest=None):
         from datetime import datetime, timezone
+        if exercise is None:
+            latest = self.service.agent_release.discover()
+            previous = self.previous_release(latest)
         driver = self.docker("info", "--format", "{{.Driver}} {{json .DriverStatus}}").strip()
         store = "containerd" if "io.containerd.snapshotter.v1" in driver else "classic"
         if os.environ.get("HCM_TEST_IMAGE_STORE"):

@@ -103,6 +103,12 @@ class RecoveryParts(unittest.TestCase):
             driver.windows_delivery(None, "local", [1000, 2000])
             self.assertEqual(send.call_count, 3)
             self.assertEqual(output.getvalue().count("margin=2000ms"), 3)
+        staggered = [[row(1000, n + 1), row(2000, n)] for n in range(1, 7)]
+        with (patch.object(driver, "role_status", side_effect=staggered), patch.object(driver.time, "sleep"),
+              patch.object(driver.managed_runtime, "run_engine") as send, redirect_stdout(io.StringIO()) as output):
+            driver.windows_delivery(None, "local", [1000, 2000])
+            self.assertEqual(send.call_count, 3)
+            self.assertEqual([line.split("pass=")[1].split()[0] for line in output.getvalue().splitlines()], ["2", "4", "6"])
         for failure in ({"connectionIssue": "check", "active": False}, {"checkMs": 4000}):
             with (patch.object(driver, "role_status", return_value=[{**row(1000, 1), **failure}]),
                   patch.object(driver.managed_runtime, "run_engine") as send, self.assertRaises(AssertionError)):

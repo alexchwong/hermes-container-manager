@@ -135,7 +135,17 @@ class FolderTests(unittest.TestCase):
         self.assertEqual(observed, manifest)
         stage = self.root / "destination"
         stage.mkdir(mode=0o700)
-        restored = backup.stage_portable(stream, stage, self.fixture.broker.stores, observed, decisions)
+        reviewed = {"reviewed-live.json", "reviewed-old.json"}
+        for name in reviewed:
+            (stage / name).write_bytes(b"{}")
+        extra = stage / "unexpected"
+        extra.touch()
+        with self.assertRaises(backup.BackupRejected):
+            backup.stage_portable(stream, stage, self.fixture.broker.stores, observed, decisions, reviewed)
+        extra.unlink()
+        restored = backup.stage_portable(stream, stage, self.fixture.broker.stores, observed, decisions, reviewed)
+        for name in reviewed:
+            self.assertEqual((stage / name).read_bytes(), b"{}")
         self.assertEqual(set(restored), set(managed_runtime.VOLUMES))
         for source in backup.HOMES:
             self.assertFalse((restored[source] / "auth.json").exists())

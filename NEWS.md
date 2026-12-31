@@ -1,5 +1,7 @@
 # Development
 
+- Portable restore now accepts its verified review files during staging and reports damaged encrypted contents as a rejected backup.
+
 - Encrypted backups work when Ubuntu keeps the GnuPG agent socket in the user runtime directory.
 
 - File System reliably reports refused folder actions when the request arrives in stages.

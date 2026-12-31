@@ -1765,7 +1765,7 @@ def schedule_data(blocks, item):
     return paused_schedules(b"".join(blocks))
 
 
-def stage_portable(stream, destination, stores, manifest, decisions):
+def stage_portable(stream, destination, stores, manifest, decisions, reviewed=()):
     """Only write into a newly allocated, protected transaction directory.
 
     Imported IDs, UIDs, ACLs, modes and folder authority never become host authority.
@@ -1774,8 +1774,8 @@ def stage_portable(stream, destination, stores, manifest, decisions):
     from hcm.store_files import MAX_MOVED_ENTRIES
 
     private_directory(destination)
-    if os.listdir(destination):
-        raise rejected("Restore staging is not empty. Recover the prior transaction first.")
+    if set(os.listdir(destination)) != set(reviewed):
+        raise rejected("Restore staging changed. Recover the prior transaction first.")
     roots = {key: destination / key for key in managed_runtime.VOLUMES}
     held = destination / "held"
     held.mkdir(mode=0o700)

@@ -3697,10 +3697,15 @@ def clear_preparing_restore(record):
     directory.rmdir()
 
 
-def check_preparing_directory(directory, record):
+def preparation_files(record):
     allowed = {"reviewed-live.json"} if record.get("reviewDirectory") else set()
     if record.get("fileLists", {}).get("old"):
         allowed.add("reviewed-old.json")
+    return allowed
+
+
+def check_preparing_directory(directory, record):
+    allowed = preparation_files(record)
     identity = record.get("directory", record.get("reviewDirectory"))
     if (directory.is_mount() or identity is not None and managed_backup.identity(directory) != identity
             or set(os.listdir(directory)) - allowed):
@@ -3988,7 +3993,9 @@ def switch_portable(guard, root, roots, stream, manifest, decisions, digest, *, 
     portable_checkpoint(record, "staging")
     try:
         with guard.runtime.stores(root=root) as stores:
-            staged = managed_backup.stage_portable(stream, directory, stores, manifest, decisions)
+            check_preparing_directory(directory, record)
+            staged = managed_backup.stage_portable(stream, directory, stores, manifest, decisions,
+                                                   preparation_files(record))
         record["new"] = {key: managed_backup.tree_digest(path) for key, path in staged.items()}
         save_restore_files(directory, "restored", staged, record)
         portable_checkpoint(record, "staging")

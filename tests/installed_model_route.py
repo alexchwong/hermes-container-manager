@@ -1669,6 +1669,7 @@ def confirmed_windows_keys(current, count, source):
 def windows_delivery(owner, identity, ports, studio=None):
     """Count only complete passes. Exercise every channel between observations."""
     seen = set()
+    samples = {}
     deadline = time.monotonic() + 75
     while len(seen) < 3:
         started = time.monotonic()
@@ -1677,14 +1678,24 @@ def windows_delivery(owner, identity, ports, studio=None):
         elapsed = time.monotonic() - started
         assert elapsed < 10 and rows.keys() == set(ports)
         assert not any(row.get("connectionIssue") for row in rows.values()), "Responsive Windows route closed"
-        cycles = {row.get("checkPass") for row in rows.values()}
-        if len(cycles) != 1 or None in cycles or seen & cycles or not all(row["active"] for row in rows.values()):
+        # Status can sample one channel just after its next inspection finished.
+        # Match by exact pass and port, and start collecting anew after each delivery.
+        if all(row["active"] for row in rows.values()):
+            for port, row in rows.items():
+                cycle = row.get("checkPass")
+                if cycle is not None and cycle not in seen:
+                    samples.setdefault(cycle, {})[port] = row["checkMs"]
+        else:
+            samples.clear()
+        cycle = next((number for number, checks in samples.items() if checks.keys() == rows.keys()), None)
+        if cycle is None:
             time.sleep(.5)
             continue
-        seen.update(cycles)
-        times = [rows[p]["checkMs"] for p in ports]
+        seen.add(cycle)
+        times = [samples[cycle][p] for p in ports]
+        samples.clear()
         assert min(times) >= 0 and max(times) < 4000
-        print(f"Windows servers={len(ports)} pass={cycles.pop()} checks={times}ms last={max(times)}ms "
+        print(f"Windows servers={len(ports)} pass={cycle} checks={times}ms last={max(times)}ms "
               f"margin={4000-max(times)}ms status={elapsed:.3f}s", flush=True)
         managed_runtime.run_engine("exec", identity, "/opt/hermes/.venv/bin/python", "-I", "-c", """
 from http.client import HTTPConnection

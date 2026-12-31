@@ -103,6 +103,11 @@ def recovery_overview(installation, marker, result):
     if not result or result.get("status") != "verified":
         return review if marker is not None else (installation, None, None)
     detail = result.get("detailState")
+    # A verified backups-only scan has the same display state as its recovery
+    # inspection. Keep the page's reviewed destination stable across the scan.
+    scan = result.get("storage")
+    if isinstance(scan, dict) and scan.get("detailState") == "backups-only" and installation == "Incomplete":
+        return review
     if detail in {"uncertain", "incompatible", "backups-only"}:
         return review
     if detail == "incomplete":
