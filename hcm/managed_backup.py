@@ -358,6 +358,10 @@ def recovery_fingerprints_from_entries(entries):
             item = {**files[entry["target"]], "path": path}
         else:
             item = {key: value for key, value in entry.items() if key != "mtime"}
+            # Update archives omit link attributes. Recovery reads them without
+            # following the link, so only an empty set matches the omitted field.
+            if item["type"] == "link":
+                item.setdefault("attributes", {})
             if item["type"] == "file":
                 files[path] = item
         fingerprints[path] = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()

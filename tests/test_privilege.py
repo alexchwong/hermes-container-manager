@@ -104,6 +104,14 @@ class CombinedBackupTest(unittest.TestCase):
         self.assertFalse(any(path.name.startswith((".hcm-", ".partial-")) for path in root.iterdir()))
         return saved, child.call_count
 
+    def test_saved_backup_supplies_explicit_export_status_for_the_page(self):
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = {}
+            command = [sys.executable, "-I", "-c", "import sys; print(sys.argv[1])", json.dumps(self.receipt)]
+            result = privilege.run_saved_backup(command, Path(directory), outcome)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(outcome["portable"], {**self.receipt, "exported": False})
+
     def test_combined_owner_publication_and_no_overwrite(self):
         for competing in (False, True):
             with self.subTest(competing=competing), tempfile.TemporaryDirectory() as directory:

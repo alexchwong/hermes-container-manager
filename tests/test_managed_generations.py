@@ -902,6 +902,7 @@ class ServiceUpdateTest(unittest.TestCase):
             roots[home] = self.state / home / "live"
             roots[home].mkdir(parents=True)
             (roots[home] / "history").write_text(home)
+            (roots[home] / "outside-link").symlink_to("/etc/passwd")
         archive = managed_backup.create_archive(self.state, managed_backup.reserve_archive(self.state, "update"), roots,
                                                 {"owner": self.runtime.owner, "installation": self.runtime.installation,
                                                  "runtime": "fixture"})

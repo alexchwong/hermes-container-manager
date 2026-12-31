@@ -1,5 +1,7 @@
 # Development
 
+- Create backup reports successful saves on the main page. Service rollback recognises unchanged symbolic links in the update archive.
+
 - After a portable restore, Cloud and Local can reach their own files while private staging stays protected.
 
 - Portable restore now accepts its verified review files during staging and reports damaged encrypted contents as a rejected backup.

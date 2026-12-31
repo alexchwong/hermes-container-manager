@@ -795,8 +795,9 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             page.get_by_role("button", name="Storage & Backups", exact=True).click()
             if not self.active():
                 page.get_by_role("button", name="Check storage", exact=True).click()
-                page.locator("dialog[open]").wait_for(state="hidden", timeout=300000)
+                expect(page.locator("#outcome")).to_contain_text("Online estimate only", timeout=300000)
                 page.get_by_role("button", name="Review recovery", exact=True).first.click()
+                expect(page.locator("#outcome")).to_contain_text("Recovery records checked", timeout=300000)
             page.get_by_role("button", name="Create backup", exact=True).click()
             expect(page.locator("#outcome")).to_contain_text("Portable ZIP verified", timeout=300000)
             expect(page.get_by_text("Saved backup", exact=True).first).to_be_visible()
@@ -843,8 +844,9 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             page.get_by_role("button", name="Storage & Backups", exact=True).click()
             if not replacing:
                 page.get_by_role("button", name="Review recovery", exact=True).first.click()
-                page.locator("dialog[open]").wait_for(state="hidden", timeout=300000)
+                expect(page.locator("#outcome")).to_contain_text("Recovery records checked", timeout=300000)
             page.get_by_role("button", name="Check storage", exact=True).click()
+            expect(page.locator("#outcome")).to_contain_text("Online estimate only", timeout=300000)
             article = page.locator("article").filter(has=page.get_by_role("heading", name=re.compile(identifier[:8])))
             label = "Replace current data from backup" if replacing else "Restore"
             with page.expect_request(lambda request: request.url.endswith("/api/managed/plan") and

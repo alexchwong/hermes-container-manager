@@ -966,7 +966,7 @@ def run_saved_backup(command, state, outcome):
             line = read_backup_line(child, backup_envelope.SUMMARY_LIMIT + 1024, deadline)
             if line:
                 receipt = backup_receipt(line)
-                outcome["portable"] = receipt
+                outcome["portable"] = {**receipt, "exported": False}
                 remember_backup(state, receipt)
             status = child.wait(timeout=max(1, deadline - time.monotonic()))
             if status == 0 and "portable" not in outcome:
