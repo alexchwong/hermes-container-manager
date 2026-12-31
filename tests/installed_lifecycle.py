@@ -1284,11 +1284,8 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
 
     def retained_round_trip(self, *, portable=False):
         if portable:
-            # Keep first-run settings creation out of the restored gateway stop test.
             config = self.home("cloud") / "config.yaml"
-            with config.open("x") as stream:
-                stream.write("{}\n")
-                os.fchown(stream.fileno(), *self.runtime.AGENT)
+            assert not os.path.lexists(config), "Unexpected Cloud settings after clean restore"
             self.dispatch_round_trip()
         status = self.status()
         assert not any(item["running"] for item in status["environments"])
@@ -1357,6 +1354,7 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         if portable:
             for role in ("cloud", "local"):
                 (self.home(role) / "transfer-marker").write_text("newer")
+            assert not os.path.lexists(config), "Unexpected Cloud settings before first start after reinstall"
             for phase in ("prepared", "staging"):
                 self.browser_close_running_hermes()
                 prior = self.policies()
