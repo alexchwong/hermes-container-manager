@@ -3350,7 +3350,10 @@ def restore_reference(origin, review, live):
 
 
 def installed_restore_review(guard, root):
-    review = removal_review(guard)[0]
+    # Status temporarily mounts the Cloud home to inspect restored settings.
+    # Serialize the holder check only, leaving the file scan outside the guard.
+    with guard.lock:
+        review = removal_review(guard)[0]
     if review["running"]:
         protected_engine.refuse("restore-running")
     roots = {area: guard.runtime.volume(root, area) for area in managed_runtime.VOLUMES if area != "copy"}

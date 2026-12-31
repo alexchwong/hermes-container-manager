@@ -11,6 +11,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -2041,7 +2042,7 @@ class PortableSwitchTest(unittest.TestCase):
         for path in self.roots.values():
             path.mkdir(parents=True)
             (path / "marker").write_text("old")
-        self.guard = Mock(blocked=False)
+        self.guard = Mock(blocked=False, lock=threading.RLock())
         self.guard.runtime.owner = 1001
         self.guard.runtime.installation = "installation"
         self.guard.runtime.stores.return_value = nullcontext({})
@@ -2252,6 +2253,37 @@ class PortableSwitchTest(unittest.TestCase):
                                                require_destination=True)
             self.assertEqual(error.exception.code, "recovery-changed")
             restore.assert_called_once()
+
+    def test_restore_review_waits_for_status_reader_but_refuses_other_holders(self):
+        from concurrent.futures import ThreadPoolExecutor, wait
+
+        runtime = self.guard.runtime
+        self.guard.expected.update(roles={}, image="fixture")
+        self.guard.worker = None
+        runtime.volume_inventory.return_value = {}
+        runtime.archived_role.return_value = False
+        holders = {"status-reader": {}}
+        runtime.holders.return_value = holders
+        with (patch.object(managed_runtime, "verify_daemon", return_value=self.root),
+              patch.object(managed_service, "archive_runtimes", return_value=[]),
+              patch.object(managed_backup, "archive_inventory", return_value={}),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            # Status holds the guard until its read-only Cloud container exits.
+            with self.guard.lock:
+                review = pool.submit(managed_service.installed_restore_review, self.guard, self.root)
+                if wait([review], timeout=0.1).done:
+                    review.result()
+                    self.fail("Restore reviewed storage while the status reader was active")
+                holders.clear()
+            start = time.monotonic()
+            if not wait([review], timeout=5).done:
+                self.fail(f"Restore review timed out (limit 5s, elapsed {time.monotonic()-start:.1f}s)")
+            reference = review.result()
+            self.assertEqual(reference, managed_service.installed_restore_review(self.guard, self.root))
+            holders["unrelated"] = {}
+            with self.assertRaises(protected_engine.EngineRefused) as refusal:
+                managed_service.installed_restore_review(self.guard, self.root)
+            self.assertEqual(refusal.exception.code, "removal-holder")
 
     def test_installed_restore_reviews_library_copy_only_after_service_has_stopped(self):
         service = managed_service

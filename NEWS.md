@@ -1,5 +1,7 @@
 # Development
 
+- Restore now waits for the Cloud settings check instead of mistaking it for another container using your data.
+
 - After a portable restore, Cloud can finish two startup settings changes during supervision. It still stops if the settings keep changing or fail verification.
 
 - Interrupted service updates now direct owners to preserve recovery data when the temporary archive fails verification.
