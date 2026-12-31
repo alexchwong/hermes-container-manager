@@ -622,10 +622,18 @@ class ManagedDocker:
             if cached is not None and cached[:2] == (cloud_ports, starting):
                 return cached[1:]
             names = [name for name, _ in starting]
-            verdict = self.inspect_role_config("cloud", python_inspect.getsource(cloud_provider_state) + "\n" + CLOUD_REVIEW,
-                                               json.dumps(names), json.dumps(PRIVATE), json.dumps(cloud_ports)).decode("ascii").strip()
-            verdict, _, listed = verdict.partition("\n")
-            servers = private_servers(listed)
+            try:
+                reply = self.inspect_role_config("cloud", python_inspect.getsource(cloud_provider_state) + "\n" + CLOUD_REVIEW,
+                                                 json.dumps(names), json.dumps(PRIVATE), json.dumps(cloud_ports))
+            except RuntimeRefused:
+                print("Cloud configuration review failed (reader-execution).", file=sys.stderr, flush=True)
+                raise
+            try:
+                verdict, _, listed = reply.decode("ascii").strip().partition("\n")
+                servers = private_servers(listed)
+            except (UnicodeError, RuntimeRefused):
+                print("Cloud configuration review failed (reader-output).", file=sys.stderr, flush=True)
+                raise
             detail = None
             if re.fullmatch(r"invalid:[A-Za-z_]+", verdict):
                 print("Cloud configuration reader returned " + verdict, file=sys.stderr, flush=True)
@@ -633,11 +641,13 @@ class ManagedDocker:
             elif verdict in {"configured:ollama", "configured:codex_saved", "configured:codex_signin", "configured:codex_unknown"} or re.fullmatch(r"blocked:(fallback|auxiliary|model|custom|environment|settings)", verdict):
                 verdict, detail = verdict.split(":")
             if verdict not in {"absent", "configured", "blocked", "invalid"}:
+                print("Cloud configuration review failed (reader-output).", file=sys.stderr, flush=True)
                 raise RuntimeRefused("Cloud configuration review did not return a recognized result.")
             if cloud_policy_fingerprint(home) == starting:
                 self.cloud_servers = servers
                 self.cloud_review = (cloud_ports, starting, verdict, detail)
                 return starting, verdict, detail
+        print("Cloud configuration review failed (unstable-settings).", file=sys.stderr, flush=True)
         raise RuntimeRefused("Cloud provider settings changed during review. Rescan Agents before activating Cloud.")
 
     def label(self):

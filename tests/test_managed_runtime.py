@@ -1,5 +1,6 @@
+from contextlib import redirect_stderr
 from copy import deepcopy
-from io import BytesIO
+from io import BytesIO, StringIO
 import tarfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,24 @@ from hcm.managed_runtime import (
 
 
 class RuntimeInspectionTest(unittest.TestCase):
+    def test_cloud_review_failure_reasons_do_not_include_private_values(self):
+        response = b"configured\nnull"
+        for label, reply, fingerprints in (
+            ("reader-execution", RuntimeRefused("private Docker details"), ((),)),
+            ("reader-output", b"private configuration bytes", ((),)),
+            ("unstable-settings", response, ((), ("changed",)) * 3),
+        ):
+            with self.subTest(label=label):
+                runtime = ManagedDocker(1000, "a" * 32)
+                output = StringIO()
+                with (patch.object(runtime, "cloud_home"),
+                      patch.object(runtime, "inspect_role_config", side_effect=[reply] * 3),
+                      patch("hcm.managed_runtime.cloud_policy_fingerprint", side_effect=fingerprints),
+                      redirect_stderr(output), self.assertRaises(RuntimeRefused)):
+                    runtime.cloud_provider()
+                self.assertEqual(output.getvalue(), f"Cloud configuration review failed ({label}).\n")
+                self.assertIsNone(runtime.cloud_review)
+
     def test_reviewed_runtime_checks_manifest_config_and_platform(self):
         reference = "docker.io/nousresearch/hermes-agent@sha256:" + "c" * 64
         config = "sha256:" + "e" * 64

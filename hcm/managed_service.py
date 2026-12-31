@@ -6543,13 +6543,16 @@ class RunningModel:
         with self.guard.lock:
             if self.guard.blocked or self.role != "cloud" or self.approval != approval or self.boundary is None:
                 return
+            stage = "settings-review"
             try:
                 self.verify_cloud_provider()
                 if self.cloud_fingerprint != fingerprint:
                     return  # Changed settings were reviewed just now. The next cycle tests them.
+                stage = "permit-renewal"
                 self.permit_servers(found)
             except (OSError, ValueError, RuntimeError) as error:
-                print("Cloud supervision stopped the runtime (" + type(error).__name__ + ").", file=sys.stderr, flush=True)
+                print(f"Cloud supervision stopped the runtime ({stage}, {type(error).__name__}).",
+                      file=sys.stderr, flush=True)
                 self.close()
                 self.failures["cloud"] = (OWN_SERVER if str(error) == OWN_SERVER else
                                           "Cloud settings could not be verified. Review the provider in Managed Hermes.")
@@ -7341,13 +7344,16 @@ class RunningModel:
     def check(self):
         self.check_boundary()
         if self.role == "cloud" and self.cloud_fingerprint is not None:
+            stage = "role-inspection"
             try:
                 item = self.guard.runtime.role("cloud", self.guard.expected["image"])
                 if not item["State"]["Running"] or not self.approved(item):
                     raise PermissionError("The Cloud process changed.")
+                stage = "settings-review"
                 self.verify_cloud_provider()
             except (OSError, ValueError, RuntimeError) as error:
-                print("Cloud supervision stopped the runtime (" + type(error).__name__ + ").", file=sys.stderr, flush=True)
+                print(f"Cloud supervision stopped the runtime ({stage}, {type(error).__name__}).",
+                      file=sys.stderr, flush=True)
                 self.close()
                 self.failures["cloud"] = "Cloud settings could not be verified. Review the provider in Managed Hermes."
         if self.channels:

@@ -384,7 +384,7 @@ ensure_key(Path.home())
                         self.package, self.state], check=True, timeout=30)
         return self.backup.owner_backup_key(self.owner.pw_uid)
 
-    def create_portable(self, *, transfer=None):
+    def create_portable(self, *, transfer=None, failure=None):
         self.ensure_backup_key()
         if self.service.RETAINED.exists():
             args = ["--reference", self.records()["reference"]]
@@ -393,7 +393,8 @@ ensure_key(Path.home())
             args = ["--reference", status["uninstall"]["reference"], "--stop-binding", status["backupStop"]["binding"]]
         expiry = ["--review-until", int(time.monotonic()) + 600]
         if transfer is None:
-            return json.loads(self.call("portable-create", *args, *expiry))
+            result = self.call("portable-create", *args, *expiry, failure=failure)
+            return json.loads(result) if failure is None else None
         self.approve_private(["portable-create-export", *args, *expiry], [], output=transfer)
 
     def restore_portable(self, archive, *, cut=False, failure=None):
@@ -811,6 +812,14 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             expect(page.get_by_text("Saved backup", exact=True).first).to_be_visible()
         assert self.backups() > before
 
+    def refresh_retained_review(self, page, *, required=False):
+        from playwright.sync_api import expect
+
+        if required or (self.state / "managed-retained.json").exists():
+            # Direct lifecycle commands do not update the browser's retained-data hint.
+            page.get_by_role("button", name="Review recovery", exact=True).first.click()
+            expect(page.locator("#outcome")).to_contain_text("Recovery records checked", timeout=300000)
+
     def browser_close_running_hermes(self):
         from installed_model_route import activate_role
         from playwright.sync_api import expect
@@ -819,10 +828,7 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         assert any(row["running"] for row in self.status()["environments"])
         with self.approved_page() as page:
             page.get_by_role("button", name="Storage & Backups", exact=True).click()
-            if (self.state / "managed-retained.json").exists():
-                # A command-line reinstall leaves the browser's retained-data hint in place.
-                page.get_by_role("button", name="Review recovery", exact=True).first.click()
-                expect(page.locator("#outcome")).to_contain_text("Recovery records checked", timeout=300000)
+            self.refresh_retained_review(page)
             page.get_by_role("button", name="Review closing Hermes", exact=True).click()
             page.get_by_role("button", name="Close Hermes", exact=True).click()
             expect(page.locator("#outcome")).to_contain_text("Cloud Hermes stopped.", timeout=90000)
@@ -854,9 +860,7 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
 
         with self.approved_page() as page:
             page.get_by_role("button", name="Storage & Backups", exact=True).click()
-            if not replacing:
-                page.get_by_role("button", name="Review recovery", exact=True).first.click()
-                expect(page.locator("#outcome")).to_contain_text("Recovery records checked", timeout=300000)
+            self.refresh_retained_review(page, required=not replacing)
             page.get_by_role("button", name="Check storage", exact=True).click()
             expect(page.locator("#outcome")).to_contain_text("Online estimate only", timeout=300000)
             article = page.locator("article").filter(has=page.get_by_role("heading", name=re.compile(identifier[:8])))
@@ -1325,16 +1329,18 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         if portable:
             for role in ("cloud", "local"):
                 (self.home(role) / "transfer-marker").write_text("newer")
-            prior = self.policies()
             for phase in ("prepared", "staging"):
                 self.browser_close_running_hermes()
+                prior = self.policies()
                 self.restore_portable(archive, cut=phase)
                 assert not self.active() and self.records()["phase"] == phase
                 self.interrupted_restore_preserves_docker_file()
                 self.recover_portable()
                 assert self.active() and [self.backup.identity(path) for path in roots] == identities
+                assert self.policies() == prior, f"{phase} recovery changed the protected policies"
                 assert not any(item["running"] for item in self.status()["environments"])
             self.browser_close_running_hermes()
+            prior = self.policies()
             self.restore_portable(archive, cut=True)
             journal = self.guard.private_record(PROTECTED / self.service.DATA_JOURNAL)
             assert journal["phase"] == "switching" and len(journal["exchanged"]) == 2
@@ -1345,7 +1351,8 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             self.interrupted_restore_preserves_docker_file()
             used_reference = self.records()["reference"]
             self.recover_portable()
-            assert [self.backup.identity(path) for path in roots] == identities and self.policies() == prior
+            assert [self.backup.identity(path) for path in roots] == identities, "Switching rollback changed volume identities"
+            assert self.policies() == prior, "Switching rollback changed the protected policies"
             assert all((self.home(role) / "transfer-marker").read_text() == "newer" for role in ("cloud", "local"))
             assert all(not item["running"] for item in self.status()["environments"])
             # A second recovery request must not repeat the switch or stop the healthy service.
@@ -1525,6 +1532,17 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
 
     def restoration(self):
         """Select an exact protected portable ZIP from the main page."""
+        # Keep the unsafe links for the refusal check, then remove only our fixtures.
+        before = self.homes(), self.backups()
+        self.create_portable(failure="portable-creation")
+        assert (self.homes(), self.backups()) == before and self.active()
+        for role in ("cloud", "local"):
+            home = self.home(role)
+            external, alias = home / "outside-link", home / "same"
+            assert external.readlink() == Path("/etc/passwd")
+            assert alias.is_file() and not alias.is_symlink() and alias.samefile(home / ".env")
+            external.unlink()
+            alias.unlink()
         marker = self.home("cloud") / "reviewed-version"
         marker.write_text("before")
         os.chown(marker, *self.runtime.AGENT)
