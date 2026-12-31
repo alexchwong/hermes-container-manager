@@ -932,6 +932,21 @@ class ServiceUpdateTest(unittest.TestCase):
               patch.object(service, "home_roots", return_value=roots), patch.object(service, "no_volume_writers"),
               patch.object(managed_guard, "inventory", side_effect=inventory), patch.object(service, "quiesce") as stop):
             _, reviewed, _ = service.update_recovery_review(self.runtime, journal.name, record)
+            archive_path = managed_backup.archive_paths(self.state, archive)[0]
+            original = archive_path.read_bytes()
+            archive_path.write_bytes(b"bad" + original[3:])
+            damaged = archive_path.read_bytes()
+            for action in (lambda: service.update_recovery_review(self.runtime, journal.name, record),
+                           lambda: service.recover_update(reviewed, "rollback")):
+                with self.assertRaises(protected_engine.EngineRefused) as refused:
+                    action()
+                self.assertEqual(refused.exception.code, "update-drift")
+                stop.assert_not_called()
+                self.assertEqual(archive_path.read_bytes(), damaged)
+                self.assertEqual(managed_guard.private_record(journal), record)
+                self.assertEqual(inventory(), before)
+            archive_path.write_bytes(original)
+            _, reviewed, _ = service.update_recovery_review(self.runtime, journal.name, record)
             cloud, local = roots.values()
             with self.assertRaises(protected_engine.EngineRefused) as wrong_choice:
                 service.recover_update(reviewed, "restart")

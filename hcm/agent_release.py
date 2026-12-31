@@ -5,6 +5,8 @@ from http.client import HTTPSConnection, HTTPException
 import json
 import platform
 import re
+import sys
+import time
 
 REPOSITORY = "nousresearch/hermes-agent"
 IMAGE = "docker.io/" + REPOSITORY
@@ -78,6 +80,12 @@ def document(raw):
 
 
 def request(host, path, headers=None):
+    stage = "registry manifest"
+    if host == GITHUB:
+        stage = "release" if path.startswith(API + "/releases") else "tag"
+    elif host == "auth.docker.io":
+        stage = "registry authentication"
+    started = time.monotonic()
     connection = HTTPSConnection(host, timeout=5)
     try:
         connection.request("GET", path, headers={"User-Agent": "Hermes-Config-Manager", **(headers or {})})
@@ -86,7 +94,17 @@ def request(host, path, headers=None):
                 raw = response.read(LIMIT + 1)
                 if len(raw) <= LIMIT:
                     return raw, response.getheader("Docker-Content-Digest")
+                reason = "response too large"
+            else:
+                reason = f"HTTP {response.status}"
+        print(f"Agent verification ({stage}): {reason}", file=sys.stderr)
         raise ValueError(UNAVAILABLE)
+    except (OSError, HTTPException) as error:
+        reason = "transport error"
+        if isinstance(error, TimeoutError):
+            reason = f"5s socket timeout after {time.monotonic() - started:.1f}s"
+        print(f"Agent verification ({stage}): {reason}", file=sys.stderr)
+        raise
     finally:
         connection.close()
 

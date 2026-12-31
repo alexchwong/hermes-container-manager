@@ -1171,11 +1171,10 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         import tempfile
         assert not PROTECTED.exists() and not CODE.exists()
         from image_storage import preflight
-        preflight()
+        source_image = preflight()
         key = self.ensure_backup_key()
         with tempfile.TemporaryDirectory() as destination:
             archive = Path(destination) / "transfer.zip"
-            source_image = self.service.agent_release.discover()["image"]
 
             def source_image_present():
                 return subprocess.run(["docker", "image", "inspect", source_image],
@@ -1643,8 +1642,21 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                 original = name.read_bytes()
                 with name.open("r+b") as stream:
                     stream.write(b"damaged")
-                self.call("recover-update", self.records()["reference"], failure="update-interrupted")
-                assert name.exists() and list(CODE.glob(".service-*")) and not self.active()
+
+                def evidence():
+                    journal = PROTECTED / "pending-policy.json"
+                    record = self.guard.private_record(journal)
+                    staged = CODE / record["package"]
+                    files = [path for path in staged.iterdir() if path.suffix == ".py"]
+                    assert files and not self.active()
+                    return (journal.read_bytes(), name.read_bytes(), name.with_suffix(".zip.json").read_bytes(),
+                            self.guard.fingerprint(files), self.homes(), self.documents(), self.policies())
+
+                damaged = evidence()
+                self.call("inspect-recovery", failure="update-drift")
+                assert evidence() == damaged
+                self.call("recover-update", found["reference"], "--choice", "rollback", failure="update-drift")
+                assert evidence() == damaged
                 with name.open("r+b") as stream:
                     stream.write(original)
             self.call("recover-update", self.records()["reference"])
@@ -1682,6 +1694,14 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         self.no_update_remains()
         print("PASS a failed restore kept the recovery data and returned to the previous version", flush=True)
 
+        # The last rollback leaves the alternate build installed.
+        assert self.installed(self.other)
+        digest, reference = self.update_review(self.package)
+        self.call("update", reference, "--digest", digest, package=self.package)
+        assert self.installed(self.package) and self.active()
+        assert self.homes() == homes and self.documents() == documents
+        assert self.policies() == policies and self.backups() == kept
+        self.no_update_remains()
         similar.unlink()
 
 

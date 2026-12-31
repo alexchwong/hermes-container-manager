@@ -1,5 +1,7 @@
 # Development
 
+- Interrupted service updates now direct owners to preserve recovery data when the temporary archive fails verification.
+
 - Restore and deletion use the foreground HCM terminal for sudo when available. Otherwise they open xterm.
 
 - Create backup reports successful saves on the main page. Service rollback recognises unchanged symbolic links in the update archive.

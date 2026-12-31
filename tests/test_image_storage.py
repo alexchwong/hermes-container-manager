@@ -46,3 +46,7 @@ class ImageStorageTest(unittest.TestCase):
             docker.assert_called_once()
             self.assertEqual(docker.call_args.args[0], ["docker", "image", "inspect", image])
             space.assert_called_once_with("/var/lib/docker")
+            space.return_value.free = 10 * GIB
+            with patch("hcm.agent_release.discover", return_value={"image": image}) as discover:
+                self.assertEqual(preflight(), image)
+                discover.assert_called_once_with()

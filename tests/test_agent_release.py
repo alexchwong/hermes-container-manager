@@ -1,9 +1,31 @@
 import hashlib
+import io
 import json
 import unittest
 from unittest.mock import patch
 
 from hcm import agent_release as agent
+
+
+class ReleaseRequestTest(unittest.TestCase):
+    def test_diagnostics_omit_private_transport_details(self):
+        with (patch.object(agent, "HTTPSConnection") as connection,
+              patch("sys.stderr", new_callable=io.StringIO) as log):
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 429
+            with self.assertRaises(agent.ReleaseUnavailable):
+                agent.discover()
+            self.assertEqual(log.getvalue().strip(), "Agent verification (release): HTTP 429")
+            response.status = 200
+            response.read.return_value = b"x" * (agent.LIMIT + 1)
+            with self.assertRaises(agent.ReleaseUnavailable):
+                agent.discover()
+            self.assertIn("response too large", log.getvalue())
+            connection.return_value.request.side_effect = TimeoutError("private transport detail")
+            with self.assertRaises(agent.ReleaseUnavailable):
+                agent.discover()
+            self.assertIn("socket timeout", log.getvalue())
+            self.assertNotIn("private", log.getvalue())
 
 
 class AgentReleaseTest(unittest.TestCase):

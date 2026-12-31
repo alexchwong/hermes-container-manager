@@ -2646,7 +2646,8 @@ def update_recovery_review(runtime, name, record):
         expected = update_archive_files(record)
     except (OSError, ValueError, KeyError):
         if not cleanup:
-            raise
+            # Rollback needs verified home lists. Cleanup can use recorded identities.
+            protected_engine.refuse("update-drift")
         expected = None
     seen, issues = [], []
     for home, path in locations:

@@ -44,8 +44,11 @@ runs:
       if: inputs.part != 'files' && inputs.part != 'restore-reinstall' && !startsWith(inputs.part, 'lifecycle-') # Keep cold paths cold.
       shell: bash -e {0}
       run: |
-        PYTHONPATH=. python3 tests/image_storage.py
-        docker pull "$(python3 -c 'from hcm.agent_release import discover; print(discover()["image"])')"
+        PYTHONPATH=.:tests python3 - <<'PYTHON'
+        import subprocess
+        from image_storage import preflight
+        subprocess.run(["docker", "pull", preflight()], check=True)
+        PYTHON
     - name: Test installed ${{ inputs.part }} on Ubuntu
       id: installed
       shell: bash -e {0}

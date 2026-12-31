@@ -37,6 +37,7 @@ def preflight(*, local_copy=False, image=None):
                             stderr=subprocess.DEVNULL).returncode == 0
     print(f"Docker driver {driver}, {free / GIB:.1f} GiB free, reviewed image present={cached}", flush=True)
     check(driver, free, cached=cached, local_copy=local_copy)
+    return image
 
 
 if __name__ == "__main__":
