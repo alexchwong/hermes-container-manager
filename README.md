@@ -26,7 +26,7 @@ Run the app as your regular Linux user. For terminal authentication and reading 
 
 ## Launch the app
 
-On Ubuntu, verify the release checksum and install the matching architecture DEB. On Windows, verify the matching EXE, run it as the ordinary Windows user and choose the Ubuntu WSL2 distribution to manage. The installer deploys the corresponding Linux backend to that distribution. To manage another distribution, rerun the matching installer and choose **Add distribution**. Switching checks the installed pair before ending the current session. Use the verified external EXE for repair and Windows Installed apps for removal.
+On Ubuntu, verify the release checksum and install the matching architecture DEB. On Windows, verify the matching EXE, run it as the ordinary Windows user and choose the Ubuntu WSL2 distribution to manage. The installer deploys the corresponding Linux backend to that distribution. To manage another distribution, rerun the matching installer and choose **Add distribution**. Switching checks the installed pair before ending the current session. Close both Desktop roles and any other HCM session in the destination before switching. Use the verified external EXE for repair and Windows Installed apps for removal.
 
 Open **Hermes Container Manager** from the application menu or Start menu. Closing the window hides HCM while its private session stays available. Open the same menu entry to bring the existing window back. The background session continues to use memory and preserves active work. Use **Quit** from the application menu when you are finished.
 

@@ -145,6 +145,57 @@ class DesktopSessionTest(unittest.TestCase):
         self.assertEqual(list(self.state.glob("privilege-*.json")), [])
         self.assertIsNone(self.backend.poll())
 
+    def post(self, route, payload):
+        body = json.dumps(payload)
+        return self.request(f"POST /api/{route} HTTP/1.0\r\nHost: {self.authority}\r\n"
+                            f"Origin: hcm://desktop\r\nX-HCM-Token: {self.ready['token']}\r\n"
+                            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n{body}",
+                            with_body=True)
+
+    def test_late_cancellation_cannot_open_exit_or_apply_another_review(self):
+        self.finish_backend(self.backend)
+        self.backend, self.ready = self.start_backend(terminal_fixture=True)
+        self.authority = f"127.0.0.1:{self.ready['port']}"
+
+        def review():
+            status, plan = self.post("managed/plan", {"operation": "inspect-storage"})
+            self.assertEqual(status, 200)
+            return {"family": "managed", "code": plan["code"]}
+
+        old, fresh = review(), review()
+        self.assertNotEqual(old, fresh)
+        for stale in (old, dict(fresh, family="desktop")):
+            self.assertEqual(self.post("review/cancel", stale), (200, {"status": "cancelled"}))
+            for route in ("native/quit-check", "native/quit"):
+                self.assertEqual(self.post(route, {})[0], 409)
+        self.assertEqual(self.post("review/cancel", fresh), (200, {"status": "cancelled"}))
+        self.assertEqual(self.post("managed/apply", {"code": fresh["code"]})[0], 409)
+        self.assertFalse(list(self.state.glob("privilege-*.json")))
+        self.assertEqual(self.post("native/quit-check", {}), (200, {"status": "idle"}))
+        self.assertEqual(self.post("native/quit", {})[0], 200)
+
+    def test_rescan_after_restart_seals_late_start_and_keeps_activity(self):
+        from hcm import privilege
+        plan = {"kind": "docker", "nonce": "delayed"}
+        code = privilege.code_for(plan)
+        record = self.state / f"privilege-{code}.json"
+        privilege.write_record(record, {"status": "pending", "plan": plan}, durable=True)
+        self.finish_backend(self.backend)
+        self.backend, self.ready = self.start_backend()
+        self.authority = f"127.0.0.1:{self.ready['port']}"
+        self.assertEqual(self.post("native/quit-check", {})[0], 409)
+        with privilege.writer_gate(self.state):
+            self.assertEqual(self.post("native/rescan", {})[0], 409)
+        self.assertFalse((self.state / ("claim-" + code)).exists())
+        self.assertEqual(self.post("native/rescan", {})[0], 200)
+        self.assertTrue((self.state / ("claim-" + code)).exists())
+        self.assertEqual(json.loads(record.read_text())["status"], "interrupted")
+        from hcm.discovery import operation_records
+        self.assertIn(("privilege", code[:12], "interrupted"),
+                      [(kind, ident, entry["status"]) for kind, ident, entry, _ in operation_records(self.state)])
+        self.assertEqual(self.post("native/quit-check", {})[0], 200)
+        self.assertEqual(self.post("native/quit", {})[0], 200)
+
     def test_quit_refuses_an_independent_role_then_stops_after_release(self):
         request = (f"POST /api/native/quit HTTP/1.0\r\nHost: {self.authority}\r\n"
                    f"Origin: hcm://desktop\r\nX-HCM-Token: {self.ready['token']}\r\n"

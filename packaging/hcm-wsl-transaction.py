@@ -182,7 +182,8 @@ def worker():
             or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-dev)?", intended["version"])):
         raise GuardRefused(REPAIR)
     if operation == "inspect":
-        with package_guard(guard, owner, maintenance=False):
+        with package_guard(guard, owner, maintenance=False), ExitStack() as locks:
+            hold_existing_locks(legacy, locks)
             if (owner != command.get("owner") or not intended or read_private(guard, RECEIPT) != intended
                     or os.path.lexists(guard / MARKER)):
                 raise GuardRefused(REPAIR)

@@ -193,7 +193,6 @@ if (!$InstallOnly) {
     Invoke-FixtureWsl --export $distro $rootfs
     New-Item -ItemType Directory -Path $replacementPath | Out-Null
     Invoke-FixtureWsl --import $replacement $replacementPath $rootfs --version 2
-    Remove-Item -LiteralPath $rootfs
     Invoke-FixtureWsl -d $replacement -u hcm-launch --exec touch /home/hcm-launch/fixture-retained
     Invoke-FixtureWsl --terminate $replacement
 }
@@ -202,6 +201,30 @@ if ($InstallOnly) {
     Write-Output 'PASS: verified the installed Windows and WSL2 pair from the native EXE'
     return
 }
+# Model the durable boundary after Linux released the applied pair but before
+# the Windows transaction was cleared. Use only this fixture's fresh receipt.
+$transaction = Join-Path $state 'package-transaction.json'
+$pairFile = Join-Path $state 'installed-pair.json'
+$pair = Get-Content -Raw $pairFile | ConvertFrom-Json
+$pending = [ordered]@{
+    sid=$pair.sid; operation='install'; serial=[guid]::NewGuid().ToString('N')
+    host=$pair.host; linux=$pair.linux; previousLinux=$null; previousHost=$null
+    previousMaintenance=$null; affected=$pair.affected; phase='applied'
+}
+$expectedOwner = $pair.affected[0].owner
+$pending.affected[0].owner = $expectedOwner + 1
+$utf8 = [Text.UTF8Encoding]::new($false)
+[IO.File]::WriteAllText($transaction, ($pending | ConvertTo-Json -Depth 6), $utf8)
+$before = Get-FileHash -LiteralPath @($transaction, $pairFile, (Join-Path $root 'host-files.json'))
+$wrong = Start-Process -FilePath $Installer -ArgumentList "/deploy=$registration" -PassThru
+Wait-DesktopCondition 'Wrong owner refusal' 90 { if ($wrong.HasExited) { $true } } | Out-Null
+if ($wrong.ExitCode -eq 0) { throw 'An inconsistent owner was accepted.' }
+foreach ($item in $before) {
+    if ((Get-FileHash -LiteralPath $item.Path).Hash -cne $item.Hash) { throw 'Refusal changed the deployment.' }
+}
+$pending.affected[0].owner = $expectedOwner
+[IO.File]::WriteAllText($transaction, ($pending | ConvertTo-Json -Depth 6), $utf8)
+Install-Pair $registration 'Resume the exact interrupted Windows pair'
 Invoke-FixtureWsl --terminate $distro
 $repair = Start-Process -FilePath $Installer -ArgumentList '/repair' -PassThru
 Click-SetupButton 'Continue'
@@ -341,3 +364,92 @@ $Installer = $first
 if ([IO.File]::ReadAllText($unknown) -cne 'fixture') { throw 'An unknown legacy file changed.' }
 Install-Pair $replacementId 'Reinstall after retained WSL tools survived a reboot'
 Write-Output 'PASS: normal Windows uninstall retained the registered WSL tools across reboot and accepted an idle reinstall'
+
+# A second, clean registration must not inherit the retained service or tools.
+$additional = 'Hcm-Additional-Ubuntu'
+$additionalPath = Join-Path $env:RUNNER_TEMP $additional
+New-Item -ItemType Directory -Path $additionalPath | Out-Null
+Invoke-FixtureWsl --import $additional $additionalPath $rootfs --version 2
+Remove-Item -LiteralPath $rootfs
+$additionalId = RegistrationId $additional
+$selection = Join-Path $env:APPDATA 'hermes-container-manager\wsl-selection.json'
+$launcher = Join-Path $root 'hcm-desktop.exe'
+function Confirm-Selection($Manager, [string]$Name, [string]$Registration) {
+    Wait-DesktopCondition "Selected $Name in the original manager" 45 {
+        $Manager.Refresh()
+        if ($Manager.HasExited) { throw 'Switching terminated the original manager.' }
+        if ($Manager.MainWindowTitle -ceq $title -and (Test-Path -LiteralPath $selection)) {
+            $saved = Get-Content -LiteralPath $selection -Raw | ConvertFrom-Json
+            if ($saved.name -ceq $Name -and $saved.id -ceq $Registration) { $true }
+        }
+    } | Out-Null
+    Invoke-FixtureWsl -d $Name --exec sh -ec 'p="$HOME/.local/state/hermes-config-manager/session.lock"; test -f "$p"; if flock -n "$p" true; then exit 1; else test "$?" = 1; fi'
+}
+$manager = Open-InstalledManager
+Confirm-Selection $manager $replacement $replacementId
+Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$additionalId"
+Click-SetupButton 'OK'
+Confirm-Selection $manager $replacement $replacementId
+Close-InstalledManager $manager
+$add = Start-Process -FilePath $Installer -PassThru
+Click-SetupButton 'Add distribution'
+Click-SetupButton $additional
+Click-SetupButton 'Continue'
+Complete-Setup $add 'Normal additional deployment' 0
+$both = Get-Content -Raw $pairFile | ConvertFrom-Json
+if ($both.affected.Count -ne 2 -or $both.affected.id -cnotcontains $replacementId -or
+    $both.affected.id -cnotcontains $additionalId) { throw 'Pair receipt lost a deployment.' }
+Invoke-FixtureWsl -d $additional --exec sh -ec 'test ! -e ~/.local/share/hermes-managed-tools; test -f ~/.local/share/hermes-container-manager/backend/VERSION'
+$manager = Open-InstalledManager
+Confirm-Selection $manager $additional $additionalId
+# Keep the destination's real Cloud lock across preflight, without launching
+# another graphical client or changing the service in that registration.
+$hold = @'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from hcm.desktop_client import desktop_lock
+with desktop_lock(Path.home() / ".local/state/hermes-config-manager", "cloud") as acquired:
+    assert acquired
+    print("locked", flush=True)
+    sys.stdin.read()
+'@
+$encoded = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($hold))
+$info = [Diagnostics.ProcessStartInfo]::new('wsl.exe',
+    ('-d {0} --exec /usr/bin/python3 -I -B -c "import base64,sys;exec(base64.b64decode(sys.argv.pop(1)))" {1} {2}' -f $replacement, $encoded, $backend))
+$info.UseShellExecute = $false
+$info.CreateNoWindow = $true
+$info.RedirectStandardInput = $true
+$info.RedirectStandardOutput = $true
+$holder = [Diagnostics.Process]::Start($info)
+try {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $ready = $holder.StandardOutput.ReadLineAsync()
+    if (!$ready.Wait(20000)) { throw "Destination lock readiness timed out after $($clock.Elapsed.TotalSeconds)s (limit 20s)." }
+    if ($ready.Result -cne 'locked') { throw 'Destination Cloud lock was unavailable.' }
+    Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$replacementId"
+    Click-SetupButton 'OK'
+    Confirm-Selection $manager $additional $additionalId
+} finally {
+    $holder.StandardInput.Close()
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    if (!$holder.WaitForExit(20000)) { throw "Destination lock release timed out after $($clock.Elapsed.TotalSeconds)s (limit 20s)." }
+    if ($holder.ExitCode -ne 0) { throw 'Destination lock holder failed.' }
+    $holder.Dispose()
+}
+Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$replacementId"
+Click-SetupButton 'Cancel'
+Confirm-Selection $manager $additional $additionalId
+$keys = New-Object -ComObject WScript.Shell
+if (!$keys.AppActivate($manager.Id)) { throw 'Cannot activate the distribution menu.' }
+# Focus the single application menu, open it and choose Switch Ubuntu.
+$keys.SendKeys('{F10}{DOWN}{ENTER}')
+Click-SetupButton $replacement
+Click-SetupButton 'Switch'
+Confirm-Selection $manager $replacement $replacementId
+Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$additionalId"
+Click-SetupButton 'Switch'
+Confirm-Selection $manager $additional $additionalId
+Close-InstalledManager $manager
+Invoke-FixtureWsl -d $replacement --exec test -f /home/hcm-launch/fixture-retained
+Write-Output 'PASS: undeployed shortcut preserved the old session, Add distribution deployed both, menu and alternate shortcut switched back'

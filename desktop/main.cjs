@@ -447,7 +447,7 @@ function startup() {
             if (JSON.parse((await probe).stdout).status !== 'verified') throw new Error();
             await verifySelection(selection);
         } catch {
-            throw new Error('Cannot verify this Ubuntu deployment. Use the matching Windows installer to add or repair the distribution before switching.');
+            throw new Error('Cannot verify this Ubuntu deployment. Close both Desktop roles and quit any other HCM session in the destination, then retry. If needed, use the matching Windows installer to add or repair the distribution.');
         }
     }
 

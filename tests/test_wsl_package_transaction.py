@@ -123,6 +123,38 @@ exec(%r, scope)
         self.assertEqual(self.probe(inspect), ["refused"])
         self.assertEqual(self.probe(finish), ["refused"])
 
+    def test_switch_refuses_a_busy_destination_before_releasing_the_source(self):
+        self.transaction("install", "5"*32)
+        inspect = dict(operation="inspect", intended=self.intended, owner=os.getuid())
+        state = self.guard.parent / "hermes-config-manager"
+        state.mkdir(mode=0o700, exist_ok=True)
+        for name in ("session.lock", "desktop-cloud.lock", "desktop-local.lock"):
+            with self.subTest(name=name), (state / name).open("xb") as lock:
+                os.fchmod(lock.fileno(), 0o600)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(self.probe(inspect), ["refused"])
+            self.assertEqual(self.probe(inspect), ["verified"])
+
+    def test_deployed_registration_after_distribution_upgrade(self):
+        self.transaction("install", "3"*32)
+        original = (self.guard / "wsl-pair.json").read_bytes()
+        self.os_release.write_text('ID=debian\nVERSION_ID="26.04"\n')
+        for operation in ("install", "repair", "remove"):
+            command = dict(operation=operation, serial="4"*32, intended=self.intended)
+            self.assertEqual(self.probe(command), ["refused"])
+            self.assertEqual((self.guard / "wsl-pair.json").read_bytes(), original)
+        self.os_release.write_text('ID=ubuntu\nVERSION_ID="26.04"\n')
+        self.transaction("repair", "4"*32, previous=self.intended)
+        inspect = dict(operation="inspect", intended=self.intended, owner=os.getuid())
+        self.assertEqual(self.probe(inspect), ["verified"])
+        foreign = dict(self.intended, manifest="f"*64)
+        self.assertEqual(self.probe(dict(inspect, intended=foreign)), ["refused"])
+        self.assertEqual(self.probe(dict(inspect, owner=os.getuid()+1)), ["refused"])
+        self.assertEqual((self.guard / "wsl-pair.json").read_bytes(), original)
+        self.transaction("remove", "5"*32, previous=self.intended)
+        self.assertFalse(self.backend.exists())
+        self.assertTrue((self.guard / "managed-tools-v1.2.3.json").is_file())
+
     def test_release_floor_and_existing_removal(self):
         for version in ("22.04", "24.04", "26.04", "bad"):
             self.os_release.write_text(f'ID=ubuntu\nVERSION_ID="{version}"\n')

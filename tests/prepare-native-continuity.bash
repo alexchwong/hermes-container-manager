@@ -54,3 +54,9 @@ systemctl is-active --quiet hermes-config-manager.service
 if [[ $mode == desktop ]]; then
     docker inspect --format '{{.State.Running}}' hcm-cloud-hermes | grep -qx true
 fi
+
+guard=(/var/lib/hcm-package/hcm-package-guard)
+if [[ $(uname -r | tr '[:upper:]' '[:lower:]') == *wsl2* ]]; then
+    guard=("$home/.local/state/hcm-package/hcm-package-guard" --private)
+fi
+runuser -u "$owner" -- "${guard[@]}" -- /usr/bin/python3 -I -B tests/native-tools-repair.py "$backend"

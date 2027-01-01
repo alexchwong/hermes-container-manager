@@ -75,6 +75,34 @@ class ManagedToolsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.bootstrap["official_manifest"](version)
 
+    def test_disposable_rotation_requires_trusted_signer_and_exact_inventory(self):
+        stage = runpy.run_path(str(ROOT / "tools/build-deb.py"))["stage_backend"]
+        def candidate(name):
+            root = self.root / name
+            stage(root, disposable=True)
+            package = root / "backend/packaging"
+            return runpy.run_path(str(package / "hcm-managed-tools")), (package / "managed-tools-sha256.json").read_bytes()
+
+        old, first = candidate("old")
+        new, second = candidate("new")
+        verify = new["authenticate"]
+        version = new["CANDIDATE"]["inventory"]["version"]
+        pins = new["TRUSTED_KEYS"] | old["TRUSTED_KEYS"]
+        self.assertEqual(len(pins), 2)
+        self.assertEqual(verify(first, pins, version), verify(second, pins, version))
+        for raw, untrusted in ((first, new), (second, old)):
+            with self.assertRaises(ValueError):
+                verify(raw, untrusted["TRUSTED_KEYS"], version)
+        for field, value in (("project", "another/project"), ("service", "f"*64), ("version", "9.9.9")):
+            changed = json.loads(first)
+            changed["inventory"][field] = value
+            with self.assertRaises(ValueError):
+                verify(json.dumps(changed).encode(), pins, changed["inventory"]["version"])
+        swapped = json.loads(second)
+        swapped["signature"] = json.loads(first)["signature"]
+        with self.assertRaises(ValueError):
+            verify(json.dumps(swapped).encode(), pins, version)
+
     def test_reviewed_repair_keeps_damaged_release_until_replacement_verifies(self):
         publish = lambda **kw: self.publish(self.source, self.home, self.owner,
                                             lambda: locked_packages(self.state), self.activate, **kw)
@@ -84,8 +112,20 @@ class ManagedToolsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             publish()
         self.assertEqual(module.read_bytes(), b"damaged")
+        other = tools / "owner-notes"
+        other.write_bytes(b"keep")
+        pointer = tools.parent.parent / "current"
+        before = pointer.stat()
+        with patch("shutil.copyfileobj", side_effect=OSError("staging interrupted")), self.assertRaises(OSError):
+            publish(repair=True)
+        self.assertTrue(os.path.samestat(before, pointer.stat()))
+        self.assertEqual(module.read_bytes(), b"damaged")
+        self.assertEqual(other.read_bytes(), b"keep")
         publish(repair=True)
         self.assertEqual(module.read_bytes(), b"fixture")
+        preserved, = tools.parent.glob(".preserved-*")
+        self.assertEqual((preserved / "owner-notes").read_bytes(), b"keep")
+        self.assertEqual((preserved / "hcm/privilege.py").read_bytes(), b"damaged")
 
     def activate(self, tools):
         self.assertEqual(self.bootstrap["active_tree"](self.home, self.owner), tools)

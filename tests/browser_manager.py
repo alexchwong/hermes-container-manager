@@ -307,7 +307,17 @@ def workflow_refusals(t):
                     t.app.lock.release()
             if busy:
                 t.click("Cancel")
+    t.app.workflow = plan
+    t.app.plans["workflow"] = (plan["code"], plan)
+    t.app.managed_deadline = time.monotonic() + 600
+    t.open()
+    t.see("Fresh step")
+    t.page.keyboard.press("Escape")
+    expect(t.page.get_by_role("dialog")).to_have_count(0)
+    assert "workflow" not in t.app.plans
+    assert t.calls[-1] == ("review/cancel", {"family": "workflow", "code": plan["code"]})
     t.app.workflow = {"status": "idle"}
+
 
 def A2(t):
     t.values["workflow/result"] = successor()
