@@ -60,12 +60,12 @@ class NativeInputTest(unittest.TestCase):
         space = SimpleNamespace(f_bavail=len(data) + scratch - 1, f_frsize=1)
         with patch("hcm.native_input.os.fstatvfs", return_value=space):
             with self.assertRaisesRegex(ValueError, "available space"):
-                streamed_input("portable-zip", "fixture.zip", str(len(data)), body, self.state,
+                streamed_input("portable-zip", "fixture.zip", str(len(data)), body, self.state, lambda: body.read(1),
                                required_space=scratch)
             self.assertEqual(body.tell(), 0)
             self.assertEqual(list(self.state.iterdir()), [])
             space.f_bavail += 1
-            selected = streamed_input("portable-zip", "fixture.zip", str(len(data)), body, self.state,
+            selected = streamed_input("portable-zip", "fixture.zip", str(len(data)), body, self.state, lambda: body.read(1),
                                       required_space=scratch)
             self.addCleanup(selected.close)
             with selected.open() as staged:

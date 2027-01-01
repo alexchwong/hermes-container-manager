@@ -1733,6 +1733,8 @@ def slow_delete_plan(t):
 def backup_actions(t):
     op = "portable-create-export"
     label = "Create and export backup"
+    # The native destination is chosen before the plan is requested.
+    reviewed = {"operation": op, "reference": OTHER, "outputReference": "f" * 48}
     t.direct_plans.update((op, "inspect-storage", "portable-create", "portable-inspect", "portable-restore",
                            "portable-export", "delete-backup", "delete-backups", "delete-retained", "delete-all"))
     t.rows[0].update(running=True, stopReference=REF)
@@ -1757,7 +1759,7 @@ def backup_actions(t):
     before = len(t.calls)
     t.click(label)
     t.see("Evidence changed")
-    assert t.calls[before:] == [("managed/plan", {"operation": op, "reference": OTHER})]
+    assert t.calls[before:] == [("managed/plan", reviewed)]
     t.values.pop("managed/plan")
     t.values["managed/result"] = {"status": "verified", "portable": {
         "id": ID, "name": "portable-20261229T120000Z.zip", "size": 25, "digest": REF, "exported": True}}
@@ -1765,7 +1767,7 @@ def backup_actions(t):
     t.click(label)
     t.see("Protected backup saved and private copy verified")
     expect(t.page.locator("dialog[open]")).to_have_count(0)
-    assert t.calls[before:] == [("managed/plan", {"operation": op, "reference": OTHER}),
+    assert t.calls[before:] == [("managed/plan", reviewed),
                                 ("managed/apply", {"code": "synthetic"})]
     scan(t, inventory())
     t.rows[0]["activeWorkers"] = 1
@@ -1783,7 +1785,7 @@ def backup_actions(t):
     for result in (dict(status="cancelled", message="Backup destination selection cancelled. Nothing was stopped or created."),
                    refusal):
         t.values["managed/result"] = result
-        t.click_direct(label, {"operation": op, "reference": OTHER})
+        t.click_direct(label, reviewed)
         t.see(result["message"])
         expect(t.button(label)).to_be_visible()
         expect(t.button("Create backup")).to_be_visible()
@@ -1814,7 +1816,7 @@ def backup_actions(t):
     scan(t, inventory())
     t.see("Stopped")
     t.values["managed/result"] = {"status": "interrupted"}
-    t.click_direct(label, {"operation": op, "reference": OTHER})
+    t.click_direct(label, reviewed)
     t.see("The backup or export may have finished")
     expect(t.button(label)).to_have_count(0)
     t.open()
@@ -1828,7 +1830,7 @@ def backup_actions(t):
     t.see("This attempt did not publish a copy")
     expect(t.page.locator("dialog[open]")).to_have_count(0)
     expect(t.button(label)).to_have_count(0)
-    assert t.calls[before:] == [("managed/plan", {"operation": op, "reference": OTHER}),
+    assert t.calls[before:] == [("managed/plan", reviewed),
                                 ("managed/apply", {"code": "synthetic"})]
     before = len(t.calls)
     t.click("Check storage")

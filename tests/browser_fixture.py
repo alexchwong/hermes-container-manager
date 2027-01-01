@@ -177,10 +177,13 @@ def goto_browser(page, address):
             input.onchange = () => {chosen = [...input.files]; input.value = ''; button.click()};
             button.append(input);
         }).observe(document, {subtree:true, childList:true});
+        // The desktop main process reports a lost reply as an uncertain change.
+        const lost = error => ({status:502, payload:{uncertain:true, error}});
         async function save(path, name, options, source) {
             const response = await fetch('/api/' + path, options);
-            if (!response.ok || (source && source !== response.headers.get('X-HCM-Source')))
-                return {status:'refused', message:'The selected file changed. Refresh and choose it again.'};
+            if (!response.ok) return {status:'refused', message:(await response.json()).error};
+            if (source && source !== response.headers.get('X-HCM-Source'))
+                return {status:'refused', message:'The reviewed source changed. Refresh File System and select it again.'};
             const link = document.createElement('a');
             link.href = URL.createObjectURL(await response.blob());
             link.download = name;
@@ -204,16 +207,28 @@ def goto_browser(page, address):
             },
             discardPathInput:discard, discardBackupReview:discard, discardBackupOutput:discard,
             readStore:(...args) => request(route(...args)),
-            changeStore:(a,s,p,b) => request(route(a,s,p),post(b)),
-            pickStoreFiles:async () => ({status:'selected', files:chosen.splice(0).map(file => {
-                const id = crypto.randomUUID();
-                files.set(id,file);
-                return {id,name:file.name,size:file.size};
-            })}),
+            changeStore:(a,s,p,b) => request(route(a,s,p),post(b)).catch(() => lost(
+                'The file change could not be verified. Refresh the store before retrying.')),
+            pickStoreFiles:async (store, destination, dropped) => {
+                // A plain click opens a chooser, as the native picker does.
+                if (!chosen.length && !dropped) chosen = await new Promise(resolve => {
+                    const input = Object.assign(document.createElement('input'), {type:'file', multiple:true});
+                    input.onchange = () => resolve([...input.files]);
+                    input.oncancel = () => resolve([]);
+                    input.click();
+                });
+                if (!chosen.length) return {status:'cancelled'};
+                return {status:'selected', files:chosen.splice(0).map(file => {
+                    const id = crypto.randomUUID();
+                    files.set(id,file);
+                    return {id,name:file.name,size:file.size};
+                })};
+            },
             discardStoreFiles:async ids => ids.forEach(id => files.delete(id)),
             reviewStoreUpload:(id,s,p) => request(route('review',s,p), {method:'POST',body:''}),
             uploadStoreFile:(id,s,p,approval) => request(route('upload',s,p), {
-                method:'POST',body:files.get(id),headers:approval ? {'X-HCM-Upload-Approval':approval} : {}}),
+                method:'POST',body:files.get(id),headers:approval ? {'X-HCM-Upload-Approval':approval} : {}}).catch(() => lost(
+                'The upload could not be verified. Refresh the destination before retrying.')),
             saveStoreFile:(s,p,source) => save(route('download',s,p),p.split('/').pop(),undefined,source),
             saveStoreArchive:(s,name,id,b) => save(route(id ? 'folder-zip':'archive',s,id || ''),name,id ? undefined : post(b))
         };
@@ -224,6 +239,8 @@ def goto_browser(page, address):
 def main():
     source = Path(sys.argv[1]).resolve(strict=True)
     sys.path.insert(0, str(source))
+    # Administrator terminals import the package from the working directory.
+    os.chdir(source)
     from hcm.server import platform
     from hcm.workspace import private_directory
 

@@ -1,4 +1,5 @@
 """Exercise the installed backend's graphical xterm and disposable sudo policy."""
+from contextlib import closing
 import hashlib
 import http.client
 import json
@@ -10,6 +11,8 @@ import ssl
 import subprocess
 import tempfile
 import time
+
+IDLE = {"status": "idle", "needsOwner": False, "busy": False}
 
 
 def wait_for(label, seconds, callback):
@@ -30,7 +33,7 @@ class NativeSession:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-        with http.client.HTTPSConnection("127.0.0.1", self.ready["port"], context=context, timeout=12) as connection:
+        with closing(http.client.HTTPSConnection("127.0.0.1", self.ready["port"], context=context, timeout=12)) as connection:
             connection._http_vsn = 10
             connection._http_vsn_str = "HTTP/1.0"
             connection.connect()
@@ -121,8 +124,12 @@ def main():
                     assert review["actions"] == [["/usr/bin/apt-get", "install", "-y", "--no-remove", package]]
 
             def start():
+                # The result can be published just before the terminal process ends.
+                wait_for("Idle administrator terminal", 15,
+                         lambda: True if session.api("/api/native/attention")[1] == IDLE else None)
                 status, plan = session.api("/api/prerequisite/plan", {"kind": "xephyr"})
-                assert status == 200 and plan["actions"] == [["/usr/bin/apt-get", "install", "-y", "--no-remove", "xserver-xephyr"]]
+                assert status == 200, plan
+                assert plan["actions"] == [["/usr/bin/apt-get", "install", "-y", "--no-remove", "xserver-xephyr"]]
                 assert session.api("/api/prerequisite/apply", {"code": plan["code"]})[0] == 202
                 status, attention = session.api("/api/native/attention")
                 assert status == 200 and attention["status"] == "pending"
@@ -151,7 +158,8 @@ def main():
             assert xdotool("key", "Return").returncode == 0
             time.sleep(2)
             assert xdotool("key", "ctrl+c").returncode == 0
-            assert wait_for("Interrupted xterm authentication", 25, result)["status"] in {"failed", "refused", "cancelled"}
+            outcome = wait_for("Interrupted xterm authentication", 25, result)
+            assert outcome["status"] in {"interrupted", "failed", "refused", "cancelled"} and not outcome["completedCount"], outcome
             assert subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0
             lost = start()
             time.sleep(2)

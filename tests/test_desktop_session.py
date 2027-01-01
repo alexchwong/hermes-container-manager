@@ -1,8 +1,10 @@
 """Exercise native backend handoff and the actual protected API listener."""
+import base64
 import fcntl
 import hashlib
 import json
 from pathlib import Path
+import secrets
 import selectors
 import shutil
 import socket
@@ -10,6 +12,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -303,6 +306,86 @@ require("./desktop/session-request.cjs").sessionRequest(ready, "/api/workflow/re
             self.assertEqual(result.stdout.strip(), "200")
         finally:
             (self.state / "finish").touch()
+
+    def test_import_survives_a_relay_that_closes_both_directions_together(self):
+        """Windows reaches WSL through a relay that drops the reply once the client ends its side."""
+        from hcm import server as host
+        from hcm.desktop_session import session_tls
+
+        def pump(source, target):
+            try:
+                while data := source.recv(65536):
+                    target.sendall(data)
+            except OSError:
+                pass
+            for end in (source, target):
+                try:
+                    end.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        def relay(listener, port):
+            while True:
+                try:
+                    client, _ = listener.accept()
+                except OSError:
+                    return
+                upstream = socket.create_connection(("127.0.0.1", port), timeout=10)
+                for end in (client, upstream):
+                    self.addCleanup(end.close)
+                for pair in ((client, upstream), (upstream, client)):
+                    threading.Thread(target=pump, args=pair, daemon=True).start()
+
+        probe = r"""
+const fs = require('node:fs');
+const { importPortableZip } = require('./desktop/session-request.cjs');
+const session = JSON.parse(fs.readFileSync(0, 'utf8'));
+(async () => {
+    const handle = await fs.promises.open(session.file);
+    const size = (await handle.stat({ bigint: true })).size;
+    const send = (reference, selection) => importPortableZip(session, reference.repeat(64), 'portable-inspect', 'fixture.zip', selection);
+    const file = await send('a', { handle, size, unchanged: async () => true });
+    const bytes = await send('b', { bytes: Buffer.from('held in memory'), size: 14n });
+    await handle.close();
+    process.stdout.write(JSON.stringify([file.status, bytes.status]));
+})().catch(error => { process.stderr.write(error.message); process.exitCode = 1; });
+"""
+        context, pin = session_tls()
+        selected = self.home / "fixture.zip"
+        selected.write_bytes(bytes(range(256)) * 4096)
+        state = self.home / "relay-state"
+        state.mkdir(mode=0o700)
+        with host.LocalServer(self.home, state, "WSL2 Ubuntu", desktop_tls=context) as app, \
+                socket.create_server(("127.0.0.1", 0)) as listener:
+            port = listener.getsockname()[1]
+            app.authority = f"127.0.0.1:{port}"
+            for target, args in ((app.serve_forever, ()), (relay, (listener, app.server_port))):
+                threading.Thread(target=target, args=args, daemon=True).start()
+            try:
+                session = {"port": port, "certificateSha256": pin, "token": app.token, "file": str(selected)}
+                result = subprocess.run(["node", "-e", probe], input=json.dumps(session),
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual((result.returncode, result.stdout), (0, "[201,201]"), result.stderr)
+                # Bytes past the framed length are still refused.
+                data = b"fixture"
+                body = data + hashlib.sha256(data).hexdigest().encode() + b"\n"
+                for extra, status in ((b"", 201), (b"x", 409)):
+                    head = "\r\n".join((
+                        "POST /api/transfers/import HTTP/1.0", "Host: " + app.authority, "Origin: hcm://desktop",
+                        "X-HCM-Token: " + app.token, "X-HCM-Transfer-Reference: " + secrets.token_hex(32),
+                        "X-HCM-Transfer-Direction: import", "X-HCM-Transfer-Consumer: portable-zip",
+                        "X-HCM-Transfer-Operation: portable-inspect", "Content-Type: application/octet-stream",
+                        f"Content-Length: {len(body)}", f"X-HCM-Transfer-Length: {len(data)}",
+                        "X-HCM-Transfer-Name: " + base64.b64encode(b"fixture.zip").decode(), "", ""))
+                    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    client.check_hostname = False
+                    client.verify_mode = ssl.CERT_NONE
+                    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw, client.wrap_socket(raw) as peer:
+                        peer.sendall(head.encode() + body + extra)
+                        with peer.makefile("rb") as response:
+                            self.assertEqual(int(response.readline().split()[1]), status)
+            finally:
+                app.shutdown()
 
     def test_node_checks_the_pipe_pin_before_sending_the_request(self):
         probe = r"""

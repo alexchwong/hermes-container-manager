@@ -4188,7 +4188,13 @@
             "hc-danger",
           ) +
           (root?.entries && !fileOperation && uploadFolder !== null && !(limited && uploadFolder)
-            ? fileButton("Upload here", "pick-upload", "up", 'data-destination="' + esc(uploadFolder) + '"', "hc-primary")
+            ? fileButton(
+                "Upload here",
+                "pick-upload",
+                "up",
+                'data-destination="' + esc(uploadFolder) + '" title="' + esc(uploadLabel) + '" aria-label="' + esc(uploadLabel) + '"',
+                "hc-primary",
+              )
             : fileButton("Upload here", "upload-disabled", "up", "disabled", "hc-primary"))
         : "") +
       (folderError && !fileOperation ? fileButton("Backups", "backups", "shield") : "") +

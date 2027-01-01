@@ -173,10 +173,12 @@ async function exchange(session, route, body, isCurrent, transfer, upload, input
             }
             if (sent !== upload.size) throw new Error('The exact selected file could not be read.');
         }
+        // Never end this side first. The WSL localhost relay then closes the
+        // whole connection and the reply is lost. The length frames the body.
         if (input?.bytes) {
             const proof = createHash('sha256').update(input.bytes).digest('hex');
             socket.write(input.bytes);
-            socket.end(proof + '\n');
+            socket.write(proof + '\n');
         } else if (input?.handle) {
             const digest = createHash('sha256');
             const length = BigInt(input.size);
@@ -190,9 +192,7 @@ async function exchange(session, route, body, isCurrent, transfer, upload, input
             }
             if (sent !== length || !await input.unchanged()) throw new Error('The selected file changed.');
             verifyCurrent();
-            socket.end(digest.digest('hex') + '\n');
-        } else if (input) {
-            socket.end();
+            socket.write(digest.digest('hex') + '\n');
         }
         return await readResponse(socket, transfer ? { ...transfer, verify: verifyCurrent } : undefined);
     } finally {

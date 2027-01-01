@@ -22,7 +22,7 @@ runs:
           apt-get install -y docker.io nftables dbus-user-session bubblewrap curl openssh-server
           systemctl start docker
           if [[ "$2" != lifecycle-* ]]; then
-            apt-get install -y python3-venv xterm libatomic1 xvfb xauth libwayland-client0
+            apt-get install -y python3-venv xterm libatomic1 xvfb xauth xdotool libwayland-client0
             python3 -m venv /var/tmp/hcm-browser
             /var/tmp/hcm-browser/bin/pip install playwright==1.57.0
             /var/tmp/hcm-browser/bin/python -m playwright install --with-deps chromium

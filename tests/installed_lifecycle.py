@@ -687,9 +687,7 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
 
     @contextmanager
     def approved_page(self):
-        """Exercise the normal browser, sudo and terminal with a disposable owner."""
-        import pty
-        import select
+        """Exercise the normal browser, sudo and xterm with a disposable owner."""
         import signal
         import threading
 
@@ -700,44 +698,62 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         password = secrets.token_urlsafe(24)
         subprocess.run(["chpasswd"], input=f"{name}:{password}\n", text=True, check=True)
         subprocess.run(["usermod", "-aG", "sudo", name], check=True)
-        def launch():
-            pid, screen = pty.fork()
-            if not pid:
-                os.execvp("runuser", ["runuser", "-u", name, "--", "env", "HCM_UI=manager",
-                                     "DISPLAY=" + os.environ.get("DISPLAY", ":99"), "/usr/bin/python3",
-                                     str(Path(__file__).with_name("browser_fixture.py")), str(self.package)])
-            return pid, screen
+        owner = ["runuser", "-u", name, "--"]
+        address, failures = [], []
+        ready, finished = threading.Event(), threading.Event()
 
-        pid, screen = launch()
-        address = []
-        ready = threading.Event()
+        def publish(output):
+            for line in output:
+                if not address and re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/#[A-Za-z0-9_-]{43}", line.strip()):
+                    address.append(line.strip())
+                    ready.set()
 
-        def accept_passwords():
-            buffer = b""
-            while True:
+        def prompts():
+            """Find the reviewed sudo prompts that wait in this owner's administrator terminals."""
+            for path in Path("/proc").glob("[0-9]*/cmdline"):
                 try:
-                    if not select.select([screen], [], [], 1)[0]:
-                        continue
-                    data = os.read(screen, 4096)
-                    if not data:
-                        return
-                    buffer = (buffer + data)[-16384:]
-                    match = re.search(rb"http://127\.0\.0\.1:[0-9]+/#[A-Za-z0-9_-]{43}(?=\r?\n)", buffer)
-                    if match and not address:
-                        address.append(match[0].decode())
-                        ready.set()
-                    if re.search(rb"\[sudo(?:\] password for [^:\r\n]+|: [^\r\n]+\] Password):\s*$", buffer):
-                        os.write(screen, (password + "\n").encode())
-                        buffer = b""
-                    elif b"Press Enter to close this window." in buffer:
-                        os.write(screen, b"\n")
-                        buffer = b""
-                except OSError:
-                    return
+                    command = path.read_bytes().split(b"\0")[:-1]
+                    real = int(re.search(r"^Uid:\s+([0-9]+)", (path.parent / "status").read_text(), re.M)[1])
+                except (OSError, TypeError):
+                    continue
+                if command[:2] == [b"/usr/bin/sudo", b"-p"] and command[-1] == b"-v" and real == self.owner.pw_uid:
+                    yield path.parent.name
 
-        reader = threading.Thread(target=accept_passwords, daemon=True)
-        reader.start()
+        def accept_passwords(display):
+            seen = set()
+            xdotool = [*owner, "env", "DISPLAY=" + display, "xdotool"]
+
+            def type_into(*arguments, **options):
+                return subprocess.run([*xdotool, *arguments], capture_output=True, text=True, timeout=10, **options)
+
+            while not finished.wait(0.2):
+                for process in set(prompts()) - seen:
+                    try:
+                        # Let sudo turn off echo before typing into its window.
+                        time.sleep(1)
+                        window, = type_into("search", "--onlyvisible", "--name", "^Hermes Container Manager$").stdout.split()
+                        type_into("windowfocus", window, check=True)
+                        type_into("type", "--clearmodifiers", "--file", "-", input=password, check=True)
+                        type_into("key", "Return", check=True)
+                        seen.add(process)
+                    except (ValueError, subprocess.SubprocessError) as error:
+                        # The command line holds no password. Keep its output out of the log.
+                        failures.append(type(error).__name__)
+                        if len(failures) > 20:
+                            return
+
+        screen = subprocess.Popen([*owner, "Xvfb", "-displayfd", "1", "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        launcher = None
         try:
+            display = ":" + screen.stdout.readline().strip()
+            assert re.fullmatch(r":[0-9]+", display), "The disposable X display did not start"
+            launcher = subprocess.Popen([*owner, "env", "HCM_UI=manager", "DISPLAY=" + display, "/usr/bin/python3",
+                                         str(self.package.parent / "browser_fixture.py"), str(self.package)],
+                                        stdout=subprocess.PIPE, text=True, start_new_session=True)
+            threading.Thread(target=publish, args=(launcher.stdout,), daemon=True).start()
+            terminals = threading.Thread(target=accept_passwords, args=(display,), daemon=True)
+            terminals.start()
             assert ready.wait(30), "The packaged app did not publish a private loopback URL"
             with sync_playwright() as playwright, playwright.chromium.launch(executable_path=shutil.which("chromium")) as browser:
                 page = browser.new_page()
@@ -748,13 +764,16 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                 page.locator("#setup-progress[hidden]").wait_for(state="attached")
                 yield page
         finally:
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            os.waitpid(pid, 0)
-            os.close(screen)
-            reader.join(2)
+            finished.set()
+            if failures:
+                print("Administrator terminal typing was retried:", ", ".join(failures), file=sys.stderr, flush=True)
+            for process in (launcher, screen):
+                if process is not None:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    process.wait(20)
             subprocess.run(["gpasswd", "-d", name, "sudo"], check=True, stdout=subprocess.DEVNULL)
             subprocess.run(["passwd", "-l", name], check=True, stdout=subprocess.DEVNULL)
 

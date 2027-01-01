@@ -12,16 +12,36 @@ const { app, dialog } = require('electron');
 const root = path.dirname(process.execPath);
 const installed = name => require(path.join(root, 'desktop', name + '.cjs'));
 const { startBackend } = installed('backend-process');
+// Report why the native picker refused. The product keeps the reason private.
+const requests = installed('session-request');
+const { importPortableZip, sessionRequest, receivePortableExport } = requests;
+let importOutcome = 'not requested';
+requests.importPortableZip = async (...args) => {
+    try {
+        const result = await importPortableZip(...args);
+        importOutcome = result.status + ' ' + (result.payload?.error ?? result.payload?.status);
+        return result;
+    } catch (error) {
+        importOutcome = error.code ?? error.message;
+        throw error;
+    }
+};
 const { createDesktopWindow, keepDesktopWindow } = installed('native-window');
-const { sessionRequest, receivePortableExport } = installed('session-request');
 const { linuxOutput, windowsOutput, windowsOutputParent } = installed('native-output');
 const distribution = process.platform === 'win32' ? process.argv[process.argv.findIndex(arg => ['shell', 'continuity'].includes(arg)) + 1] : null;
+// Electron shows a modal dialog for a load error, which would hang the job.
+process.on('uncaughtException', error => {
+    console.error(error.stack);
+    app.exit(1);
+});
 const home = fs.mkdtempSync(path.join(os.homedir(), 'hcm-transfer-'));
 function setOwner(directory) {
     if (!distribution) return;
+    // PowerShell 7 passes on module folders that Windows PowerShell cannot load.
+    const { PSModulePath, ...environment } = process.env;
     execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
         '$acl = Get-Acl -LiteralPath $env:HCM_TRANSFER_HOME; $acl.SetOwner([Security.Principal.WindowsIdentity]::GetCurrent().User); Set-Acl -LiteralPath $env:HCM_TRANSFER_HOME -AclObject $acl'],
-        { env: { ...process.env, HCM_TRANSFER_HOME: directory }, windowsHide: true });
+        { env: { ...environment, HCM_TRANSFER_HOME: directory }, windowsHide: true });
 }
 setOwner(home);
 const file = name => path.join(home, name);
@@ -35,7 +55,24 @@ app.enableSandbox();
 app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'hcm-electron-profile-')));
 app.on('window-all-closed', () => {});
 
-function launch() {
+// WSL publishes a new loopback listener to Windows after a short delay. The
+// application allows six seconds for it, as desktop/main.cjs does here.
+async function launch() {
+    const backend = await spawnBackend();
+    for (const begun = Date.now(); ;) {
+        try {
+            assert.equal((await sessionRequest(backend.current(), '/api/workflow/result')).status, 200);
+            return backend;
+        } catch (error) {
+            const elapsed = Date.now() - begun;
+            if (error.code !== 'HCM_LISTENER_UNAVAILABLE' || !distribution) throw error;
+            if (elapsed >= 6000) throw new Error('The private listener timed out after ' + elapsed + 'ms (limit 6000ms)');
+            await delay(200);
+        }
+    }
+}
+
+function spawnBackend() {
     const script = path.join(__dirname, 'installed-transfer.py');
     const options = { distribution, direct: !distribution, invalidate() {},
         version: fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim() };
@@ -80,7 +117,7 @@ async function exercise() {
         const pending = pick();
         pending.catch(() => {});
         while (!fs.existsSync(file('admitted'))) {
-            await Promise.race([delay(50), pending.then(() => assert.fail('Import ended before admission'))]);
+            await Promise.race([delay(50), pending.then(() => assert.fail('Import ended before admission: ' + importOutcome))]);
         }
         window.close();
         assert.equal(window.isVisible(), false);

@@ -106,7 +106,7 @@ def local_input(consumer, name, length, path, identity):
     return result
 
 
-def streamed_input(consumer, name, length, body, state, required_space=0):
+def streamed_input(consumer, name, length, body, state, more, required_space=0):
     size = input_length(length, consumer)
     if not isinstance(name, str) or not safe_name(name):
         raise ValueError("Choose a valid file from the native picker.")
@@ -130,7 +130,7 @@ def streamed_input(consumer, name, length, body, state, required_space=0):
             digest.update(part)
             spool.write(part)
         proof = body.read(65)
-        if not hmac.compare_digest(proof, digest.hexdigest().encode("ascii") + b"\n") or body.read(1):
+        if not hmac.compare_digest(proof, digest.hexdigest().encode("ascii") + b"\n") or more():
             raise ValueError("The transferred bytes did not match the selected file.")
         spool.flush()
         os.fsync(spool.fileno())

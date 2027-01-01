@@ -65,7 +65,7 @@ if not restart:
     state.mkdir(mode=0o700)
     with patch("os.fstatvfs", return_value=SimpleNamespace(f_bavail=1, f_frsize=4096)):
         try:
-            native_input.streamed_input("portable-zip", "test.zip", "4096", None, state, required_space=1)
+            native_input.streamed_input("portable-zip", "test.zip", "4096", None, state, None, required_space=1)
         except ValueError as error:
             assert "available space" in str(error)
         else:

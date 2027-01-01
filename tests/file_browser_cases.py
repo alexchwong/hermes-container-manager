@@ -323,7 +323,7 @@ def queue(browser, fixture, width):
         upload("after.md")
         (root / "table.csv").write_bytes(b"replacement")
         held.pop().continue_()
-        expect(panel).to_contain_text("The selected file changed")
+        expect(panel).to_contain_text("The reviewed source changed")
         assert order == ["review", "upload", "download"]
         expect(page.get_by_role("button", name="Continue remaining")).to_be_disabled()
         click("Refresh source")
@@ -500,10 +500,9 @@ def direct_upload(browser, fixture, width):
         expect(page.get_by_role("button", name="Confirm upload")).to_be_enabled()
         page.route("**/api/files/upload?*", swap, times=1)
         click("Confirm upload")
-        recheck_label = "Recheck and continue upload" if files_label == "File System" else "Review destination"
-        expect(page.get_by_role("button", name=recheck_label, exact=True)).to_be_visible()
-        click(recheck_label)
-        expect(panel).to_contain_text("Nothing was sent")
+        # The native selection is single use, so a refused commit needs a new choice.
+        expect(panel).to_contain_text("Reports/2026/later.txt · Refused")
+        expect(panel).to_contain_text("The destination changed. Review the upload again.")
         assert not list(root.rglob("later.txt"))
         click("Close")
 

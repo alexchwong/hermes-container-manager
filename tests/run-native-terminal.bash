@@ -16,4 +16,8 @@ printf '%s:%s\n' "$role_owner" "$password" | chpasswd
 apt-get update -qq
 apt-get install -y -qq sudo openssl xterm xvfb xauth xdotool gnupg
 runuser -u "$role_owner" -- mkdir -p -m 700 "$owner_home/.local/state/hermes-config-manager"
-runuser -u "$role_owner" -- env HCM_FIXTURE_PASSWORD="$password" xvfb-run -a python3 tests/native-terminal-fixture.py
+# The disposable owner cannot read the runner's private checkout.
+fixture=$(mktemp -d /var/tmp/hcm-terminal-fixture.XXXXXX)
+chmod 0755 "$fixture"
+install -m 0644 tests/native-terminal-fixture.py tests/terminal_matrix.py "$fixture/"
+runuser -u "$role_owner" -- env HCM_FIXTURE_PASSWORD="$password" xvfb-run -a python3 "$fixture/native-terminal-fixture.py"

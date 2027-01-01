@@ -60,7 +60,7 @@ stop_browser() {
 start_browser() {
     package_root=$(dirname "${1:-$fixture/candidate/hermes-config-manager}")
     : >"$fixture/launcher-output"
-    runuser -u "$owner" -- env HCM_UI="${2:-manager}" DISPLAY="${DISPLAY:-:99}" python3 "$(dirname "$0")/browser_fixture.py" "$package_root" >"$fixture/launcher-output" &
+    runuser -u "$owner" -- env HCM_UI="${2:-manager}" DISPLAY="${DISPLAY:-:99}" python3 "$fixture/browser_fixture.py" "$package_root" >"$fixture/launcher-output" &
     app_pid=$!
     attempt=0
     until grep -Em 1 '^http://127[.]0[.]0[.]1:[0-9]+/#[A-Za-z0-9_-]{43}$' "$fixture/launcher-output" >"$fixture/session"; do
@@ -131,6 +131,8 @@ PY
     fi
     PYTHONPATH=. python3 tests/image_storage.py
     mkdir -m 0755 "$fixture"
+    # The disposable owner cannot read the runner's private checkout.
+    install -m 0644 tests/browser_fixture.py "$fixture/"
     cat "$boot_id" >"$fixture/boot-id"
     systemctl is-active --quiet docker
     useradd --create-home "$owner"

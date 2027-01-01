@@ -13,6 +13,7 @@ import runpy
 import secrets
 import shutil
 import socket
+import ssl
 import stat
 import struct
 import subprocess
@@ -1510,6 +1511,17 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as error:
             self.reply(409, {"error": str(error)})
 
+    def more_input(self):
+        """Report bytes already sent past the framed body, without waiting for the peer to close."""
+        limit = self.connection.gettimeout()
+        self.connection.settimeout(0)
+        try:
+            return bool(self.rfile.peek(1))
+        except ssl.SSLWantReadError:
+            return False
+        finally:
+            self.connection.settimeout(limit)
+
     def import_native_input(self):
         def field(name, pattern):
             values = self.headers.get_all("X-HCM-Transfer-" + name, [])
@@ -1544,10 +1556,11 @@ class Handler(BaseHTTPRequestHandler):
             name = base64.b64decode(field("Name", r"[A-Za-z0-9+/=]{1,344}"), validate=True).decode("utf-8")
             state = self.server.workspace.state
             required_space = 0 if consumer == "backup-key" else (2 if consumer == "appimage" else 1) * length + 64 * 1024**2
-            item = native_input.streamed_input(consumer, name, size, self.rfile, state, required_space=required_space)
+            item = native_input.streamed_input(consumer, name, size, self.rfile, state, self.more_input,
+                                               required_space=required_space)
         else:
             request = self.json_request()
-            if set(request) != {"name", "path", "size", "identity"} or self.rfile.read(1):
+            if set(request) != {"name", "path", "size", "identity"} or self.more_input():
                 raise ValueError("The private file selection is invalid.")
             item = native_input.local_input(consumer, request["name"], request["size"],
                                             request["path"], request["identity"])

@@ -16,7 +16,9 @@ if ! command -v dockerd >/dev/null; then
     apt-get install -y -qq docker.io
 fi
 restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
-if [[ -r $restriction && $(<"$restriction") == 1 ]]; then
+# Ubuntu 26.04 already ships a Bubblewrap profile. A second one for the same
+# program would conflict and leave it without its private network.
+if [[ -r $restriction && $(<"$restriction") == 1 && ! -e /etc/apparmor.d/bwrap-userns-restrict ]]; then
     apparmor_parser --replace tests/apparmor/bwrap
 fi
 runuser -u "$owner" -- /usr/bin/bwrap --unshare-all --cap-drop ALL --ro-bind / / /usr/bin/true
