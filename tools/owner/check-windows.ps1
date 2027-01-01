@@ -2,6 +2,8 @@
 param(
     [Parameter(Mandatory, ParameterSetName='Archive')][string]$Archive,
     [Parameter(Mandatory, ParameterSetName='Source')][string]$Source,
+    [Parameter(Mandatory, ParameterSetName='Native')][string]$Native,
+    [Parameter(Mandatory, ParameterSetName='Native')][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$Sha256,
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')][string]$Distro = 'Ubuntu-24.04',
     [ValidateSet('preflight', 'ready')][string]$Phase = 'preflight',
     [ValidateRange(0, 65535)][int]$SshPort = 0,
@@ -25,6 +27,33 @@ function Test-LoopbackPort([int]$Port) {
         return $connection.Wait(3000) -and $client.Connected
     } catch { return $false }
     finally { $client.Dispose() }
+}
+
+if ($PSCmdlet.ParameterSetName -eq 'Native') {
+    if ($App -or $SshPort) { throw 'Use the native desktop owner checklist for live app and SSH observations.' }
+    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Native).Hash.ToLowerInvariant()
+    $good = $actual -eq $Sha256.ToLowerInvariant() -and [IO.Path]::GetExtension($Native) -ieq '.exe'
+    Add-Check 'Candidate EXE' 'ADP-AC6' $(if ($good) { 'PASS' } else { 'FAIL' }) "SHA-256 $actual."
+    if ($good -and $Phase -eq 'ready') {
+        $entry = Join-Path $env:LOCALAPPDATA 'Programs\Hermes Container Manager\hcm-desktop.exe'
+        $state = Join-Path $env:LOCALAPPDATA 'hermes-container-manager\package-state'
+        $paired = (Test-Path -LiteralPath $entry -PathType Leaf) -and
+                  (Test-Path -LiteralPath (Join-Path $state 'installed-pair.json') -PathType Leaf) -and
+                  !(Test-Path -LiteralPath (Join-Path $state 'package-transaction.json'))
+        Add-Check 'Windows package receipt' 'ADP-AC6' $(if ($paired) { 'PASS' } else { 'BLOCKED' }) 'Check installed HCM and the selected WSL distribution.'
+    }
+    Add-Check 'Owner observation' 'ADP-AC1–AC8' 'NOT RUN' 'Use the native desktop checklist for graphical approval, continuity and recovery.'
+    $directory = Join-Path $Output ("windows-native-" + [DateTimeOffset]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ'))
+    New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    @{schema=1; candidate=$actual; expectedSha256=$Sha256.ToLowerInvariant(); input='native'; platform='windows';
+      phase=$Phase; startedUtc=$started; finishedUtc=[DateTimeOffset]::UtcNow.ToString('o'); results=$rows} |
+        ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $directory 'results.json') -Encoding UTF8
+    $rows | ForEach-Object { "$($_.status) | $($_.criterion) | $($_.name) | $($_.evidence)" } |
+        Set-Content -LiteralPath (Join-Path $directory 'results.txt') -Encoding UTF8
+    Write-Output $directory
+    if (!$good) { exit 1 }
+    if ($rows.status -contains 'BLOCKED') { exit 2 }
+    exit 0
 }
 
 try {

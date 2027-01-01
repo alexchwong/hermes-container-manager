@@ -16,7 +16,14 @@ namespace Hcm.Packaging
         [STAThread]
         private static int Main(string[] args)
         {
-            if (args.Length > 1 || (args.Length == 1 && args[0] != "/uninstall" && args[0] != "/repair"))
+            string explicitRegistration = "";
+            Guid selection;
+            const string deploy = "/deploy=";
+            if (args.Length == 1 && args[0].StartsWith(deploy, StringComparison.Ordinal) &&
+                Guid.TryParseExact(args[0].Substring(deploy.Length), "D", out selection))
+                explicitRegistration = selection.ToString("D");
+            if (args.Length > 1 || (args.Length == 1 && args[0] != "/uninstall" && args[0] != "/repair" &&
+                explicitRegistration.Length == 0))
                 return 1;
             string operation = args.Length == 0 ? "install" : args[0] == "/repair" ? "repair" : "remove";
             string staged = null;
@@ -46,6 +53,7 @@ namespace Hcm.Packaging
                     start.EnvironmentVariables["HCM_INSTALLER_WINDOWS_SID"] = identity.User.Value;
                     start.EnvironmentVariables["HCM_INSTALLER_EXECUTABLE"] = Assembly.GetExecutingAssembly().Location;
                     start.EnvironmentVariables["HCM_INSTALLER_PACKAGE_STATE"] = state;
+                    start.EnvironmentVariables["HCM_INSTALLER_REGISTRATION"] = explicitRegistration;
                     using (Process controller = Process.Start(start))
                     {
                         if (controller == null) throw new IOException("The verified installer could not open.");

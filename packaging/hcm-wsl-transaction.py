@@ -257,6 +257,9 @@ def worker():
         if os.path.lexists(staged):
             verify_backend(staged, intended)
             shutil.rmtree(staged)
+        respond("finalized")
+        if request() != {"phase": "release"}:
+            return
         with directory_handle(guard, owner) as directory:
             if operation == "remove":
                 try:
@@ -266,6 +269,7 @@ def worker():
             os.unlink(MARKER, dir_fd=directory)
             os.fsync(directory)
         respond("complete")
+        sys.stdin.buffer.read(1)
 
 
 if __name__ == "__main__":

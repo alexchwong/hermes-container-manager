@@ -40,10 +40,21 @@ function Complete-Setup($Process, [string]$Label, [int]$Expected) {
 wsl.exe -d $distro -u root --exec sh -ec 'useradd -m -s /bin/bash hcm-launch; printf "\n[user]\ndefault=hcm-launch\n" >> /etc/wsl.conf'
 wsl.exe --terminate $distro
 if (Test-Path -LiteralPath $root) { throw 'The native Windows installer check needs a fresh user installation.' }
-$fresh = Start-Process -FilePath $Installer -PassThru
-Click-SetupButton $distro
-Click-SetupButton 'Continue'
-Complete-Setup $fresh 'Initial paired Windows installation' 0
+$registrations = @(Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss |
+    Where-Object { (Get-ItemProperty -LiteralPath $_.PSPath).DistributionName -ceq $distro })
+if ($registrations.Count -ne 1) { throw 'Expected exactly one Ubuntu registration fixture.' }
+$registration = ([guid]$registrations[0].PSChildName).ToString('D')
+$fresh = Start-Process -FilePath $Installer -ArgumentList "/deploy=$registration" -PassThru
+try {
+    Complete-Setup $fresh 'Initial paired Windows installation' 0
+} catch {
+    $result = Join-Path $state 'last-deployment-check.json'
+    if (Test-Path -LiteralPath $result) {
+        $evidence = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json
+        if ($evidence.phase -cmatch '^[a-z-]{1,32}$') { Write-Output "Windows installer stopped at $($evidence.phase)." }
+    }
+    throw
+}
 if (Test-Path -LiteralPath (Join-Path $state 'package-transaction.json')) { throw 'The Windows transaction marker remained after a verified installation.' }
 $receipt = Get-Content -LiteralPath (Join-Path $state 'installed-pair.json') -Raw | ConvertFrom-Json
 if ($receipt.affected.Count -ne 1 -or $receipt.affected[0].name -cne $distro) { throw 'The receipt did not identify the reviewed Ubuntu registration.' }

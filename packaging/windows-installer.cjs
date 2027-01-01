@@ -28,6 +28,9 @@ const powershell = path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.ex
 const installedFile = path.join(state, 'installed-pair.json');
 const markerFile = path.join(state, 'package-transaction.json');
 const maintenanceExe = path.join(state, 'hermes-container-manager-setup.exe');
+const explicit = process.env.HCM_INSTALLER_REGISTRATION || '';
+const outcomeFile = path.join(state, 'last-deployment-check.json');
+let checkpoint = 'installer-start';
 
 async function regular(file) {
     const info = await fs.lstat(file);
@@ -223,6 +226,7 @@ async function updateMaintenance(prior, pending) {
 }
 
 async function install() {
+    checkpoint = 'verify-candidate';
     const packaged = await readRecord(path.join(stage, 'pair.json'), true);
     const prior = await readRecord(installedFile);
     const pending = await readRecord(markerFile);
@@ -235,17 +239,22 @@ async function install() {
     if (pending && (pending.host !== packaged.host || pending.linux?.manifest !== packaged.linux.manifest)) throw new Error(REPAIR);
 
     const registrations = await discoverRegistrations(sid);
+    checkpoint = 'select-registration';
     let chosen;
     const affected = pending?.affected ?? prior?.affected ?? [];
     const existing = installationTargets(registrations, sid, affected, 'remove');
-    if (operation !== 'remove' && !existing.present.length) {
+    if (explicit) {
+        if (operation !== 'install') throw new Error(REPAIR);
+        chosen = registrations.find(entry => entry.id === explicit && eligibleRegistration(entry));
+        if (!chosen) throw new Error(REPAIR);
+    } else if (operation !== 'remove' && !existing.present.length) {
         chosen = await choose(registrations, existing.absent.length
             ? 'The previous registration is absent. Choose an explicit replacement, or cancel to keep the installation unchanged.'
             : 'Managed data and existing registrations stay in their own Ubuntu distributions.');
         if (!chosen) return;
     }
     const selected = installationTargets(registrations, sid, affected, operation, chosen);
-    const confirmed = await dialog.showMessageBox({
+    const confirmed = explicit ? { response: 0 } : await dialog.showMessageBox({
         title: TITLE, type: 'question',
         message: operation === 'remove' ? 'Remove the HCM desktop application?' : 'Deploy the verified Windows and Linux pair?',
         detail: operation === 'remove'
@@ -256,6 +265,7 @@ async function install() {
         buttons: [operation === 'remove' ? 'Remove HCM' : 'Continue', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true,
     });
     if (confirmed.response !== 0) return;
+    checkpoint = 'preflight';
     const current = await discoverRegistrations(sid);
     if (JSON.stringify(current) !== JSON.stringify(registrations)) throw new Error(REPAIR);
 
@@ -300,9 +310,12 @@ async function install() {
         }
     });
     try {
+        checkpoint = 'open-transaction';
         await writeRecord(markerFile, marker);
         for (const lease of leases) if ((await lease.send({phase: 'arm'})).status !== 'armed') throw new Error(REPAIR);
+        checkpoint = 'deploy-backend';
         for (const lease of leases) if ((await lease.send({phase: 'apply', size: archive?.length, sha256: packaged.archive}, archive)).status !== 'applied') throw new Error(REPAIR);
+        checkpoint = 'deploy-host';
         if (!(await exists(previous)) && await exists(root) && !hostApplied) await fs.rename(root, previous);
         if (operation !== 'remove') {
             await fs.mkdir(path.dirname(root), { recursive: true });
@@ -311,7 +324,8 @@ async function install() {
         }
         marker.phase = 'applied';
         await writeRecord(markerFile, marker);
-        for (const lease of leases) if ((await lease.send({phase: 'finish'})).status !== 'complete') throw new Error(REPAIR);
+        checkpoint = 'finalize';
+        for (const lease of leases) if ((await lease.send({phase: 'finish'})).status !== 'finalized') throw new Error(REPAIR);
         if (await exists(previous)) {
             await verifyTree(previous, marker.previousHost);
             await fs.rm(previous, { recursive: true });
@@ -324,14 +338,26 @@ async function install() {
             await shortcuts(operation, chosen ?? selected.present[0]);
             await writeRecord(installedFile, { sid, host: packaged.host, linux: packaged.linux, maintenance, affected: marker.affected });
         }
+        for (const lease of leases) if ((await lease.send({phase: 'release'})).status !== 'complete') throw new Error(REPAIR);
         await fs.unlink(markerFile);
+        checkpoint = 'complete';
     } finally {
         await Promise.allSettled(leases.map(lease => lease.close()));
     }
 }
 
-app.whenReady().then(install).then(() => app.exit(0)).catch(error => {
-    dialog.showErrorBox(TITLE, error?.message?.includes('verified') || error?.message?.startsWith('Install a supported') ?
-        error.message : REPAIR);
-    app.exit(1);
+app.whenReady().then(async () => {
+    try {
+        await install();
+        if (explicit) await writeRecord(outcomeFile, {status: 'complete', phase: checkpoint});
+        app.exit(0);
+    } catch (error) {
+        if (explicit) {
+            await writeRecord(outcomeFile, {status: 'refused', phase: checkpoint}).catch(() => {});
+        } else {
+            dialog.showErrorBox(TITLE, error?.message?.includes('verified') || error?.message?.startsWith('Install a supported') ?
+                error.message : REPAIR);
+        }
+        app.exit(1);
+    }
 });

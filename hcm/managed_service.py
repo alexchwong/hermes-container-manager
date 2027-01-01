@@ -6,6 +6,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 import fcntl
 from getpass import getpass, GetPassWarning
 import hashlib
+from http.client import HTTPSConnection, HTTPException
 import ipaddress
 from pathlib import Path, PureWindowsPath
 import json
@@ -3033,6 +3034,55 @@ def replace_private(path, data, mode, owner=None):
                 os.fsync(parent)
         finally:
             staged.unlink(missing_ok=True)
+
+
+def cache_managed_tools_evidence():
+    """Preserve the official checksum evidence for offline WSL recovery."""
+    if "wsl2" not in os.uname().release.lower():
+        return
+    evidence = Path(__file__).resolve().parent.parent / "packaging/managed-tools-sha256.json"
+    try:
+        owner = int(os.environ.get("SUDO_UID", "0"))
+        with descriptor(evidence, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW) as file:
+            info = os.fstat(file)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, owner) or info.st_mode & 0o022
+                    or info.st_nlink != 1 or not 0 < info.st_size <= 262144):
+                return
+            raw = os.read(file, info.st_size + 1)
+        manifest = json.loads(raw)
+        version = manifest.get("version")
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+            return
+        tag = "v" + version
+        project = "alexchwong/hermes-container-manager"
+        name = "managed-tools-sha256.json"
+        url = f"https://github.com/{project}/releases/download/{tag}/{name}"
+        connection = HTTPSConnection("api.github.com", timeout=5)
+        try:
+            connection.request("GET", f"/repos/{project}/releases/tags/{tag}", headers={"User-Agent": "Hermes-Container-Manager"})
+            with connection.getresponse() as response:
+                metadata = response.read(262145)
+                if response.status != 200 or len(metadata) > 262144:
+                    return
+                release = json.loads(metadata)
+        finally:
+            connection.close()
+        assets = [asset for asset in release.get("assets", []) if asset.get("name") == name]
+        if (release.get("tag_name") != tag or release.get("draft") is not False or release.get("prerelease") is not False
+                or len(assets) != 1 or len(raw) != info.st_size or assets[0].get("browser_download_url") != url
+                or assets[0].get("state") != "uploaded" or assets[0].get("size") != len(raw)
+                or assets[0].get("digest") != "sha256:" + hashlib.sha256(raw).hexdigest()):
+            return
+        directory = Path("/var/lib/hcm-package")
+        directory.mkdir(mode=0o755, exist_ok=True)
+        with descriptor(directory, DIRECTORY) as parent:
+            info = os.fstat(parent)
+            if info.st_uid or info.st_mode & 0o022:
+                return
+            target = directory / f"managed-tools-{tag}.json"
+            replace_private(target, raw, 0o644)
+    except (OSError, TypeError, ValueError, AttributeError, HTTPException):
+        return
 
 
 PORTABLE_OPERATION = "portable-restore"
@@ -7936,6 +7986,8 @@ def main():
             serve()
         else:
             parser.error("Supply a private owner state directory only for installation.")
+        if args.operation in {"install", "install-after-purge", "reinstall", "update", "repair-service", "recover-update"}:
+            cache_managed_tools_evidence()
     except ModelTokenRefused:
         print(protected_engine.FAILURES["model-token"], file=sys.stderr)
         raise SystemExit(TOKEN_REFUSED_EXIT) from None

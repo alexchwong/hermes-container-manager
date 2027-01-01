@@ -189,18 +189,52 @@ def examine(args, add):
         add("Small-model probe", "AC3.1", "NOT RUN", f"Opt in with --model-id after loading {MODEL} or providing the actual ID.")
 
 
+def examine_native(args, add):
+    status, version = command("dpkg-deb", "--field", str(args.native), "Version")
+    identified = (status == 0 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:~dev)?", version))
+    with args.native.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    good = identified and digest == args.sha256
+    add("Candidate DEB", "ADP-AC6", "PASS" if good else "FAIL",
+        f"SHA-256 {digest}. Package version {version if identified else 'unavailable'}.")
+    if not good or args.phase == "preflight":
+        return
+    installed, result = command("dpkg-query", "-W", "-f", "${db:Status-Status} ${Version}", "hermes-container-manager")
+    add("Installed package", "ADP-AC6", "PASS" if installed == 0 and result == f"installed {version}" else "BLOCKED",
+        "Check that dpkg identifies the installed candidate.")
+    guard = Path("/var/lib/hcm-package")
+    lock = guard / "package.lock"
+    try:
+        info = lock.lstat()
+        valid = stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1 and not info.st_mode & 0o022
+        try:
+            (guard / "package-transaction.json").lstat()
+            valid = False
+        except FileNotFoundError:
+            pass
+    except OSError:
+        valid = False
+    add("Stable package guard", "ADP-AC2", "PASS" if valid else "BLOCKED",
+        "Check package ownership and use the documented repair if a transaction is pending.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=("native", "wsl"), required=True)
     package = parser.add_mutually_exclusive_group(required=True)
     package.add_argument("--archive", type=Path)
     package.add_argument("--source", type=Path, help="Verify and check a pinned source checkout.")
+    package.add_argument("--native", type=Path, help="Verify the native Ubuntu DEB and report installed evidence.")
+    parser.add_argument("--sha256", type=lambda value: value.lower(), help="Expected SHA-256 of the native candidate.")
     parser.add_argument("--phase", choices=("preflight", "ready"), default="preflight")
     parser.add_argument("--app", action="store_true", help="Prompt for the running app's URL without recording its token.")
     parser.add_argument("--ssh-port", type=int, choices=range(1024, 65536), metavar="PORT")
     parser.add_argument("--model-id", help="Opt in to a generation probe on a running loopback model.")
     parser.add_argument("--output", type=Path, default=Path("report/owner"))
     args = parser.parse_args()
+    if args.native and (args.platform != "native" or args.app or args.ssh_port or args.model_id or
+                        not re.fullmatch(r"[a-f0-9]{64}", args.sha256 or "")):
+        parser.error("Native DEB checks require --platform native and the exact --sha256 of the candidate.")
     args.output.mkdir(parents=True, exist_ok=True)
     started = now()
     entries = []
@@ -209,22 +243,25 @@ def main():
         entries.append({"name": name, "criterion": criterion, "status": status, "evidence": evidence})
 
     try:
-        examine(args, add)
+        (examine_native if args.native else examine)(args, add)
     except KeyboardInterrupt:
         add("Check interrupted", "Runner", "BLOCKED", "Interrupted by the operator.")
     except (OSError, ValueError) as error:
         add("Check stopped", "Runner", "BLOCKED", f"{type(error).__name__}. Verify input paths and guest tools.")
     finally:
-        for criterion, instruction in MANUAL.items():
+        manual = ({"ADP-AC1–AC8": "Use the native desktop owner checklist for graphical approval, continuity and recovery."}
+                  if args.native else MANUAL)
+        for criterion, instruction in manual.items():
             add("Owner observation", criterion, "NOT RUN", instruction)
-        report = {"schema": 1, "candidate": REVISION, "expectedSha256": DIGEST if args.archive else None,
-                  "input": "archive" if args.archive else "source", "platform": args.platform,
+        candidate = args.sha256 if args.native else REVISION
+        report = {"schema": 1, "candidate": candidate, "expectedSha256": args.sha256 if args.native else DIGEST if args.archive else None,
+                  "input": "native" if args.native else "archive" if args.archive else "source", "platform": args.platform,
                   "phase": args.phase, "kernel": platform.release(), "startedUtc": started, "finishedUtc": now(),
                   "results": entries}
         directory = args.output / f"{args.platform}-{args.phase}-{datetime.now(timezone.utc):%Y%m%dT%H%M%S%fZ}"
         directory.mkdir(mode=0o700)
         for filename, text in (("results.json", json.dumps(report, indent=2)),
-                               ("results.txt", "\n".join([f"Candidate {REVISION}", f"Started {started}",
+                               ("results.txt", "\n".join([f"Candidate {candidate}", f"Started {started}",
                                 *[f"{row['status']} | {row['criterion']} | {row['name']} | {row['evidence']}" for row in entries]]))):
             path = directory / filename
             with path.open("x", encoding="utf-8") as stream:

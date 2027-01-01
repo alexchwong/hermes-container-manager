@@ -8,7 +8,7 @@ import unittest
 from contextlib import nullcontext
 from unittest.mock import patch
 
-from hcm.desktop_client import desktop_lock, locked_packages, menu_entry
+from hcm.desktop_client import desktop_lock, locked_packages, menu_entry, register_managed_entries
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,3 +62,17 @@ class ManagedToolsTest(unittest.TestCase):
         (tools / "checksums.json").unlink()
         with self.assertRaises(ValueError):
             self.bootstrap["verified_tree"](tools, self.owner)
+
+    def test_managed_entries_preserve_an_unrelated_target_with_a_copied_marker(self):
+        tools = self.publish(self.source, self.home, self.owner, nullcontext, self.activate)
+        directory = self.home / ".local/share/applications"
+        directory.mkdir()
+        foreign = directory / "hcm-hermes-cloud.desktop"
+        original = menu_entry(self.home / "unrelated-desktop", "cloud")
+        foreign.write_text(original)
+        legacy = directory / "hcm-hermes-local.desktop"
+        legacy.write_text(menu_entry(self.home / ".local/share/hermes-config-manager/hermes-config-manager", "local"))
+        with patch.dict(os.environ, {"XDG_DATA_HOME": ""}):
+            register_managed_entries(self.home, tools)
+        self.assertEqual(foreign.read_text(), original)
+        self.assertIn('hcm-desktop-role" local', legacy.read_text())

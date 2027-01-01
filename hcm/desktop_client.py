@@ -90,16 +90,40 @@ def owned_entry(entry):
     return b""
 
 
+def verified_role_entry(entry, home, role):
+    content = owned_entry(entry)
+    if not content:
+        return content
+    launchers = (
+        (home / ".local/share/hermes-config-manager/hermes-config-manager", None),
+        (home / ".local/state/hcm-package/hcm-desktop-role", home),
+        (Path("/var/lib/hcm-package/hcm-desktop-role"), home),
+    )
+    candidates = {line.encode("utf-8") for launcher, tools in launchers
+                  for line in menu_entry(launcher, role, tools=tools).splitlines() if line.startswith("Exec=")}
+    actual = [line for line in content.splitlines() if line.startswith(b"Exec=")]
+    return content if len(actual) == 1 and actual[0] in candidates else b""
+
+
 def register_entries(home, launcher, entries, *, tools=None):
     if any(char in str(launcher) for char in "\n\r\t"):
         return
     folder = applications_folder(home)
     for name, role in entries.items():
         try:
+            if tools:
+                ancestor = folder
+                while not os.path.lexists(ancestor):
+                    ancestor = ancestor.parent
+                info = ancestor.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022 or
+                        ancestor.resolve(strict=True) != ancestor):
+                    continue
             folder.mkdir(mode=0o755, parents=True, exist_ok=True)
             entry = folder / name
             content = menu_entry(launcher, role, tools=tools).encode("utf-8")
-            if owned_entry(entry) in (b"", content):
+            existing = verified_role_entry(entry, home, role) if tools else owned_entry(entry)
+            if existing in (b"", content):
                 continue
             with tempfile.NamedTemporaryFile(dir=folder, prefix=".hcm-", delete=False) as staged:
                 staged.write(content)
@@ -128,10 +152,13 @@ def register_managed_entries(home, tools):
 
 
 def remove_desktop_entries():
-    folder = applications_folder(Path.home())
-    for name in ROLE_ENTRIES:
+    home = Path.home()
+    folder = applications_folder(home)
+    package = Path(__file__).resolve().parent.parent
+    native = ((package / "managed-tools").is_dir() or package.parent == home / ".local/share/hermes-managed-tools/releases")
+    for name, role in ROLE_ENTRIES.items():
         entry = folder / name
-        if owned_entry(entry):
+        if (verified_role_entry(entry, home, role) if native else owned_entry(entry)):
             entry.unlink(missing_ok=True)
 
 
