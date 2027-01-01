@@ -228,7 +228,7 @@ else:
     # dashboard must remain closed during the independent publication checks.
     fixture_dir = Path("/var/tmp/hcm-installed-browser")
     with subprocess.Popen(["runuser", "-u", owner.pw_name, "--", "env", "HCM_UI=manager", "DISPLAY=:99",
-                           str(candidate_source() / "hermes-config-manager"), "--no-open"],
+                           "/usr/bin/python3", str(Path(__file__).with_name("browser_fixture.py")), str(candidate_source())],
                           stdout=subprocess.PIPE, text=True) as launcher:
         try:
             address = next(line.strip() for line in launcher.stdout if line.startswith("http://127.0.0.1:"))

@@ -1,6 +1,8 @@
 """Disposable browser contracts for the three-tab entry. No privileged execution."""
 
 from contextlib import ExitStack
+from browser_fixture import goto_browser
+
 import os
 import json
 import time
@@ -173,7 +175,7 @@ class Screen:
 
     def open(self):
         self.page.goto("about:blank")
-        self.page.goto("http://" + self.app.authority + "/#" + self.app.token)
+        goto_browser(self.page, "http://" + self.app.authority + "/#" + self.app.token)
         self.page.wait_for_timeout(220)
         assert not self.errors, self.errors
 

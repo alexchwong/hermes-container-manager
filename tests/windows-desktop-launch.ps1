@@ -109,7 +109,10 @@ public static class HcmWindowProbe {
     }
 }
 '@
-$start = Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$id" -PassThru
+$trace = Join-Path $env:RUNNER_TEMP 'hcm-startup-checkpoints.txt'
+$env:HCM_STARTUP_DIAGNOSTICS = '1'
+$start = Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$id" -RedirectStandardError $trace -PassThru
+Remove-Item Env:HCM_STARTUP_DIAGNOSTICS
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $window = $null
 $observed = @()
@@ -123,6 +126,7 @@ try {
         Start-Sleep -Milliseconds 250
     }
     if (!$window) {
+        Get-Content $trace | Where-Object { $_ -cmatch '^HCM startup: [a-zA-Z ]{1,48}$' } | Write-Output
         $lockState = (wsl.exe -d $distro --exec sh -c 'p="$HOME/.local/state/hermes-config-manager/session.lock"; if [ ! -f "$p" ]; then echo absent; elif flock -n "$p" true; then echo released; else echo held; fi').Trim()
         throw "Native paired launcher did not display HCM (limit 30s, elapsed $($watch.Elapsed.TotalSeconds)s, windows $($observed -join ','), backend lock $lockState)."
     }

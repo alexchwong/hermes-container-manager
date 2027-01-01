@@ -70,7 +70,7 @@ def run(source, expected):
             for entry in package.infolist():
                 successor.writestr(entry, b"0.1.2" if entry.filename == "VERSION" else package.read(entry))
         env = dict(os.environ, PYTHONPATH=str(transport) + ":" + str(app), PYTHONDONTWRITEBYTECODE="1")
-        process = subprocess.Popen([app / "hermes-config-manager", "--no-open"], env=env,
+        process = subprocess.Popen([sys.executable, Path(__file__).with_name("browser_fixture.py"), app], env=env,
                                    stdout=subprocess.PIPE, bufsize=0)
         try:
             first = session(process)

@@ -2,6 +2,8 @@
 
 Every scenario uses synthetic data, real Docker volumes and the packaged entry point.
 """
+from browser_fixture import goto_browser
+
 import argparse
 from contextlib import contextmanager
 import io
@@ -701,9 +703,9 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         def launch():
             pid, screen = pty.fork()
             if not pid:
-                launcher = str(self.package / "hermes-config-manager")
                 os.execvp("runuser", ["runuser", "-u", name, "--", "env", "HCM_UI=manager",
-                                     "DISPLAY=" + os.environ.get("DISPLAY", ":99"), launcher, "--no-open"])
+                                     "DISPLAY=" + os.environ.get("DISPLAY", ":99"), "/usr/bin/python3",
+                                     str(Path(__file__).with_name("browser_fixture.py")), str(self.package)])
             return pid, screen
 
         pid, screen = launch()
@@ -742,7 +744,7 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                 page.set_default_timeout(60000)
                 page.route("**/api/versions/check", lambda route: route.abort())
                 with page.expect_response("**/api/overview"):
-                    page.goto(address[0])
+                    goto_browser(page, address[0])
                 page.locator("#setup-progress[hidden]").wait_for(state="attached")
                 yield page
         finally:

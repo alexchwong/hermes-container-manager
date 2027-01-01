@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+from pathlib import Path
 import subprocess
 import time
 from urllib.parse import urlsplit
@@ -28,7 +29,7 @@ def main():
         return result.stdout.strip() if result.returncode == 0 else None
 
     print("Authenticated X display geometry:", wait_until(ready, 10), flush=True)
-    with subprocess.Popen(["./hermes-config-manager", "--no-open"], stdout=subprocess.PIPE, text=True) as app:
+    with subprocess.Popen(["python3", str(Path(__file__).with_name("browser_fixture.py")), "."], stdout=subprocess.PIPE, text=True) as app:
         try:
             url = urlsplit(app.stdout.readline().strip())
             assert url.hostname == "127.0.0.1" and url.fragment

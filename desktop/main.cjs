@@ -13,17 +13,23 @@ const { discoverRegistrations, eligibleRegistration, findRegistration, shortcutR
 
 const execFileAsync = promisify(execFile);
 const TITLE = 'Hermes Container Manager';
+function startupCheckpoint(stage) {
+    if (process.env.HCM_STARTUP_DIAGNOSTICS === '1') {
+        process.stderr.write('HCM startup: ' + stage + '\n');
+    }
+}
 const LINUX_ROOT = '/usr/lib/hermes-container-manager';
 const PYTHON_ENTRY = 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module("hcm.desktop_session",run_name="__main__")';
 const WSL_ENTRY = [
-    'from pathlib import Path', 'import os,stat,sys',
+    'from pathlib import Path', 'import base64,os,stat,sys',
     'home=Path.home()',
     'guard=home/".local/state/hcm-package/hcm-package-guard"',
     'info=guard.lstat()',
     'if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:',
     '    sys.exit("Repair the private HCM package in this Ubuntu distribution.")',
     'backend=home/".local/share/hermes-container-manager/backend"',
-    'os.execv(guard,[str(guard),"--private","--","/usr/bin/python3","-I","-c",sys.argv[1],str(backend)])',
+    'entry=base64.b64decode(sys.argv[1]).decode("ascii")',
+    'os.execv(guard,[str(guard),"--private","--","/usr/bin/python3","-I","-c",entry,str(backend)])',
 ].join('\n');
 
 app.enableSandbox();
@@ -224,10 +230,13 @@ function startup() {
             await verifySelection(selection);
             command = selection.executable;
             args = ['--distribution', selection.chosen.name, '--exec',
-                '/usr/bin/python3', '-I', '-c', WSL_ENTRY, PYTHON_ENTRY];
+                '/usr/bin/python3', '-I', '-c', 'import base64,sys;exec(base64.b64decode(sys.argv.pop(1)))',
+                Buffer.from(WSL_ENTRY, 'ascii').toString('base64'),
+                Buffer.from(PYTHON_ENTRY, 'ascii').toString('base64')];
         } else {
             throw new Error('Install HCM on a supported Ubuntu desktop or Windows with WSL2.');
         }
+        startupCheckpoint('opening private backend');
         backend = await startBackend(command, args, {
             distribution: selection ? selection.chosen.name : null,
             direct: false,
@@ -242,6 +251,7 @@ function startup() {
         if (!backend.current()) {
             throw new Error('The private HCM backend closed during startup. Reopen HCM before continuing.');
         }
+        startupCheckpoint('private backend ready');
         if (selection) await refreshWindows(selection, true);
         if (reuseWindow) {
             window.webContents.reload();
@@ -255,6 +265,7 @@ function startup() {
         }
         if (selection) await saveWindowsDistribution(selection);
         activeSelection = selection;
+        startupCheckpoint('manager window ready');
         window.on('query-session-end', () => { ending = true; });
         keepDesktopWindow(window, () => ending);
     }
@@ -288,7 +299,9 @@ function startup() {
         }
     }
 
+    startupCheckpoint('waiting for Electron');
     app.whenReady().then(async () => {
+        startupCheckpoint('Electron ready');
         const submenu = [
             { label: 'Reconnect backend', click: () => void reconnect() },
             { label: 'Quit', accelerator: 'CommandOrControl+Q', click: () => void quit() },
@@ -296,6 +309,7 @@ function startup() {
         let selection;
         if (process.platform === 'win32') {
             submenu.unshift({ label: 'Switch Ubuntu…', click: () => void quit([]) });
+            startupCheckpoint('selecting WSL registration');
             selection = await chooseWindowsDistribution({ args: process.argv.slice(app.isPackaged ? 1 : 2) });
             if (!selection) {
                 app.exit(0);

@@ -1,4 +1,6 @@
 """Exercise the packaged launcher against an installed protected service."""
+from browser_fixture import goto_browser
+
 import argparse
 import http.client
 import json
@@ -52,7 +54,7 @@ def check_unavailable(address, status=503):
 
 
 def exercise_compatibility(page, address, *, older_service):
-    page.goto(address)
+    goto_browser(page, address)
     page.get_by_role("button", name="File System", exact=True).click()
     for label, store in (("Local Safe", "safe"),):
         page.get_by_role("button", name=label, exact=True).click()
@@ -88,7 +90,7 @@ def exercise(page, address, stored_name=None):
         "The reviewed packaged Agent did not expose its version."
     )
 
-    page.goto(address)
+    goto_browser(page, address)
     page.get_by_role("button", name="File System", exact=True).click()
     upload = page.locator('input[name="hcmFile"]')
     download = page.get_by_role("button", name=f"Download {name}", exact=True)
@@ -234,7 +236,7 @@ def exercise(page, address, stored_name=None):
 
 def move_selection(page, address):
     """QT3. One shift selection, one confirmation, all subsequent batches driven by HCM."""
-    page.goto(address)
+    goto_browser(page, address)
     button = lambda name: page.get_by_role("button", name=name, exact=True)
     item = lambda name: page.get_by_role("treeitem", name=name, exact=True)
     button("File System").click()
@@ -290,7 +292,7 @@ if __name__ == "__main__":
                     exposed = "listening on the network on Ubuntu"
                     for attempt in range(2):
                         page.goto("about:blank")
-                        page.goto(address)
+                        goto_browser(page, address)
                         stop = page.get_by_role("button", name="Stop Cloud Hermes", exact=True)
                         expect(stop).to_be_enabled(timeout=20000)
                         page.evaluate("window.dispatchEvent(new Event('focus'))")
@@ -310,7 +312,7 @@ if __name__ == "__main__":
                 if args.fresh_review:
                     page.route("**/api/versions/check", lambda route: route.abort())
                     page.route("**/api/workflow/apply", lambda route: route.abort())
-                    page.goto(address)
+                    goto_browser(page, address)
                     endpoint = address.split("/#")[0] + "/api/"
                     headers = {"X-HCM-Token": urlsplit(address).fragment}
                     startup = page.request.get(endpoint + "overview", headers=headers).json()
@@ -336,7 +338,7 @@ if __name__ == "__main__":
                 if args.resume:
                     # Startup release reads share the POST lock. This exercise uses the installed planner.
                     page.route("**/api/versions/check", lambda route: route.abort())
-                    page.goto(address)
+                    goto_browser(page, address)
                     expect(page.locator('script[src="/manager.js"]'), "Interrupted setup uses the default interface").to_have_count(1)
                     status = page.request.get(address.split("/#")[0] + "/api/overview",
                                               headers={"X-HCM-Token": urlsplit(address).fragment}).json()

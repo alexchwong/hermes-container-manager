@@ -175,18 +175,8 @@
   let detailCache = {},
     result = null,
     instance = 0;
-  const tabKey = "hcm-session";
-  let token = location.hash.slice(1);
-  try {
-    if (token) sessionStorage.setItem(tabKey, token);
-    else token = sessionStorage.getItem(tabKey) || "";
-  } catch {
-    /* Private browser storage may be unavailable. */
-  }
-  history.replaceState(null, "", location.pathname);
-
   async function api(path, body) {
-    const headers = { "X-HCM-Token": token };
+    const headers = {};
     const request = { headers };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -2753,7 +2743,7 @@
 
   async function fileApi(action, store, path, options = {}) {
     const target = new URLSearchParams({ store, path });
-    const headers = { "X-HCM-Token": token };
+    const headers = {};
     if (options.approval) headers["X-HCM-Upload-Approval"] = options.approval;
     let response, body;
     try {

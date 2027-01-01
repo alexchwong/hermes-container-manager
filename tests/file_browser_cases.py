@@ -1,6 +1,8 @@
 """File System scenarios for the main-page Chromium suite."""
 from contextlib import closing
 from pathlib import Path
+from browser_fixture import goto_browser
+
 import os
 from unittest.mock import patch
 import re
@@ -47,7 +49,7 @@ def exercise(browser, fixture, width):
 
     page.on("request", lambda request: requests.append(request.url))
     prepare(page)
-    page.goto("http://" + fixture.server.authority + "/#" + fixture.server.token)
+    goto_browser(page, "http://" + fixture.server.authority + "/#" + fixture.server.token)
     try:
         fixture.broker.preflight = delay_library
         opened = len(requests)
@@ -207,7 +209,7 @@ def queue(browser, fixture, width):
         address = "http://" + fixture.server.authority + "/#" + fixture.server.token
         for tab in (page, other):
             prepare(tab)
-            tab.goto(address)
+            goto_browser(tab, address)
             tab.get_by_role("button", name=files_label, exact=True).click()
             tab.get_by_role("button", name="Local Safe", exact=True).click()
             tab.get_by_role("treeitem", name="table.csv").click()
@@ -347,7 +349,7 @@ def stale_upload(browser, fixture, width):
     (root / "duplicate.txt").write_bytes(b"existing")
     page = browser.new_page(viewport={"width": width, "height": 840})
     prepare(page)
-    page.goto("http://" + fixture.server.authority + "/#" + fixture.server.token)
+    goto_browser(page, "http://" + fixture.server.authority + "/#" + fixture.server.token)
     button = lambda name: page.get_by_role("button", name=name, exact=True)
     button("File System").click()
     button("Local Safe").click()
@@ -408,7 +410,7 @@ def direct_upload(browser, fixture, width):
         page.on("request", lambda request: sent.append(request.url.split("/api/files/")[1].split("?")[0])
                 if "/api/files/" in request.url and request.method == "POST" else None)
         prepare(page)
-        page.goto("http://" + fixture.server.authority + "/#" + fixture.server.token)
+        goto_browser(page, "http://" + fixture.server.authority + "/#" + fixture.server.token)
         page.get_by_role("button", name=files_label, exact=True).click()
         page.get_by_role("button", name=label, exact=True).click()
         panel = page.locator(".hc-file-operation")
@@ -566,7 +568,7 @@ def queued_download(browser, fixture, width):
         held = []
         page.route("**/api/files/move?*", lambda route: held.append(route))
         prepare(page)
-        page.goto("http://" + fixture.server.authority + "/#" + fixture.server.token)
+        goto_browser(page, "http://" + fixture.server.authority + "/#" + fixture.server.token)
         button(files_label).click()
         button("Local Safe").click()
         for name in ("Checks.pdf", "Agents.pdf"):
@@ -629,7 +631,7 @@ def interrupted_move(browser, fixture, width):
     with browser.new_page(viewport={"width": width, "height": 840}) as page:
         page.set_default_timeout(6000)
         prepare(page)
-        page.goto("http://" + fixture.server.authority + "/#" + fixture.server.token)
+        goto_browser(page, "http://" + fixture.server.authority + "/#" + fixture.server.token)
         button = lambda name: page.get_by_role("button", name=name, exact=True)
         item = lambda name: page.get_by_role("treeitem", name=name, exact=True)
         button(files_label).click()
@@ -681,7 +683,7 @@ def selection_actions(browser, fixture, width):
     with closing(browser.new_page(viewport={"width": width, "height": 760})) as page:
         page.set_default_timeout(8000)
         prepare(page)
-        page.goto("http://" + fixture.server.authority + "/#" + fixture.server.token)
+        goto_browser(page, "http://" + fixture.server.authority + "/#" + fixture.server.token)
         button = lambda name: page.get_by_role("button", name=name, exact=True)
         item = lambda name: page.get_by_role("treeitem", name=name, exact=True)
         panel = page.locator(".hc-file-operation")
@@ -740,7 +742,7 @@ def folder_lifecycle(browser, fixture, width):
         page = browser.new_page(viewport={"width": width, "height": 760}, accept_downloads=True)
         page.set_default_timeout(6000)
         prepare(page)
-        page.goto("http://" + fixture.server.authority + "/#" + fixture.server.token)
+        goto_browser(page, "http://" + fixture.server.authority + "/#" + fixture.server.token)
         button = lambda name: page.get_by_role("button", name=name, exact=True)
         button(files_label).click()
         for status in ("active", "retained", "review", "unassigned"):

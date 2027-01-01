@@ -14,7 +14,7 @@ ROUTE = "/api/legacy-gateway-migrate"
 
 
 def main():
-    with subprocess.Popen(["./hermes-config-manager", "--no-open"], stdout=subprocess.PIPE, text=True) as app:
+    with subprocess.Popen(["python3", str(Path(__file__).with_name("browser_fixture.py")), "."], stdout=subprocess.PIPE, text=True) as app:
         try:
             url = urlsplit(app.stdout.readline().strip())
             assert url.hostname == "127.0.0.1" and url.fragment

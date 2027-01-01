@@ -1,16 +1,14 @@
-"""Local browser entry point and confirmed workspace operations."""
+"""Protected workspace operations and Linux command-line diagnostics."""
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 import errno
 import hmac
 import json
-import fcntl
 import os
 from pathlib import Path
 import re
 import secrets
 import shutil
-import signal
 import socket
 import struct
 import subprocess
@@ -1773,103 +1771,6 @@ def platform(require_display=True):
     return "WSL2 Ubuntu" if "wsl2" in kernel else "Native Ubuntu"
 
 
-APPLICATION_ENTRY = "hermes-config-manager.desktop"
-
-
-def register_menu(home, label):
-    """Only the standard native installation owns the manager menu entry."""
-    from hcm.application_update import target
-    from hcm.desktop_client import register_entries
-    if label == "Native Ubuntu":
-        try:
-            register_entries(home, target(home) / "hermes-config-manager", {APPLICATION_ENTRY: None})
-        except (OSError, ValueError):
-            return
-
-
-SESSION_SOCKET = "session.sock"
-SESSION_URL = re.compile(r"http://127\.0\.0\.1:[0-9]{1,5}/#[A-Za-z0-9_-]{43}")
-
-
-@contextmanager
-def session_address(state):
-    """Reach the private state directory by descriptor. Socket paths have a short length limit."""
-    folder = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        yield f"/proc/self/fd/{folder}/{SESSION_SOCKET}"
-    finally:
-        os.close(folder)
-
-
-@contextmanager
-def session_handoff(state, url):
-    """Give the live URL to the same user for as long as this process runs. Never store it."""
-    (state / SESSION_SOCKET).unlink(missing_ok=True)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-        with session_address(state) as address:
-            listener.bind(address)
-        os.chmod(state / SESSION_SOCKET, 0o600)
-        listener.listen(4)
-
-        def answer():
-            while True:
-                try:
-                    client, _ = listener.accept()
-                except OSError:
-                    return
-                with client:
-                    try:
-                        if managed_files.peer(client) == os.getuid():
-                            client.settimeout(2)
-                            client.sendall(url.encode("ascii"))
-                    except OSError:
-                        continue
-
-        threading.Thread(target=answer, daemon=True).start()
-        try:
-            yield
-        finally:
-            (state / SESSION_SOCKET).unlink(missing_ok=True)
-
-
-def live_session(state):
-    """Ask the process holding the session lock for its URL."""
-    for _ in range(20):
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client, session_address(state) as address:
-                client.settimeout(2)
-                client.connect(address)
-                if managed_files.peer(client) != os.getuid():
-                    break
-                url = b""
-                while block := client.recv(256):
-                    url += block
-                    if len(url) > 256:
-                        break
-                url = url.decode("ascii")
-                if SESSION_URL.fullmatch(url):
-                    return url
-        except (OSError, UnicodeError):
-            pass
-        # The other process may still be starting.
-        time.sleep(0.1)
-    raise ValueError("Hermes Container Manager is already running but its session did not answer. "
-                     "Close its terminal window, then open it again from the menu.")
-
-
-def open_browser(url, label):
-    wsl = "WSL2" in label
-    opener = shutil.which("powershell.exe" if wsl else "xdg-open")
-    if not opener:
-        print("No browser opener was found. Open the private address above in your browser.", flush=True)
-        return
-    args = ["-NoProfile", "-Command", f"Start-Process '{url}'"] if wsl else [url]
-    try:
-        subprocess.Popen([opener, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except OSError:
-        print("The browser could not be opened. Open the private address above in your browser.", flush=True)
-
-
 def stop_with_window(server):
     """On parent EOF, stop admission and let already-started native work settle."""
     def wait():
@@ -1898,8 +1799,6 @@ def stop_with_window(server):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--windows-session", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--no-open", action="store_true", help="Print the URL without opening the browser.")
     parser.add_argument("--report", action="store_true", help="Write a sanitized diagnostic report under report/.")
     parser.add_argument("--desktop", choices=("cloud", "local"), help="Launch the selected contained Hermes Desktop client.")
     parser.add_argument("--desktop-app", type=Path, help="Local copy of the official Hermes Agent Desktop AppImage.")
@@ -1907,14 +1806,12 @@ def main():
     parser.add_argument("--desktop-switch-reference", help="Confirmed reference for stopping the active role.")
     args = parser.parse_args()
     try:
-        label = platform(require_display=not (args.report or args.no_open))
-        if args.windows_session and "WSL2" not in label:
-            raise ValueError("Use the Windows Start menu entry for the configured WSL2 distribution.")
+        if not (args.report or args.desktop):
+            raise ValueError("Open HCM from the installed desktop application menu.")
+        platform(require_display=bool(args.desktop))
         home = Path.home()
         state = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "hermes-config-manager"
         private_directory(state)
-        if not (args.report or args.desktop or args.windows_session or args.no_open):
-            register_menu(home, label)
         if args.desktop:
             if args.report:
                 raise ValueError("Choose Desktop or the diagnostic report.")
@@ -1929,57 +1826,11 @@ def main():
             write_record(target, diagnostic_report(state, label))
             print(target)
             return 0
-        desktop = args.desktop_app
-        with (state / "session.lock").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                url = live_session(state)
-                print(url, flush=True)
-                if not (args.no_open or args.windows_session):
-                    open_browser(url, label)
-                return 0
-            return serve(home, state, label, args.no_open, desktop, windows=args.windows_session)
     except KeyboardInterrupt:
         return 0
     except (OSError, ValueError, KeyError) as error:
         print(error, file=sys.stderr)
         return 1
-
-
-def serve(home, state, label, no_open, desktop=None, *, windows=False):
-    def end(*_):
-        raise KeyboardInterrupt
-
-    # Closing the owning terminal ends the server and its private address.
-    for name in (signal.SIGHUP, signal.SIGTERM):
-        signal.signal(name, end)
-    with LocalServer(home, state, label, desktop) as server:
-        from hcm.application_update import resume_upgrade
-        try:
-            if resume_upgrade(home, state, server.app_version):
-                server.workflow = review_workflow(server, "upgrade")
-        except (ValueError, OSError, RuntimeError, HTTPException, KeyError):
-            server.workflow = {"stage": "inspect", "reason": "Inspect HCM and rescan after the package update."}
-        url = f"http://{server.authority}/#{server.token}"
-        with session_handoff(state, url):
-            print(url, flush=True)
-            if windows:
-                stop_with_window(server)
-            else:
-                print("Keep this window open. Closing it ends the session.", flush=True)
-                if not no_open:
-                    open_browser(url, label)
-            server.serve_forever()
-        if server.relaunch:
-            from hcm.application_update import target
-            launcher = str(target(home) / "hermes-config-manager")
-            try:
-                os.execv(launcher, [launcher, *sys.argv[1:]])
-            except OSError:
-                (state / "upgrade-rescan.json").unlink(missing_ok=True)
-                raise ValueError("HCM changed but relaunch failed. Inspect the standard installation and restart it.") from None
-    return 0
 
 
 if __name__ == "__main__":

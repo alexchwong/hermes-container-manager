@@ -36,15 +36,16 @@ class ArchiveTest(unittest.TestCase):
 from pathlib import Path
 import sys
 from unittest.mock import patch
+import runpy
 sys.path.insert(0, str(Path.cwd()))
 from hcm import server
 
 state = Path("state")
 state.mkdir(mode=0o700)
 with patch.object(server.LocalServer, "serve_forever") as loop:
-    assert server.serve(Path.cwd(), state.resolve(), "Ubuntu", True) == 0
+    assert runpy.run_path(sys.argv[1])["serve"](Path.cwd(), state.resolve(), "Ubuntu") is False
     loop.assert_called_once_with()
-"""], cwd=directory, check=True, stdout=subprocess.DEVNULL, timeout=15)
+""", str(pathlib.Path(__file__).with_name("browser_fixture.py"))], cwd=directory, check=True, stdout=subprocess.DEVNULL, timeout=15)
 
     def test_packaged_session_assets(self):
         script = pathlib.Path(__file__).resolve().parents[1] / "tools/build-zip.py"
@@ -56,11 +57,12 @@ with patch.object(server.LocalServer, "serve_forever") as loop:
                                      "spec_" in n or n.endswith(".pdf") for n in archive.namelist()))
                 archive.extractall(directory)
             subprocess.run([sys.executable, "-I", "-c", """
-import os, sys, threading, urllib.request, urllib.error
+import os, runpy, sys, threading, urllib.request, urllib.error
 from pathlib import Path
 sys.path.insert(0, str(Path.cwd()))
 from hcm import server
 assert Path(server.__file__).resolve().parent == Path.cwd() / "hcm"
+fixture = runpy.run_path(sys.argv[1])
 state = Path.cwd() / "state"
 state.mkdir(mode=0o700)
 for old_asset in ("index.html", "app.js", "style.css", "assignments.js"):
@@ -73,9 +75,9 @@ for selector in (None, "preserved"):
         threading.Thread(target=app.serve_forever, daemon=True).start()
         base = "http://" + app.authority
         url = base + "/#" + app.token
-        with server.session_handoff(state, url):
+        with fixture["session_handoff"](state, url):
             os.environ["HCM_UI"] = "manager" if selector else "preserved"
-            assert server.live_session(state) == url
+            assert fixture["live_session"](state) == url
             files = {name: name for name in ("manager.js", "manager.css", "manager_base.css", "manager_assignments.js")}
             files[""] = "manager.html"
             for name, expected in files.items():
@@ -92,4 +94,4 @@ for selector in (None, "preserved"):
                 except urllib.error.HTTPError as error:
                     assert error.code == (404 if origin == base else 403)
         app.shutdown()
-"""], cwd=directory, check=True, timeout=20)
+""", str(pathlib.Path(__file__).with_name("browser_fixture.py"))], cwd=directory, check=True, timeout=20)

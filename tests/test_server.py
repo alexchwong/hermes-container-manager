@@ -780,15 +780,15 @@ class LocalSessionTest(unittest.TestCase):
             popup.assert_called_once()
 
     def test_second_launch_reuses_the_live_session_and_stores_no_address(self):
-        from hcm import server
+        import browser_fixture
         state, url = self.server.workspace.state, "http://127.0.0.1:1234/#" + "a" * 43
-        with server.session_handoff(state, url):
-            self.assertEqual(server.live_session(state), url)
-            self.assertEqual((state / server.SESSION_SOCKET).stat().st_mode & 0o777, 0o600)
+        with browser_fixture.session_handoff(state, url):
+            self.assertEqual(browser_fixture.live_session(state), url)
+            self.assertEqual((state / browser_fixture.SESSION_SOCKET).stat().st_mode & 0o777, 0o600)
             self.assertFalse([path for path in state.iterdir() if path.is_file() and url[-43:] in path.read_text(errors="replace")])
-        self.assertFalse((state / server.SESSION_SOCKET).exists())
-        with patch("hcm.server.time.sleep"), self.assertRaisesRegex(ValueError, "did not answer"):
-            server.live_session(state)
+        self.assertFalse((state / browser_fixture.SESSION_SOCKET).exists())
+        with patch("browser_fixture.time.sleep"), self.assertRaisesRegex(ValueError, "did not answer"):
+            browser_fixture.live_session(state)
 
     def test_second_launcher_exits_and_closing_the_owner_ends_the_session(self):
         import signal
@@ -801,7 +801,7 @@ class LocalSessionTest(unittest.TestCase):
         env.pop("XDG_STATE_HOME", None)
 
         def launch():
-            process = subprocess.Popen([sys.executable, "-m", "hcm.server", "--no-open"], cwd=root, env=env,
+            process = subprocess.Popen([sys.executable, root / "tests/browser_fixture.py", root], cwd=root, env=env,
                                        stdout=subprocess.PIPE, text=True)
             self.addCleanup(process.stdout.close)
             self.addCleanup(process.kill)
@@ -830,26 +830,14 @@ class LocalSessionTest(unittest.TestCase):
         fresh.send_signal(signal.SIGHUP)
         fresh.wait(timeout=10)
 
-    def test_menu_entry_belongs_to_the_standard_installation_only(self):
+    def test_native_only_cli_refuses_browser_startup(self):
         from hcm import server
-        package = self.home / ".local/share/hermes-config-manager"
-        entry = self.home / ".local/share/applications" / server.APPLICATION_ENTRY
-        with patch.dict("os.environ"):
-            os.environ.pop("XDG_DATA_HOME", None)
-            server.register_menu(self.home, "Native Ubuntu")
-            self.assertFalse(entry.exists())
-            with patch("hcm.application_update.target", return_value=package):
-                server.register_menu(self.home, "WSL2 Ubuntu")
-                self.assertFalse(entry.exists())
-                server.register_menu(self.home, "Native Ubuntu")
-                self.assertEqual(list(entry.parent.glob("hcm-hermes-*.desktop")), [])
-                content = entry.read_text()
-                self.assertIn("Terminal=true\n", content)
-                self.assertIn(f'Exec="{package}/hermes-config-manager"\n', content)
-                self.assertNotIn("http", content)
-                entry.write_text("[Desktop Entry]\nName=Someone else\n")
-                server.register_menu(self.home, "Native Ubuntu")
-                self.assertEqual(entry.read_text(), "[Desktop Entry]\nName=Someone else\n")
+
+        with patch("sys.argv", ["hermes-config-manager"]):
+            self.assertEqual(server.main(), 1)
+        with patch("sys.argv", ["hermes-config-manager", "--no-open"]), self.assertRaises(SystemExit) as error:
+            server.main()
+        self.assertEqual(error.exception.code, 2)
 
     def test_docker_group_membership_changes_are_not_offered(self):
         for kind in ("group", "remove-group"):

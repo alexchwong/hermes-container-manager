@@ -35,10 +35,22 @@ namespace Hcm.Packaging
                         UseShellExecute = false,
                         CreateNoWindow = true,
                     };
+                    bool diagnostics = Environment.GetEnvironmentVariable("HCM_STARTUP_DIAGNOSTICS") == "1";
+                    start.RedirectStandardError = diagnostics;
                     using (Process host = Process.Start(start))
                     {
                         if (host == null)
                             throw new IOException("The native HCM host did not start.");
+                        if (diagnostics)
+                        {
+                            host.ErrorDataReceived += (_, eventArgs) => {
+                                const string checkpoint = "HCM startup: ";
+                                if (eventArgs.Data != null && eventArgs.Data.StartsWith(checkpoint, StringComparison.Ordinal) &&
+                                    System.Text.RegularExpressions.Regex.IsMatch(eventArgs.Data.Substring(checkpoint.Length), @"\A[a-zA-Z ]{1,48}\z"))
+                                    Console.Error.WriteLine(eventArgs.Data);
+                            };
+                            host.BeginErrorReadLine();
+                        }
                         host.WaitForExit();
                         return host.ExitCode;
                     }
