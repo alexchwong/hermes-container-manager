@@ -1,0 +1,15 @@
+#!/bin/sh
+# Keep-data removal uses the same stable guarded terminal entry on both hosts.
+set -eu
+[ "$#" -eq 0 ] || { echo 'Run hermes-managed-remove without arguments.' >&2; exit 2; }
+case "$(/usr/bin/uname -r)" in
+    *[Ww][Ss][Ll]2*) root=$HOME/.local/state/hcm-package; set -- --private ;;
+    *) root=/var/lib/hcm-package; set -- ;;
+esac
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -d "$here/../managed-tools" ] && [ -f "$here/hcm-managed-tools" ]; then
+    bootstrap=$here/hcm-managed-tools
+else
+    bootstrap=$root/hcm-managed-tools
+fi
+exec "$root/hcm-package-guard" "$@" -- /usr/bin/python3 -I "$bootstrap" remove

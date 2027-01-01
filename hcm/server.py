@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import secrets
 import shutil
 import socket
@@ -158,6 +159,44 @@ def lifecycle_command(server, state, code, terminal):
         source = str(Path(__file__).resolve().parent.parent)
         runner = [*guard, sys.executable, "-I", "-c", entry, source, str(state), code]
     return [terminal, "-T", "Hermes Container Manager", "-e", *runner]
+
+
+def adopt_managed_tools(server):
+    """Publish before changing owner launch entries. The native backend owns the session lock."""
+    from hcm.desktop_client import locked_packages, register_managed_entries
+
+    package = Path(__file__).resolve().parent.parent
+    entry = package / "packaging/hcm-managed-tools"
+    if server.desktop_tls is None or not entry.is_file() or not (package / "managed-tools").is_dir():
+        return
+    home, state = server.workspace.home, server.workspace.state
+    backend = runpy.run_path(str(entry))
+    target = home / ".local/bin/hermes-managed-remove"
+    source = package / "packaging/hcm-managed-remove"
+    contents = source.read_bytes()
+
+    def activate(tools):
+        with backend["directory"](target.parent.parent, os.getuid()) as parent:
+            try:
+                os.mkdir(target.parent.name, mode=0o755, dir_fd=parent)
+            except FileExistsError:
+                pass
+        with backend["directory"](target.parent, os.getuid()) as directory:
+            try:
+                descriptor = os.open(target.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o700, dir_fd=directory)
+            except FileExistsError:
+                with backend["read_member"](target.parent, target.name, os.getuid()) as existing:
+                    if existing.read(len(contents) + 1) != contents:
+                        raise ValueError("A different command owns ~/.local/bin/hermes-managed-remove. Preserve it and use the verified extracted command.")
+            else:
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(contents)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.fsync(directory)
+        register_managed_entries(home, tools)
+
+    backend["publish"](package / "managed-tools", home, os.getuid(), lambda: locked_packages(state), activate)
 
 
 def sudo_terminal(*, fixed=False):
@@ -420,7 +459,7 @@ def workflow_plan(server, operation, nonce):
         if decision["mode"] == "clean":
             steps.append(managed_plan(state, nonce, "inspect-recovery"))
             return result
-    else:
+    elif server.desktop_tls is None:
         package = application_update.release()
         parts["hcm"].update(available=package["version"], eligible=offers_hcm(server.app_version, package["version"]))
         if parts["hcm"]["eligible"]:
@@ -516,11 +555,10 @@ def dispatch_native_terminal(server, reservation, record, plan, terminal, rechec
                 current_identity, current_record = read_privilege_review(record)
                 if not os.path.samestat(identity, current_identity) or saved != current_record:
                     raise ValueError("The terminal review changed. Rescan and review the operation again.")
-                if selected or exported:
+                if plan.get("nativeBackup") or selected or exported:
                     listener = transfer.enter_context(native_input.transfer_listener(code))
-                if selected:
-                    source = transfer.enter_context(selected.open())
-                    key_stream = transfer.enter_context(selected_key.open()) if selected_key else None
+                source = transfer.enter_context(selected.open()) if selected else None
+                key_stream = transfer.enter_context(selected_key.open()) if selected_key else None
                 with server.native_admission:
                     if server.native_stopping or not server.terminal_attention.begin(request):
                         raise ValueError("The terminal reservation ended. Review the operation again.")
@@ -528,12 +566,16 @@ def dispatch_native_terminal(server, reservation, record, plan, terminal, rechec
                     server.open_recovery_details(record, code if inspect else None)
                     job.process = subprocess.Popen(lifecycle_command(server, server.workspace.state, code, terminal))
             try:
-                if selected:
+                if plan.get("nativeBackup") or selected:
                     native_input.send_input(listener, source, key_stream, selected_key.proof if selected_key else None)
                 if exported:
                     native_input.send_output(listener, exported.file)
             finally:
                 job.process.wait()
+            if plan.get("operation") in {"install", "update", "reinstall", "repair-service", "recover-update"}:
+                result, _ = read_private_record(record, 512 * 1024)
+                if result.get("status") == "verified":
+                    adopt_managed_tools(server)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         if job.process is None:
             server.open_recovery_details(None)
@@ -574,6 +616,8 @@ def execute_workflow(server, plan, record):
             pending = {"status": "pending", "operation": plan["operation"], "completed": done, "current": name}
             write_record(record, {**pending, "message": "Checking installation requirements…"})
             if kind == "hcm":
+                if server.desktop_tls is not None:
+                    raise ValueError("HCM package maintenance uses the platform installer.")
                 server.restart_required = True
                 committed = application_update.install(server.workspace.home, step, record)
                 server.restart_required = committed
@@ -707,7 +751,7 @@ class LocalServer(ThreadingHTTPServer):
             self.native_input_timers.pop(reference).cancel()
         for family in ("desktop", "managed"):
             saved = self.plans.get(family)
-            if saved and reference in (saved[1].get("source"), saved[1].get("outputReference")):
+            if saved and reference in (saved[1].get("source"), saved[1].get("outputReference"), saved[0]):
                 del self.plans[family]
                 for identifier, (_, item) in list(self.native_inputs.items()):
                     if item.consumer == "backup-key" and item.review == saved[0]:
@@ -1330,7 +1374,7 @@ class Handler(BaseHTTPRequestHandler):
             review_code = field("Review", "[a-f0-9]{64}")
             approved = self.server.plans.get("managed")
             if (not approved or approved[0] != review_code or approved[1].get("operation") != operation or
-                    not approved[1].get("nativeSource") or time.monotonic() >= self.server.managed_deadline):
+                    not approved[1].get("nativeBackup") or time.monotonic() >= self.server.managed_deadline):
                 raise ValueError("Review the portable ZIP before selecting its backup key.")
             selected_review = approved[1]["backupReview"]["summary"]["keyId"]
         self.server.native_input_references.add(reference)
@@ -1425,6 +1469,91 @@ class Handler(BaseHTTPRequestHandler):
         self.server.record_native_export(transfer, status)
         self.reply(200, {"status": "recorded"})
 
+    def check_version(self, request):
+        app = request.get("app") if self.path == "/api/versions/check" else None
+        if "WSL2" in self.server.platform and app not in ("hcm", "managed-agent", "desktop-linux", "desktop-windows"):
+            raise ValueError("Available on native Ubuntu only. Use the Windows companion for Windows changes.")
+        if app == "hcm":
+            from hcm import application_update
+            if set(request) != {"app"}:
+                raise ValueError("Choose Check HCM release without extra fields.")
+            if self.server.desktop_tls is not None:
+                try:
+                    _, tag = application_update.stable_release_metadata()
+                except (OSError, ValueError, HTTPException, KeyError, TypeError):
+                    self.reply(200, {"latest": None, "status": "Unavailable", "url": None})
+                else:
+                    latest = tag[1:]
+                    available = offers_hcm(self.server.app_version, latest)
+                    self.reply(200, {"latest": latest, "status": "Newer version available" if available else "Up to date",
+                                     "url": f"https://github.com/{application_update.PROJECT}/releases/tag/{tag}"})
+                return
+            try:
+                package = application_update.release()
+            except (OSError, ValueError, HTTPException, KeyError, TypeError):
+                self.reply(200, {"latest": None, "status": "Unavailable", "url": None})
+            else:
+                available = offers_hcm(self.server.app_version, package["version"])
+                self.reply(200, {"latest": package["version"], "url": package["url"],
+                                 "reference": code_for(package),
+                                 "status": "Update available" if available else "No update available"})
+        elif app == "desktop-linux":
+            if set(request) != {"app"}:
+                raise ValueError("Choose the current Linux Desktop architecture.")
+            try:
+                package = versions.linux_desktop_release()
+            except (OSError, ValueError, HTTPException):
+                self.reply(200, {"latest": None, "status": "Official Linux release metadata unavailable."})
+            else:
+                from hcm.desktop_client import installed_package_evidence
+
+                current = installed_package_evidence(self.server.workspace.state)["version"]
+                self.reply(200, {"latest": package["version"], "architecture": package["architecture"],
+                                 "reference": code_for(package),
+                                 "url": package["url"], "comparison": versions.comparison("hermes", current, package["version"]),
+                                 "status": "Official Linux package identified. Verify package bytes before installation."})
+        elif app == "desktop-windows":
+            if set(request) != {"app"} or "WSL2" not in self.server.platform:
+                raise ValueError("Check Windows Desktop from its managed WSL2 distribution.")
+            from hcm.windows_desktop import windows_desktop_package
+
+            arch = {"x86_64": "x64", "aarch64": "arm64"}.get(os.uname().machine)
+            try:
+                release, _ = versions.official_hermes_release()
+                package = windows_desktop_package(release, arch, versions.fetch) if release else None
+            except (OSError, ValueError, HTTPException, KeyError, TypeError):
+                package = None
+            self.reply(200, {"latest": package["version"] if package else None, "architecture": arch,
+                             "status": "Official Windows package identified." if package else "Official Windows release metadata unavailable."})
+        elif app == "managed-agent":
+            from hcm import agent_release
+
+            if set(request) != {"app"}:
+                raise ValueError("Review the current managed runtime before checking available releases.")
+            with self.server.file_client.request("GET", "/status?store=library&path=", self.server.token) as response:
+                installed = json.load(response) if response.status == 200 else {}
+            try:
+                candidate = agent_release.discover()
+            except ValueError:
+                candidate = None
+            latest = candidate["version"] if candidate else None
+            switch = installed.get("agentSwitch") or {}
+            comparable = versions.comparison("hermes", switch.get("version"), latest)
+            eligible = ("agent-switch-v1" in installed.get("capabilities", ()) and not installed.get("incident")
+                        and comparable == "Newer version available")
+            self.reply(200, {"installed": installed.get("agentVersion"), "image": installed.get("image"),
+                             "latest": latest, "candidate": candidate,
+                             **({"upgradeReference": switch["reference"]} if eligible and switch.get("reference") else {}),
+                             "status": versions.comparison("hermes", installed.get("agentVersion"), latest)
+                             if candidate else agent_release.UNAVAILABLE})
+        elif self.path == "/api/versions/check":
+            app = request.get("app")
+            release = versions.check(app, request.get("installed"))
+            self.reply(200, release)
+        else:
+            raise ValueError("Source management has retired. Rescan Local providers instead.")
+
+
     def do_POST(self):
         if not self.allowed(api=True):
             self.reply(403, {"error": "Request refused. Reopen HCM from its installed desktop entry."})
@@ -1440,6 +1569,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/api/files/"):
             self.file_browser()
+            return
+        if self.path == "/api/versions/check" and self.server.desktop_tls is not None:
+            try:
+                self.check_version(self.json_request())
+            except (OSError, ValueError, HTTPException):
+                self.reply(409, {"error": "Release metadata is unavailable. Check again in System status."})
             return
         # A response can reach a client just before the previous handler
         # releases this lock. Give that handler time to finish its cleanup.
@@ -1598,6 +1733,8 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                 self.reply(202, {"status": "launching"})
             elif self.path in ("/api/hcm-update/plan", "/api/hcm-update/apply"):
+                if self.server.desktop_tls is not None:
+                    raise ValueError("Use the platform installer for HCM package maintenance.")
                 from hcm import application_update
 
                 state, home = self.server.workspace.state, self.server.workspace.home
@@ -1839,77 +1976,7 @@ class Handler(BaseHTTPRequestHandler):
                     del self.server.plans["prerequisite"]
                 self.reply(410, {"error": "HCM does not change Docker group membership. Existing access is preserved."})
             elif self.path in ("/api/versions/check", "/api/models/detect"):
-                app = request.get("app") if self.path == "/api/versions/check" else None
-                if "WSL2" in self.server.platform and app not in ("hcm", "managed-agent", "desktop-linux", "desktop-windows"):
-                    raise ValueError("Available on native Ubuntu only. Use the Windows companion for Windows changes.")
-                if app == "hcm":
-                    from hcm import application_update
-                    if set(request) != {"app"}:
-                        raise ValueError("Choose Check HCM release without extra fields.")
-                    try:
-                        package = application_update.release()
-                    except (OSError, ValueError, HTTPException, KeyError, TypeError):
-                        self.reply(200, {"latest": None, "status": "Unavailable", "url": None})
-                    else:
-                        available = offers_hcm(self.server.app_version, package["version"])
-                        self.reply(200, {"latest": package["version"], "url": package["url"],
-                                         "reference": code_for(package),
-                                         "status": "Update available" if available else "No update available"})
-                elif app == "desktop-linux":
-                    if set(request) != {"app"}:
-                        raise ValueError("Choose the current Linux Desktop architecture.")
-                    try:
-                        package = versions.linux_desktop_release()
-                    except (OSError, ValueError, HTTPException):
-                        self.reply(200, {"latest": None, "status": "Official Linux release metadata unavailable."})
-                    else:
-                        from hcm.desktop_client import installed_package_evidence
-
-                        current = installed_package_evidence(self.server.workspace.state)["version"]
-                        self.reply(200, {"latest": package["version"], "architecture": package["architecture"],
-                                         "reference": code_for(package),
-                                         "url": package["url"], "comparison": versions.comparison("hermes", current, package["version"]),
-                                         "status": "Official Linux package identified. Verify package bytes before installation."})
-                elif app == "desktop-windows":
-                    if set(request) != {"app"} or "WSL2" not in self.server.platform:
-                        raise ValueError("Check Windows Desktop from its managed WSL2 distribution.")
-                    from hcm.windows_desktop import windows_desktop_package
-
-                    arch = {"x86_64": "x64", "aarch64": "arm64"}.get(os.uname().machine)
-                    try:
-                        release, _ = versions.official_hermes_release()
-                        package = windows_desktop_package(release, arch, versions.fetch) if release else None
-                    except (OSError, ValueError, HTTPException, KeyError, TypeError):
-                        package = None
-                    self.reply(200, {"latest": package["version"] if package else None, "architecture": arch,
-                                     "status": "Official Windows package identified." if package else "Official Windows release metadata unavailable."})
-                elif app == "managed-agent":
-                    from hcm import agent_release
-
-                    if set(request) != {"app"}:
-                        raise ValueError("Review the current managed runtime before checking available releases.")
-                    with self.server.file_client.request("GET", "/status?store=library&path=", self.server.token) as response:
-                        installed = json.load(response) if response.status == 200 else {}
-                    try:
-                        candidate = agent_release.discover()
-                    except ValueError:
-                        candidate = None
-                    latest = candidate["version"] if candidate else None
-                    switch = installed.get("agentSwitch") or {}
-                    comparable = versions.comparison("hermes", switch.get("version"), latest)
-                    eligible = ("agent-switch-v1" in installed.get("capabilities", ()) and not installed.get("incident")
-                                and comparable == "Newer version available")
-                    self.reply(200, {"installed": installed.get("agentVersion"), "image": installed.get("image"),
-                                     "latest": latest, "candidate": candidate,
-                                     **({"upgradeReference": switch["reference"]} if eligible and switch.get("reference") else {}),
-                                     "status": versions.comparison("hermes", installed.get("agentVersion"), latest)
-                                     if candidate else agent_release.UNAVAILABLE})
-                elif self.path == "/api/versions/check":
-                    app = request.get("app")
-                    release = versions.check(app, request.get("installed"))
-                    self.reply(200, release)
-                else:
-                    raise ValueError("Source management has retired. Rescan Local providers instead.")
+                self.check_version(request)
             elif self.path.startswith(("/api/workspace/", "/api/agents/")):
                 slot = self.path.split("/")[3] if self.path.startswith("/api/agents/") else "workspace"
                 if slot in ("access", "folders", "credentials", "delete", "modify", "dispatch", "workspace"):
@@ -2047,6 +2114,9 @@ class Handler(BaseHTTPRequestHandler):
                         selected = None
                         if self.server.desktop_tls is not None and source:
                             selected = self.server.reviewed_native_input(source, operation, "portable-zip")
+                            if (self.server.desktop_tls is not None and operation in {"portable-inspect", "portable-restore"}
+                                    and not source and not request.get("backup")):
+                                raise ValueError("Choose the original portable ZIP with the native file picker.")
                         with ExitStack() as inputs:
                             stream = inputs.enter_context(selected.open()) if selected else None
                             plan = managed_plan(self.server.workspace.state, nonce, operation,
@@ -2056,7 +2126,8 @@ class Handler(BaseHTTPRequestHandler):
                                                 model_vendor=vendor, mode=request.get("removalMode"), choice=request.get("choice"),
                                                 assignments=request.get("assignments"), agent=request.get("agent"), source=source,
                                                 destination_reference=request.get("destinationReference"), selected_source=stream,
-                                                output_reference=output_reference)
+                                                output_reference=output_reference,
+                                                native_backup=self.server.desktop_tls is not None and operation in {"portable-inspect", "portable-restore"})
                 elif kind == "docker":
                     plan = {**docker_plan(), "nonce": nonce}
                 else:
@@ -2071,7 +2142,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.plans[kind] = (code, plan)
                 self.server.managed_deadline = review_deadline(plan)
                 self.reply(200, {"code": code, **plan, **(
-                    {"nativeKeyRequired": not self.server.has_default_backup_key(plan)} if plan.get("nativeSource") else {})})
+                    {"nativeKeyRequired": not self.server.has_default_backup_key(plan)} if plan.get("nativeBackup") else {})})
             elif self.path in ("/api/managed/apply", "/api/docker/apply", "/api/prerequisite/apply"):
                 kind = self.path.split("/")[2]
                 approved = self.server.plans.get(kind)
@@ -2099,6 +2170,7 @@ class Handler(BaseHTTPRequestHandler):
                     selected = self.server.reviewed_native_input(plan["source"], plan["operation"], "portable-zip")
                     if selected.review != code:
                         raise ValueError("Choose and review the exact portable ZIP again.")
+                if plan.get("nativeBackup"):
                     for reference, (_, item) in self.server.native_inputs.items():
                         if item.consumer == "backup-key" and item.review == code and item.expires > time.monotonic():
                             selected_key_reference, selected_key = reference, item
@@ -2109,14 +2181,14 @@ class Handler(BaseHTTPRequestHandler):
                 def recheck():
                     if plan.get("setup"):
                         return setup_plan(self.server, plan["nonce"], setup_decision(self.server, inventory.managed_installation()))
+                    if selected_key:
+                        if selected_key.expires <= time.monotonic():
+                            raise ValueError("The backup key selection expired. Choose it again.")
+                        with selected_key.open() as key_file:
+                            native_input.reviewed_key(key_file, plan["backupReview"]["summary"]["keyId"], selected_key.proof)
                     if selected:
                         if selected.expires <= time.monotonic():
                             raise ValueError("The portable ZIP review expired. Choose the backup again.")
-                        if selected_key:
-                            if selected_key.expires <= time.monotonic():
-                                raise ValueError("The backup key selection expired. Choose it again.")
-                            with selected_key.open() as key_file:
-                                native_input.reviewed_key(key_file, plan["backupReview"]["summary"]["keyId"], selected_key.proof)
                         with selected.open() as stream:
                             return current_plan(self.server.workspace.state, plan, stream)
                     return current_plan(self.server.workspace.state, plan)

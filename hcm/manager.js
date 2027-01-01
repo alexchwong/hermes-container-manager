@@ -378,6 +378,7 @@
     clearTimeout(review.timer);
     if (review.selectedInput) void nativeSession?.discardPathInput(review.selectedInput);
     if (review.selectedOutput) void nativeSession?.discardBackupOutput(review.selectedOutput);
+    if (review.plan?.nativeBackup) void nativeSession?.discardBackupReview(review.plan.code);
     review.dialog.close();
     review.dialog.remove();
     if (review.focusKey)
@@ -861,8 +862,9 @@
       return;
     }
     requireMatch(same(before, identity()) && (!current || current()));
-    if (nativeSession && plan.nativeKeyRequired && spec.selectedInput) {
+    if (nativeSession && plan.nativeKeyRequired) {
       const key = await nativeSession.pickBackupKey(body.operation, plan.code);
+      if (key.status !== "selected") await nativeSession.discardBackupReview(plan.code);
       if (key.status === "cancelled") return;
       if (key.status !== "selected") throw Error(key.message || "Choose the original private backup key.");
       requireMatch(same(before, identity()) && (!current || current()));
@@ -920,6 +922,8 @@
       } catch (error) {
         if (error.beforeLaunch) throw error;
         lost(entry);
+      } finally {
+        if (plan.nativeBackup) await nativeSession?.discardBackupReview(plan.code);
       }
       return;
     }
@@ -1965,7 +1969,7 @@
   }
   const newer = "Newer version available";
   const offer = () => releases["desktop-linux"];
-  const hcmUpdate = () => releases.hcm?.status === "Update available" && !!releases.hcm.latest;
+  const hcmUpdate = () => !nativeSession && releases.hcm?.status === "Update available" && !!releases.hcm.latest;
   const official = () =>
     offer()?.latest &&
     offer().status === "Official Linux package identified. Verify package bytes before installation.";

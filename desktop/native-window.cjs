@@ -22,11 +22,28 @@ const STORE_UPLOAD = 'hcm:upload-store-file';
 const STORE_DISCARD = 'hcm:discard-store-files';
 const INPUT_PICK = 'hcm:pick-path-input';
 const INPUT_DISCARD = 'hcm:discard-path-input';
+const BACKUP_REVIEW_DISCARD = 'hcm:discard-backup-review';
 const OUTPUT_PICK = 'hcm:pick-backup-output';
 const OUTPUT_DISCARD = 'hcm:discard-backup-output';
 const DESKTOP_OPERATIONS = ['install', 'update', 'repair', 'recover'];
 const ZIP_OPERATIONS = ['portable-inspect', 'portable-restore'];
 const ZIP_EXPORTS = ['portable-export', 'portable-create-export'];
+const MANAGED_FIELDS = new Map([
+    ['install', []], ['install-after-purge', []], ['inspect-cloud', []], ['inspect-storage', []], ['inspect-recovery', []],
+    ...['update', 'repair-service', 'recover-transaction', 'helper-pair', 'helper-unpair', 'portable-create',
+        'delete-backups', 'delete-retained', 'delete-all', 'agent-rollback', 'agent-recover'].map(operation =>
+        [operation, ['reference']]),
+    ...['cloud-provider', 'cloud-provider-online', 'cloud-settings-recover', 'cloud-approve-servers',
+        'cloud-withdraw-servers', 'recover-writer', 'recheck'].map(operation => [operation, ['reference', 'environment']]),
+    ...['assign-servers', 'system-startup', 'windows-startup'].map(operation => [operation, ['reference', 'assignments']]),
+    ...['remove-managed', 'resume-removal'].map(operation => [operation, ['reference', 'removalMode']]),
+    ...['reinstall', 'recover-update', 'portable-recover'].map(operation => [operation, ['reference', 'choice']]),
+    ['cloud-select-default', ['reference', 'environment', 'profile']],
+    ['delete-backup', ['reference', 'backup']], ['agent-upgrade', ['reference', 'agent']],
+    ['remove-profile', ['reference', 'environment', 'profile']],
+    ['credentials', ['reference', 'environment', 'profile', 'keys']],
+    ['dispatch', ['reference', 'environment', 'profiles']],
+]);
 const ASSETS = new Map([
     ['/', ['manager.html', 'text/html; charset=utf-8']],
     ['/manager.js', ['manager.js', 'text/javascript; charset=utf-8']],
@@ -40,33 +57,55 @@ const STATUS_ROUTES = new Set([
     'models/result', 'service/result', 'maintenance/result', 'desktop/result',
     'files/status?store=library&path=', 'files/status?store=safe&path=',
     'managed/result', 'managed/desktop/cloud',
-    'managed/desktop/local', 'prerequisite/result', 'docker/result',
+    'managed/desktop/local', 'agents/dispatch', 'agents/privacy', 'prerequisite/result', 'docker/result',
 ]);
 const APPROVAL_ROUTES = new Set(['workflow/apply', 'workflow/cancel', 'docker/apply', 'prerequisite/apply', 'desktop/apply', 'managed/apply']);
 
 function allowedChange(route, body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
     const keys = Object.keys(body);
-    if (['docker/plan', 'backup/restore-agent', 'backup/restore-review'].includes(route)) return keys.length === 0;
+    const isReference = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+    const role = ['local', 'cloud'].includes(body.environment);
+    if (['docker/plan', 'backup/restore-agent', 'backup/restore-review', 'backup/key-reminded',
+        'desktop/older-data-noted', 'windows-helper/open'].includes(route)) return keys.length === 0;
     if (route === 'managed/plan') {
-        if (body.operation === 'inspect-storage') return keys.length === 1;
         if (ZIP_EXPORTS.includes(body.operation)) {
             return typeof body.outputReference === 'string' && /^[a-f0-9]{48}$/.test(body.outputReference) &&
                 typeof body.reference === 'string' && /^[a-f0-9]{64}$/.test(body.reference) &&
                 (body.operation === 'portable-export' ? typeof body.backup === 'string' && /^[a-f0-9]{32}$/.test(body.backup)
                     && keys.length === 4 : keys.length === 3);
         }
-        return ZIP_OPERATIONS.includes(body.operation) && typeof body.source === 'string' && /^[a-f0-9]{48}$/.test(body.source) &&
-            keys.every(key => ['operation', 'source', 'reference', 'destinationReference', 'agent'].includes(key));
+        if (ZIP_OPERATIONS.includes(body.operation)) {
+            const external = typeof body.source === 'string' && /^[a-f0-9]{48}$/.test(body.source);
+            const saved = typeof body.backup === 'string' && /^[a-f0-9]{32}$/.test(body.backup);
+            return external !== saved && keys.every(key =>
+                ['operation', external ? 'source' : 'backup', 'reference', 'destinationReference', 'agent'].includes(key));
+        }
+        const fields = MANAGED_FIELDS.get(body.operation);
+        return fields !== undefined && keys.every(key => key === 'operation' || fields.includes(key)) &&
+            (!keys.includes('reference') || isReference(body.reference)) && (!keys.includes('environment') || role) &&
+            (!keys.includes('removalMode') || body.removalMode === 'keep');
     }
+    if (route === 'managed/desktop') return role && keys.every(key => key === 'environment' ||
+        ['actionReference', 'switchReference'].includes(key) && isReference(body[key]));
+    if (['managed/desktop/stop', 'managed/desktop/restart'].includes(route)) return role && keys.length === 2 && isReference(body.reference);
+    if (route === 'managed/desktop/reset') return role && keys.length === 2 && body.confirm === true;
+    if (route === 'managed/profile-removal') return role && keys.every(key => ['environment', 'profile'].includes(key)) &&
+        typeof body.profile === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(body.profile);
+    if (route === 'maintenance/plan') return keys.length === 4 && body.action === 'provider-startup' &&
+        typeof body.server === 'string' && typeof body.enable === 'boolean' && isReference(body.reference);
     if (route === 'desktop/plan') {
         return DESKTOP_OPERATIONS.includes(body.operation) && keys.includes('operation') &&
             (keys.length === 1 || (keys.length === 2 && body.operation !== 'recover' &&
                 typeof body.source === 'string' && /^[a-f0-9]{48}$/.test(body.source)));
     }
     if (keys.length !== 1) return false;
-    if (route === 'workflow/plan') return keys[0] === 'operation' && body.operation === 'setup';
+    if (route === 'workflow/plan') return keys[0] === 'operation' && ['setup', 'upgrade'].includes(body.operation);
     if (route === 'prerequisite/plan') return keys[0] === 'kind' && ['bubblewrap', 'xephyr', 'nftables'].includes(body.kind);
+    if (route === 'versions/check') return keys[0] === 'app' && ['hcm', 'managed-agent', 'desktop-linux', 'desktop-windows'].includes(body.app);
+    if (['desktop/cleanup/plan', 'models/default-test', 'managed/check-cloud'].includes(route)) return keys[0] === 'reference' && isReference(body.reference);
+    if (route === 'desktop/cleanup/apply') return typeof body.code === 'string' && /^[A-Za-z0-9_-]{43}$/.test(body.code);
+    if (route === 'maintenance/apply') return typeof body.code === 'string' && /^[a-f0-9]{32}$/.test(body.code);
     return APPROVAL_ROUTES.has(route) && keys[0] === 'code' && typeof body.code === 'string' && /^[a-f0-9]{64}$/.test(body.code);
 }
 
@@ -79,6 +118,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
     const selections = new StoreSelections();
     let pathInput;
     let backupOutput;
+    let backupReview;
     let choosingPathInput = false;
     const isolated = session.fromPartition('hcm-desktop');
     isolated.setPermissionCheckHandler(() => false);
@@ -225,6 +265,9 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
                 localOutput.code = result.payload.code;
                 result.payload.outputReference = localOutput.id;
             }
+            if (route === 'managed/plan' && result.status === 200 && result.payload?.nativeBackup) {
+                backupReview = { code: result.payload.code, operation: body.operation, session: current };
+            }
             if (writing && result.status === 202) {
                 writing.started = true;
                 void receiveExport(writing, () => current === getSession() && trustedFrame(event));
@@ -324,9 +367,9 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         const isCurrent = () => current && getSession() === current && trustedFrame(event);
         const appimage = consumer === 'appimage';
         const backupKey = consumer === 'backup-key';
-        const backup = pathInput;
-        const reviewedBackup = backup?.session === current && backup?.consumer === 'portable-zip' &&
-            backup.operation === operation && backup.review === review && backup.expires > Date.now() &&
+        const backup = backupReview;
+        const reviewedBackup = backup?.session === current &&
+            backup.operation === operation && backup.code === review &&
             typeof review === 'string' && /^[a-f0-9]{64}$/.test(review);
         const supported = appimage ? operation !== 'recover' && DESKTOP_OPERATIONS.includes(operation) :
             ZIP_OPERATIONS.includes(operation) && (consumer === 'portable-zip' || backupKey && reviewedBackup);
@@ -370,7 +413,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             }
             const reference = randomBytes(32).toString('hex');
             const receive = appimage ? importAppImage : backupKey ? importBackupKey : importPortableZip;
-            const stillReviewed = () => isCurrent() && (!backupKey || pathInput === backup && backup.review === review);
+            const stillReviewed = () => isCurrent() && (!backupKey || backupReview === backup && backup.code === review);
             const result = await receive(current, reference, operation, name, { ...selection, review }, stillReviewed);
             if (result.status !== 201 || result.payload.status !== 'selected' || !isCurrent()) {
                 return { status: 'refused', message: 'The selected file could not be verified. Check available space and choose it again.' };
@@ -397,6 +440,17 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
                 () => getSession() === current && trustedFrame(event));
         } catch {
             // The transfer expires and is released with its private backend session.
+        }
+    });
+    ipcMain.handle(BACKUP_REVIEW_DISCARD, async (event, code) => {
+        const current = getSession();
+        if (!trustedFrame(event) || backupReview?.session !== current || backupReview?.code !== code) return;
+        backupReview = undefined;
+        try {
+            await sessionRequest(current, '/api/transfers/discard', { reference: code },
+                () => getSession() === current && trustedFrame(event));
+        } catch {
+            // The owner can start a fresh review in the same session.
         }
     });
     ipcMain.handle(STORE_READ, async (event, action, store, relative) => {

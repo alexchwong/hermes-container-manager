@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld('hcmDesktop', Object.freeze({
     pickPortableZip: (operation) => ipcRenderer.invoke('hcm:pick-path-input', 'portable-zip', operation),
     pickBackupKey: (operation, review) => ipcRenderer.invoke('hcm:pick-path-input', 'backup-key', operation, review),
     discardPathInput: (id) => ipcRenderer.invoke('hcm:discard-path-input', id),
+    discardBackupReview: (code) => ipcRenderer.invoke('hcm:discard-backup-review', code),
     pickBackupOutput: (operation) => ipcRenderer.invoke('hcm:pick-backup-output', operation),
     discardBackupOutput: (id) => ipcRenderer.invoke('hcm:discard-backup-output', id),
     readStore: (action, store, path) => ipcRenderer.invoke('hcm:read-store', action, store, path),

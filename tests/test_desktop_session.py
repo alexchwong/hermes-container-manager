@@ -87,6 +87,18 @@ class DesktopSessionTest(unittest.TestCase):
         self.assertEqual(self.request(prefix + "Content-Length: 0\r\nContent-Length: 0\r\n\r\n"), 403)
         self.assertEqual(self.request(prefix.replace("HTTP/1.0", "HTTP/1.1") + "\r\n"), 403)
 
+    def test_native_workflow_and_direct_route_never_propose_a_self_update(self):
+        credentials = (f"Host: {self.authority}\r\nOrigin: hcm://desktop\r\n"
+                       f"X-HCM-Token: {self.ready['token']}\r\nContent-Type: application/json\r\n")
+        direct = f"POST /api/hcm-update/plan HTTP/1.0\r\n{credentials}Content-Length: 2\r\n\r\n{{}}"
+        self.assertEqual(self.request(direct), 409)
+        body = '{"operation":"upgrade"}'
+        status, plan = self.request(f"POST /api/workflow/plan HTTP/1.0\r\n{credentials}"
+                                    f"Content-Length: {len(body)}\r\n\r\n{body}", with_body=True)
+        self.assertEqual(status, 200)
+        self.assertFalse(any(step["kind"] == "hcm" for step in plan["steps"]))
+        self.assertNotIn("eligible", plan["components"]["hcm"])
+
     def test_contending_backend_publishes_no_readiness(self):
         competing = subprocess.run(self.backend_command(), input=b"", capture_output=True, timeout=10)
         self.assertEqual(competing.returncode, 1)

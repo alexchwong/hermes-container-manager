@@ -1,0 +1,296 @@
+#!/usr/bin/python3 -I
+"""Verify and select the independent managed tools before importing their modules."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import stat
+import sys
+import tempfile
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, build_opener
+
+
+PROJECT = "alexchwong/hermes-container-manager"
+MANIFEST_ASSET = "managed-tools-sha256.json"
+RELEASE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+MEMBER = re.compile(r"VERSION|hcm/[a-z][a-z0-9_]*\.py|hcm/icons/hermes-(?:cloud-blue|local-red)-(?:48|256)\.png")
+MAX_MANIFEST = 262144
+PROOF_DIR = Path("/var/lib/hcm-package")
+REPAIR = "Use the matching verified HCM release to repair or extract the managed tools."
+
+
+@contextmanager
+def directory(path, owner):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(REPAIR)
+    descriptor = os.open("/", flags)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+            info = os.fstat(descriptor)
+            if (info.st_uid not in (0, owner) or
+                    info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX)):
+                raise ValueError(REPAIR)
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def read_member(root, name, owner):
+    relative = Path(name)
+    with directory(root / relative.parent, owner) as parent:
+        descriptor = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+        with os.fdopen(descriptor, "rb") as source:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_nlink != 1 or info.st_mode & 0o022:
+                raise ValueError(REPAIR)
+            yield source
+            current = os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
+            if (not os.path.samestat(info, current) or info.st_mtime_ns != current.st_mtime_ns or
+                    info.st_ctime_ns != current.st_ctime_ns or info.st_size != current.st_size):
+                raise ValueError(REPAIR)
+
+
+class OfficialAssets(HTTPRedirectHandler):
+    def redirect_request(self, request, old, code, message, headers, destination):
+        parsed = urlsplit(destination)
+        if (parsed.scheme != "https" or parsed.netloc not in {"release-assets.githubusercontent.com",
+                                                             "objects.githubusercontent.com"} or parsed.fragment):
+            raise ValueError(REPAIR)
+        return super().redirect_request(request, old, code, message, headers, destination)
+
+
+def official_manifest(version):
+    try:
+        with read_member(PROOF_DIR, f"managed-tools-v{version}.json", 0) as proof:
+            raw = proof.read(MAX_MANIFEST + 1)
+    except FileNotFoundError:
+        tag = "v" + version
+        connection = http.client.HTTPSConnection("api.github.com", timeout=8)
+        try:
+            connection.request("GET", f"/repos/{PROJECT}/releases/tags/{tag}",
+                               headers={"User-Agent": "Hermes-Container-Manager"})
+            with connection.getresponse() as response:
+                metadata = response.read(MAX_MANIFEST + 1)
+                if response.status != 200 or len(metadata) > MAX_MANIFEST:
+                    raise ValueError(REPAIR)
+                release = json.loads(metadata)
+        finally:
+            connection.close()
+        if release.get("tag_name") != tag or release.get("draft") is not False or release.get("prerelease") is not False:
+            raise ValueError(REPAIR)
+        assets = [asset for asset in release.get("assets", []) if asset.get("name") == MANIFEST_ASSET]
+        url = f"https://github.com/{PROJECT}/releases/download/{tag}/{MANIFEST_ASSET}"
+        if len(assets) != 1:
+            raise ValueError(REPAIR)
+        asset = assets[0]
+        digest, size = asset.get("digest"), asset.get("size")
+        if (asset.get("browser_download_url") != url or asset.get("state") != "uploaded" or
+                not isinstance(digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest) or
+                type(size) is not int or not 0 < size <= MAX_MANIFEST):
+            raise ValueError(REPAIR)
+        with build_opener(OfficialAssets()).open(url, timeout=8) as response:
+            raw = response.read(size + 1)
+        if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest.removeprefix("sha256:"):
+            raise ValueError(REPAIR)
+    if len(raw) > MAX_MANIFEST:
+        raise ValueError(REPAIR)
+    manifest = json.loads(raw)
+    files = manifest.get("files")
+    if (manifest.get("version") != version or not isinstance(files, dict) or not 1 <= len(files) <= 256
+            or not {"VERSION", "hcm/desktop_client.py", "hcm/managed_service.py", "hcm/managed_tools_cli.py",
+                    "hcm/privilege.py", "hcm/icons/hermes-cloud-blue-256.png",
+                    "hcm/icons/hermes-local-red-256.png"}.issubset(files)
+            or any(not MEMBER.fullmatch(name) or not isinstance(digest, str) or
+                   not re.fullmatch(r"[a-f0-9]{64}", digest) for name, digest in files.items())):
+        raise ValueError(REPAIR)
+    return files
+
+
+def verified_tree(path, owner):
+    with read_member(path, "VERSION", owner) as source:
+        version = source.read(64).decode("ascii").strip()
+    if not RELEASE.fullmatch(version):
+        raise ValueError(REPAIR)
+    expected = official_manifest(version)
+    actual = set()
+    for current, dirs, files in os.walk(path, followlinks=False):
+        root = Path(current)
+        for child in dirs:
+            relative = str((root / child).relative_to(path))
+            if relative not in {"hcm", "hcm/icons"} or (root / child).is_symlink():
+                raise ValueError(REPAIR)
+        actual.update(str((root / name).relative_to(path)) for name in files)
+    if actual != expected.keys():
+        raise ValueError(REPAIR)
+    for name, digest in expected.items():
+        with read_member(path, name, owner) as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+                raise ValueError(REPAIR)
+    return version, expected
+
+
+def publish(source, home, owner, locked_packages, activate):
+    """Called by the guarded backend while its own session lock is held."""
+    source_owner = source.lstat().st_uid
+    if source_owner not in (0, owner):
+        raise ValueError(REPAIR)
+    version, expected = verified_tree(source, source_owner)
+    tools = home / ".local/share/hermes-managed-tools"
+    releases = tools / "releases"
+    destination = releases / version
+    with locked_packages():
+        if publication_needs_upgrade(tools, version, owner):
+            stage_release(source, source_owner, home, owner, expected, destination)
+        activate(destination)
+    return destination
+
+
+def publication_needs_upgrade(tools, version, owner):
+    try:
+        with read_member(tools, "current", owner) as pointer:
+            current = pointer.read(64).decode("ascii").strip()
+        if current == version:
+            verified_tree(tools / "releases" / version, owner)
+            return False
+        if not RELEASE.fullmatch(current):
+            raise ValueError(REPAIR)
+    except FileNotFoundError:
+        pass
+    return True
+
+
+def stage_release(source, source_owner, home, owner, expected, destination):
+    releases = destination.parent
+    tools = releases.parent
+    parent = home
+    for part in (".local", "share", tools.name, releases.name):
+        with directory(parent, owner) as descriptor:
+            try:
+                os.mkdir(part, mode=0o700, dir_fd=descriptor)
+            except FileExistsError:
+                pass
+        parent /= part
+    with directory(tools, owner) as anchor, directory(releases, owner) as release_dir:
+        if os.fstat(anchor).st_uid != owner or os.fstat(release_dir).st_uid != owner:
+            raise ValueError(REPAIR)
+        if os.path.lexists(destination):
+            verified_tree(destination, owner)
+        else:
+            with tempfile.TemporaryDirectory(prefix=".managed-tools-", dir=releases) as temporary:
+                stage = Path(temporary) / "payload"
+                stage.mkdir(mode=0o700)
+                for name, digest in expected.items():
+                    target = stage / name
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    with read_member(source, name, source_owner) as incoming, target.open("xb") as output:
+                        shutil.copyfileobj(incoming, output, 65536)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    with target.open("rb") as copied:
+                        if hashlib.file_digest(copied, "sha256").hexdigest() != digest:
+                            raise ValueError(REPAIR)
+                for child in ("hcm/icons", "hcm", ""):
+                    with directory(stage / child, owner) as staged:
+                        os.fsync(staged)
+                os.rename(stage, destination)
+                os.fsync(release_dir)
+        with tempfile.NamedTemporaryFile(dir=tools, prefix=".current-", delete=False) as pointer:
+            pointer.write((destination.name + "\n").encode("ascii"))
+            pointer.flush()
+            os.fsync(pointer.fileno())
+        try:
+            if os.path.lexists(tools / "current"):
+                with read_member(tools, "current", owner):
+                    pass
+            os.replace(pointer.name, tools / "current")
+            os.fsync(anchor)
+        finally:
+            Path(pointer.name).unlink(missing_ok=True)
+
+
+def active_tree(home, owner):
+    tools = home / ".local/share/hermes-managed-tools"
+    with read_member(tools, "current", owner) as pointer:
+        version = pointer.read(64).decode("ascii").strip()
+    if not RELEASE.fullmatch(version):
+        raise ValueError(REPAIR)
+    return tools / "releases" / version
+
+
+@contextmanager
+def session_lock(state, owner, name="session.lock"):
+    with directory(state, owner) as parent:
+        fd = os.open(name, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600):
+                raise ValueError(REPAIR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                message = ("Use Quit in HCM and wait for other managed maintenance before using this command."
+                           if name == "session.lock" else "The selected Desktop is open or starting. Use its existing window.")
+                raise ValueError(message) from None
+            yield
+        finally:
+            os.close(fd)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("operation", choices=("remove", "role"))
+    parser.add_argument("role", nargs="?", choices=("local", "cloud"))
+    parser.add_argument("--action-reference")
+    parser.add_argument("--switch-reference")
+    args = parser.parse_args()
+    owner = os.getuid()
+    home = Path(pwd.getpwuid(owner).pw_dir)
+    state = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "hermes-config-manager"
+    try:
+        if not owner or (args.operation == "role") != bool(args.role):
+            raise ValueError(REPAIR)
+        wrapper = Path(__file__).resolve()
+        extracted = wrapper.parent.parent / "managed-tools"
+        from_package = wrapper.parent.name == "packaging" and wrapper.parent.parent.name == "backend" and extracted.is_dir()
+        lock = "session.lock" if args.operation == "remove" else f"desktop-{args.role}.lock"
+        with session_lock(state, owner, lock):
+            tools = extracted if from_package and args.operation == "remove" else active_tree(home, owner)
+            verified_tree(tools, owner)
+            sys.dont_write_bytecode = True
+            sys.path.insert(0, str(tools))
+            if args.operation == "remove":
+                from hcm.managed_tools_cli import remove
+                return remove(state, tools, Path(__file__).resolve())
+            flags = []
+            for name in ("action_reference", "switch_reference"):
+                value = getattr(args, name)
+                if value and not re.fullmatch(r"[a-f0-9]{64}", value):
+                    raise ValueError(REPAIR)
+                if value:
+                    flags.extend(("--" + name.replace("_", "-"), value))
+            sys.argv = [sys.argv[0], str(state), args.role, *flags]
+            from hcm.desktop_client import entry
+            return entry(role_lock_held=True)
+    except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException) as error:
+        print(str(error) if isinstance(error, ValueError) and str(error).startswith(("Use Quit", "The selected Desktop")) else REPAIR,
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

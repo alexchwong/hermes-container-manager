@@ -27,11 +27,16 @@ REQUIRED = {"VERSION", "hermes-config-manager", "hcm/server.py", "hcm/manager.ht
 ROOT_FILES = REQUIRED | {"README.md", "NEWS.md", "LICENSE", "hermes-config-manager-windows.ps1"}
 
 
-def release():
+def stable_release_metadata():
     data = json.loads(versions.fetch("api.github.com", f"/repos/{PROJECT}/releases/latest"))
     tag = data.get("tag_name", "")
     if data.get("draft") is not False or data.get("prerelease") is not False or not re.fullmatch(rf"v{versions.RELEASE}", tag):
         raise ValueError("No official stable HCM release is available.")
+    return data, tag
+
+
+def release():
+    data, tag = stable_release_metadata()
     assets = [row for row in data.get("assets", []) if row.get("name") == PACKAGE and row.get("state") == "uploaded"]
     url = f"https://github.com/{PROJECT}/releases/download/{tag}/{PACKAGE}"
     if len(assets) != 1:

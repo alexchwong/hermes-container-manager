@@ -193,9 +193,13 @@ def transfer_listener(code):
 def send_input(listener, source, key=None, proof=None):
     with listener.accept()[0] as connection:
         peer_owner(connection)
-        data = b"portable-zip" if key is None else b"portable-zip+key:" + proof.encode("ascii")
-        descriptors = [source.fileno()] if key is None else [source.fileno(), key.fileno()]
-        if socket.send_fds(connection, [data], descriptors) != len(data):
+        data = b"portable-zip" if source else b"saved-zip"
+        descriptors = [source.fileno()] if source else []
+        if key is not None:
+            data += b"+key:" + proof.encode("ascii")
+            descriptors.append(key.fileno())
+        written = socket.send_fds(connection, [data], descriptors) if descriptors else connection.send(data)
+        if written != len(data):
             raise ValueError("The private portable ZIP transfer did not complete.")
 
 
@@ -237,21 +241,23 @@ def terminal_input(code):
         peer_owner(connection)
         message, descriptors, flags, _ = socket.recv_fds(connection, 128, 2, socket.MSG_CMSG_CLOEXEC)
     try:
-        keyed = re.fullmatch(b"portable-zip\\+key:([a-f0-9]{64})", message)
-        if (not keyed and message != b"portable-zip" or len(descriptors) != (2 if keyed else 1)
+        framed = re.fullmatch(b"(portable-zip|saved-zip)(?:\\+key:([a-f0-9]{64}))?", message)
+        external = framed is not None and framed[1] == b"portable-zip"
+        keyed = framed is not None and framed[2] is not None
+        if (not framed or len(descriptors) != int(external) + int(keyed)
                 or flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC)):
             raise ValueError("The private terminal did not receive the reviewed portable ZIP.")
         with ExitStack() as files:
-            source = files.enter_context(os.fdopen(descriptors.pop(0), "rb"))
+            source = files.enter_context(os.fdopen(descriptors.pop(0), "rb")) if external else None
             key = files.enter_context(os.fdopen(descriptors.pop(0), "rb")) if keyed else None
-            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            if source is not None and not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 raise ValueError("The private terminal did not receive an ordinary portable ZIP.")
             if key is not None:
                 info = os.fstat(key.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600
                         or not 0 < info.st_size <= LIMITS["backup-key"]):
                     raise ValueError("The private terminal did not receive the reviewed backup key.")
-            yield source, key, keyed[1].decode("ascii") if keyed else None
+            yield source, key, framed[2].decode("ascii") if keyed else None
     finally:
         for descriptor in descriptors:
             os.close(descriptor)

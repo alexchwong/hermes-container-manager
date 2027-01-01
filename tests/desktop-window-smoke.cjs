@@ -21,6 +21,9 @@ async function smoke() {
     fs.mkdirSync(state, { mode: 0o700 });
     const backend = await startBackend('python3', ['-c',
         'from pathlib import Path; from sys import argv; ' +
+        'from unittest.mock import Mock; from hcm import application_update, versions; ' +
+        'application_update.stable_release_metadata = Mock(return_value=({}, "v1.2.3")); ' +
+        'versions.linux_desktop_release = Mock(side_effect=ValueError("offline fixture")); ' +
         'from hcm.desktop_session import serve_desktop; ' +
         'serve_desktop(Path(argv[1]), Path(argv[2]), "Native Ubuntu")',
         home, state], {
@@ -50,13 +53,15 @@ async function smoke() {
             refusedTransfer: (await window.hcmDesktop.change('transfers/import', {path: '/tmp/canary'})).status,
             refusedDesktopPath: (await window.hcmDesktop.change('desktop/plan', {operation: 'install', source: '/tmp/canary'})).status,
             scopedMove: (await window.hcmDesktop.changeStore('move', 'safe', 'folder', {items: []})).status,
-            refusedUpgrade: (await window.hcmDesktop.change('workflow/plan', {operation: 'upgrade'})).status,
+            refusedSelfUpgrade: (await window.hcmDesktop.change('hcm-update/plan', {})).status,
+            refusedPurgeOnUninstall: (await window.hcmDesktop.change('managed/plan',
+                {operation: 'remove-managed', removalMode: 'purge'})).status,
             unreviewedApply: (await window.hcmDesktop.change('docker/apply', {code: 'a'.repeat(64)})).status,
         }))()`);
         assert.deepEqual(reported, { isolated: true, loaded: true, accepted: 200, refused: 403,
             absentService: 503, refusedPath: 403, refusedTraversal: 403, scopedList: 503, refusedDownload: 403,
             refusedLibraryWrite: 403, refusedTransfer: 403, refusedDesktopPath: 403, scopedMove: 503,
-            refusedUpgrade: 403, unreviewedApply: 409 });
+            refusedSelfUpgrade: 403, refusedPurgeOnUninstall: 403, unreviewedApply: 409 });
         simulateReplacement = true;
         assert.equal(await window.webContents.executeJavaScript(
             "window.hcmDesktop.read('discovery').then(result => result.status)"

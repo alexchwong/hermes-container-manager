@@ -2,7 +2,7 @@
 import argparse
 import base64
 import errno
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import fcntl
 import hashlib
 import hmac
@@ -56,13 +56,17 @@ def role_icon(role, size):
     return Path(__file__).resolve().parent / "icons" / f"hermes-{role}-{ROLE_COLORS[role]}-{size}.png"
 
 
-def menu_entry(launcher, role=None):
+def menu_entry(launcher, role=None, *, tools=None):
     # Exec quoting follows the Desktop Entry Specification.
     quoted = "".join("\\" + char if char in '"`$\\' else char for char in str(launcher)).replace("\\", "\\\\").replace("%", "%%")
     if role:
-        icon = str(role_icon(role, 256)).replace('\\', '\\\\')
+        image = role_icon(role, 256)
+        if tools:
+            image = tools / "hcm/icons" / image.name
+        icon = str(image).replace('\\', '\\\\')
+        arguments = role if tools else "--desktop " + role
         return (f"[Desktop Entry]\nType=Application\nName={role.title()} Hermes\n"
-                f'Exec="{quoted}" --desktop {role}\nIcon={icon}\nStartupWMClass={application_id(role)}\n'
+                f'Exec="{quoted}" {arguments}\nIcon={icon}\nStartupWMClass={application_id(role)}\n'
                 "Terminal=false\nCategories=Utility;\nX-HCM-Launcher=1\n")
     return ("[Desktop Entry]\nType=Application\nName=Hermes Container Manager\nComment=Manage local and cloud Hermes\n"
             f'Exec="{quoted}"\nTerminal=true\nCategories=Utility;\nX-HCM-Launcher=1\n')
@@ -86,7 +90,7 @@ def owned_entry(entry):
     return b""
 
 
-def register_entries(home, launcher, entries):
+def register_entries(home, launcher, entries, *, tools=None):
     if any(char in str(launcher) for char in "\n\r\t"):
         return
     folder = applications_folder(home)
@@ -94,7 +98,7 @@ def register_entries(home, launcher, entries):
         try:
             folder.mkdir(mode=0o755, parents=True, exist_ok=True)
             entry = folder / name
-            content = menu_entry(launcher, role).encode("utf-8")
+            content = menu_entry(launcher, role, tools=tools).encode("utf-8")
             if owned_entry(entry) in (b"", content):
                 continue
             with tempfile.NamedTemporaryFile(dir=folder, prefix=".hcm-", delete=False) as staged:
@@ -110,8 +114,17 @@ ROLE_ENTRIES = {application_id(role) + ".desktop": role for role in ROLE_COLORS}
 
 
 def register_desktop_entries():
-    launcher = Path(__file__).resolve().parent.parent / "hermes-config-manager"
-    register_entries(Path.home(), launcher, ROLE_ENTRIES)
+    home = Path.home()
+    package = Path(__file__).resolve().parent.parent
+    if package.parent == home / ".local/share/hermes-managed-tools/releases":
+        register_managed_entries(home, package)
+    elif not (package / "managed-tools").is_dir():
+        register_entries(home, package / "hermes-config-manager", ROLE_ENTRIES)
+
+
+def register_managed_entries(home, tools):
+    guard = (home / ".local/state/hcm-package" if "wsl2" in os.uname().release.lower() else Path("/var/lib/hcm-package"))
+    register_entries(home, guard / "hcm-desktop-role", ROLE_ENTRIES, tools=tools)
 
 
 def remove_desktop_entries():
@@ -556,8 +569,8 @@ def desktop_removal_target(state):
             return desktop_target(parent)
 
 
-def retire_desktop(state, target):
-    with locked_packages(state):
+def retire_desktop(state, target, *, role_locks_held=False):
+    with nullcontext() if role_locks_held else locked_packages(state):
         directory = state / DESKTOP_PACKAGES
         if target is None and not os.path.lexists(directory):
             remove_desktop_entries()
@@ -1001,10 +1014,10 @@ def launch_confined(state, role, bundle, directory, action=None, *, environment=
             watchdog.join()
 
 
-def launch(state, role, application, release=None, action=None):
+def launch(state, role, application, release=None, action=None, *, role_lock_held=False):
     if os.geteuid() == 0 or not Path(BWRAP).is_file():
         raise PermissionError("Managed Desktop requires an ordinary Linux login and bubblewrap. Start HCM without sudo. If bubblewrap is missing, run sudo apt install bubblewrap in Ubuntu.")
-    with desktop_lock(state, role) as acquired:
+    with (nullcontext(True) if role_lock_held else desktop_lock(state, role)) as acquired:
         if not acquired:
             print("Desktop is already open or starting for this environment.")
             return 0
@@ -1026,7 +1039,7 @@ def launch(state, role, application, release=None, action=None):
                 return launch_confined(state, role, bundle, directory, action, environment=display, artwork=artwork)
 
 
-def entry():
+def entry(*, role_lock_held=False):
     parser = argparse.ArgumentParser()
     parser.add_argument("state", type=Path)
     parser.add_argument("role", choices=("cloud", "local"))
@@ -1037,7 +1050,7 @@ def entry():
     try:
         action = {name: value for name, value in (("actionReference", args.action_reference),
                                                   ("switchReference", args.switch_reference)) if value}
-        return launch(args.state, args.role, args.app, action=action)
+        return launch(args.state, args.role, args.app, action=action, role_lock_held=role_lock_held)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1

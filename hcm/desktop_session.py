@@ -74,6 +74,16 @@ def serve_desktop(home, state, label, *, diagnostic=False):
                 "version": server.app_version,
                 "distribution": os.environ.get("WSL_DISTRO_NAME") if label == "WSL2 Ubuntu" else None,
             }, separators=(",", ":")), flush=True)
+            if (Path(__file__).resolve().parent.parent / "managed-tools").is_dir():
+                from hcm import inventory
+                from hcm.server import adopt_managed_tools
+
+                if inventory.managed_installation() == "Installed":
+                    try:
+                        adopt_managed_tools(server)
+                    except (OSError, ValueError):
+                        print("The independent Hermes tools require the matching verified release or closed Desktop windows.",
+                              file=sys.stderr)
             stop_with_window(server)
             server.serve_forever()
     finally:

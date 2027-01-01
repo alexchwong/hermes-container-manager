@@ -11,10 +11,16 @@ state=${XDG_STATE_HOME:-$HOME/.local/state}/hermes-config-manager
 case "$(/usr/bin/uname -r)" in
     *[Ww][Ss][Ll]2*)
         guard=$HOME/.local/state/hcm-package/hcm-package-guard
+        if [ -f "$HOME/.local/state/hcm-package/hcm-managed-tools" ]; then
+            exec "$guard" --private -- /usr/bin/python3 -I "$HOME/.local/state/hcm-package/hcm-managed-tools" role "$@"
+        fi
         set -- --private -- /usr/bin/python3 -I -c "$entry" "$HOME/.local/share/hermes-container-manager/backend" "$state" "$@"
         ;;
     *)
         guard=/var/lib/hcm-package/hcm-package-guard
+        if [ -f /var/lib/hcm-package/hcm-managed-tools ]; then
+            exec "$guard" -- /usr/bin/python3 -I /var/lib/hcm-package/hcm-managed-tools role "$@"
+        fi
         set -- -- /usr/bin/python3 -I -c "$entry" /usr/lib/hermes-container-manager/backend "$state" "$@"
         ;;
 esac

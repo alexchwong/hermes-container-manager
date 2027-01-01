@@ -177,7 +177,7 @@ def current_plan(state, plan, selected_source=None):
                             assignments=plan.get("assignments"), review_until=plan.get("reviewUntil"),
                             setup=plan.get("setup"), agent=plan.get("agent"), source=plan.get("source"),
                             destination_reference=plan.get("destinationReference"), selected_source=selected_source,
-                            output_reference=plan.get("outputReference"))
+                            output_reference=plan.get("outputReference"), native_backup=plan.get("nativeBackup", False))
         return current
     if plan.get("kind") == "docker":
         return {**docker_plan(), "nonce": plan.get("nonce")}
@@ -394,7 +394,7 @@ def open_external_backup(source):
 def managed_plan(state, nonce, operation="install", reference=None, environment=None, profiles=None,
                  profile=None, keys=None, backup=None, *, model=None, generation=None, model_vendor=None, mode=None, choice=None,
                  assignments=None, review_until=None, setup=None, agent=None, source=None, destination_reference=None,
-                 selected_source=None, output_reference=None):
+                 selected_source=None, output_reference=None, native_backup=False):
     if source is not None and (operation not in {"portable-inspect", "portable-restore"} or backup is not None
                                or not isinstance(source, str) or not 0 < len(source) <= 4096):
         raise ValueError("Choose a single external ZIP backup.")
@@ -522,6 +522,8 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
                 "warnings": ["Permanent deletion. No backup is made. External copies remain."]}
 
     if operation in {"portable-inspect", "portable-restore", "portable-recover"}:
+        if native_backup and (operation == "portable-recover" or not backup and selected_source is None):
+            raise ValueError("Choose a saved backup or the original ZIP in HCM.")
         if operation == "portable-restore" and not any((reference, destination_reference, agent)):
             raise ValueError("Review the restore destination before requesting administrator access.")
         if (any(x is not None for x in (mode, environment, profiles, keys, profile))
@@ -577,6 +579,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
                 "nonce": nonce, "target": "Portable restore", "backup": backup, "reference": reference, "choice": choice,
                 **({"source": source} if source else {}), **({"backupReview": review} if review else {}),
                 **({"nativeSource": True} if selected_source is not None else {}),
+                **({"nativeBackup": True} if native_backup else {}),
                 **({"destinationReference": destination_reference} if destination_reference else {}),
                 **({"agent": agent} if agent is not None else {}),
                 "settings": [runtime],
@@ -1254,7 +1257,7 @@ def read_privilege_review(record):
     return info, saved
 
 
-def run(state, code):
+def run(state, code, *, verify_source=None):
     if os.getuid() == 0 or not sys.stdin.isatty() or not sys.stdout.isatty():
         return 1
     private_directory(state)
@@ -1292,8 +1295,14 @@ def run(state, code):
         return 1
     transfers = ExitStack()
     try:
+        if verify_source:
+            from hcm.desktop_client import locked_packages
+            if reviewed.get("operation") not in {"inspect-recovery", "remove-managed", "resume-removal"}:
+                raise ValueError("The independent command only inspects recovery and removes Managed Hermes in keep mode.")
+            verify_source()
+            transfers.enter_context(locked_packages(state))
         selected_source, selected_key, key_proof = (transfers.enter_context(native_input.terminal_input(code))
-                                                    if reviewed.get("nativeSource") else (None, None, None))
+            if reviewed.get("nativeBackup") or reviewed.get("nativeSource") else (None, None, None))
         native_output = transfers.enter_context(native_input.terminal_output(code)) if reviewed.get("outputReference") else None
         plan = current_plan(state, reviewed, selected_source) if selected_source else current_plan(state, reviewed)
         if plan != reviewed:
@@ -1343,7 +1352,7 @@ def run(state, code):
                 backup_key_selection = state / f"backup-key-{plan['nonce']}.json"
                 write_record(backup_key_selection, str(selected))
             elif key is None or key["id"] != key_id:
-                if selected_source:
+                if plan.get("nativeBackup") or selected_source:
                     raise ValueError("The original backup key is missing. Restore it to the original owner's private backup key location before reviewing the ZIP again.")
                 answer = input(f"Absolute path to backup key {key_id} (Enter cancels): ")
                 if not answer:
@@ -1354,6 +1363,8 @@ def run(state, code):
                     raise ValueError("Choose the original key file for this backup, then review the backup again.")
                 backup_key_selection = state / f"backup-key-{plan['nonce']}.json"
                 write_record(backup_key_selection, str(selected))
+        if verify_source:
+            verify_source()
         verify_policy(plan)
         current = current_plan(state, plan, selected_source) if selected_source else current_plan(state, plan)
         if current != plan:
@@ -1556,7 +1567,10 @@ def run(state, code):
             if operation in UNINSTALL_OPERATIONS:
                 from hcm.desktop_client import retire_desktop
                 try:
-                    retire_desktop(state, plan["desktopTarget"])
+                    if verify_source:
+                        retire_desktop(state, plan["desktopTarget"], role_locks_held=True)
+                    else:
+                        retire_desktop(state, plan["desktopTarget"])
                 except (OSError, ValueError):
                     result["failure"] = "client-retirement"
                     raise ValueError("Both environments were removed, but Desktop cleanup is incomplete. Close managed Desktop, "
