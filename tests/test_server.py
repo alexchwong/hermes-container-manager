@@ -110,6 +110,44 @@ class LocalSessionTest(unittest.TestCase):
                 app.prepare_native_quit(commit=False)
                 self.assertFalse(app.plans)
 
+    def test_export_interruption_requires_matching_retained_receipt(self):
+        from test_privilege import CombinedBackupTest
+
+        app = self.server
+        state = app.workspace.state
+        code = "1"*64
+        record = state / f"privilege-{code}.json"
+        claim = state / f"claim-{code}"
+        claim.touch(mode=0o600)
+        claim.write_text("12345678-1234-4234-8234-123456789abc")
+        receipt = CombinedBackupTest.receipt
+        priv.remember_backup(state, receipt)
+        pending = dict(status="uncertain", nativeExport="2"*64, completed=["create"])
+        app.native_connections = 1
+        with patch("hcm.server.inventory.managed_installation", return_value="Installed"), patch(
+                "hcm.server.workflow_status", return_value={"reference":"3"*64}):
+            for mismatch in ({"size":0}, {"size":receipt["size"]+1}, {"digest":"4"*64}, {"id":"5"*32}):
+                item = dict(receipt, exported=False, **mismatch)
+                priv.write_record(record, dict(pending, portable=item))
+                with self.assertRaises(ValueError):
+                    app.reconcile_interruptions()
+                with self.assertRaises(ValueError):
+                    app.prepare_native_quit(commit=False)
+                self.assertEqual(json.loads(record.read_text())["status"], "uncertain")
+            item = dict(receipt, exported=False)
+            priv.write_record(record, dict(pending, portable=item))
+            with patch.object(priv, "sync_record_directory", side_effect=[OSError("sync failed"), None]):
+                with self.assertRaises(OSError):
+                    app.reconcile_interruptions()
+            self.assertEqual(json.loads(record.read_text())["status"], "uncertain")
+            app.reconcile_interruptions()
+            saved = json.loads(record.read_text())
+            self.assertEqual(saved["status"], "interrupted")
+            self.assertEqual(saved["previousStatus"], "uncertain")
+            self.assertEqual(saved["completed"], ["create"])
+            self.assertEqual(saved["portable"], item)
+            app.prepare_native_quit(commit=False)
+
     def test_rescan_excludes_writers_and_seals_delayed_review(self):
         app = self.server
         app.native_connections = 1

@@ -868,16 +868,24 @@ class LocalServer(ThreadingHTTPServer):
                         write_record(witness, {"digest": observed, "boot": boot}, durable=True)
                         waiting.append(path.stem[:24])
                         continue
+                protected = not plan or plan.get("kind") == "managed"
+                installation = inventory.managed_installation() if protected else None
                 if "nativeExport" in entry:
                     portable = entry.get("portable")
-                    if (not re.fullmatch("[0-9a-f]{64}", str(entry["nativeExport"])) or
-                            not isinstance(portable, dict) or portable.get("exported") is not False or
-                            not re.fullmatch("[0-9a-f]{32}", str(portable.get("id", "")))):
-                        raise ValueError("Inspect the original managed backup and ZIP destination before continuing.")
-                protected = not plan or plan.get("kind") == "managed"
-                if protected and inventory.managed_installation() == "Incomplete":
+                    guidance = "Inspect the original managed backup and ZIP destination before continuing."
+                    if (installation != "Installed" or not isinstance(entry["nativeExport"], str)
+                            or not re.fullmatch("[0-9a-f]{64}", entry["nativeExport"])
+                            or not isinstance(portable, dict) or portable.get("exported") is not False
+                            or type(portable.get("size")) is not int or not 0 < portable["size"] < 2**63):
+                        raise ValueError(guidance)
+                    receipt = backup_envelope.summary_record(state, portable.get("id"))
+                    if (type(receipt.get("size")) is not int or receipt["size"] != portable["size"]
+                            or receipt["digest"] != portable.get("digest")
+                            or "summary" in portable and portable["summary"] != receipt["summary"]):
+                        raise ValueError(guidance)
+                if installation == "Incomplete":
                     raise ValueError("Inspect incomplete Managed Hermes installation and Recovery before continuing.")
-                if protected and inventory.managed_installation() == "Installed":
+                if installation == "Installed":
                     status = workflow_status(self)
                     if plan and plan.get("reference") and status["reference"] != plan["reference"]:
                         raise ValueError("Managed evidence changed. Inspect Recovery options before rescanning.")
