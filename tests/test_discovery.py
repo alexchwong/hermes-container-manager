@@ -1,12 +1,36 @@
+import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
-from hcm.discovery import model_files, pending_operations, profile_assets
+from hcm.discovery import model_files, pending_operations, profile_assets, windows_payload
 
 
 class DiscoveryTest(unittest.TestCase):
+    def test_windows_status_requires_private_current_evidence_from_this_distro(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, WSL_DISTRO_NAME="Ubuntu-24.04"))
+        record = state / "windows-status.json"
+        fixture = dict(schema=1, distro="Ubuntu-24.04", recordedAt=int(time.time()), apps={})
+        record.touch(mode=0o600)
+        record.write_text(json.dumps(fixture))
+        self.assertEqual(windows_payload(state), fixture)
+        for change in ({"distro": "Ubuntu-26.04"}, {"schema": True}, {"apps": []},
+                       {"recordedAt": True}, {"recordedAt": fixture["recordedAt"] - 3601}):
+            record.write_text(json.dumps({**fixture, **change}))
+            self.assertTrue(windows_payload(state).startswith("Unknown."))
+        record.write_text(json.dumps(fixture))
+        evidence = state / "evidence.json"
+        record.rename(evidence)
+        record.symlink_to(evidence)
+        self.assertTrue(windows_payload(state).startswith("Unknown."))
+        record.unlink()
+        os.mkfifo(record, mode=0o600)
+        self.assertTrue(windows_payload(state).startswith("Unknown."))
+
     def test_inventory_reports_key_names_without_values(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

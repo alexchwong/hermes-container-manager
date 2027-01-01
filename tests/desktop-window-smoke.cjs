@@ -41,8 +41,11 @@ async function smoke() {
             loaded: Boolean(document.querySelector('#hcm-studio')),
             accepted: (await window.hcmDesktop.read('workflow/result')).status,
             refused: (await window.hcmDesktop.read('hcm-update/apply')).status,
+            absentService: (await window.hcmDesktop.read('files/status?store=library&path=')).status,
+            refusedPath: (await window.hcmDesktop.read('files/status?store=library&path=folder')).status,
         }))()`);
-        assert.deepEqual(reported, { isolated: true, loaded: true, accepted: 200, refused: 403 });
+        assert.deepEqual(reported, { isolated: true, loaded: true, accepted: 200, refused: 403,
+            absentService: 503, refusedPath: 403 });
         simulateReplacement = true;
         assert.equal(await window.webContents.executeJavaScript(
             "window.hcmDesktop.read('discovery').then(result => result.status)"

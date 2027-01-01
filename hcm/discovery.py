@@ -131,23 +131,23 @@ def operation_records(state):
                 continue
     for _, path, match in sorted(candidates, key=lambda item: (item[0], item[1].name), reverse=True)[:512]:
         try:
-            entry, modified = read_operation_record(path)
+            entry, modified = read_private_record(path, 131072)
             yield match[1], match[2][:12], entry, modified
         except (OSError, ValueError):
             continue
 
 
-def read_operation_record(path):
+def read_private_record(path, limit):
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, encoding="utf-8") as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
-                or info.st_mode & 0o077 or info.st_size > 131072):
-            raise ValueError("Unsupported operation record.")
-        data = stream.read(131073)
+                or info.st_mode & 0o077 or info.st_size > limit):
+            raise ValueError("Unsupported private record.")
+        data = stream.read(limit + 1)
     entry = json.loads(data)
-    if not isinstance(entry, dict) or len(data) > 131072:
-        raise ValueError("Unsupported operation record.")
+    if not isinstance(entry, dict) or len(data) > limit:
+        raise ValueError("Unsupported private record.")
     return entry, info.st_mtime
 
 
@@ -160,7 +160,7 @@ def verify_idle_operations(state):
             if not (OPERATION_RECORD.fullmatch(path.name) or
                     re.fullmatch(r"workflow-(?:[a-f0-9]{64}|step-[a-f0-9]{32})\.json", path.name)):
                 continue
-            entry, _ = read_operation_record(path)
+            entry, _ = read_private_record(path, 131072)
             status = entry.get("status")
             if not isinstance(status, str) or status not in settled:
                 return False
@@ -176,7 +176,7 @@ def verify_idle_operations(state):
 
 def pending_operations(state):
     return [f"{OPERATION_LABEL[kind]} {code}. Inspect detected state before retrying."
-            for kind, code, entry, _ in operation_records(state) if entry.get("status") == "pending"]
+            for kind, code, entry, _ in operation_records(state) if entry.get("status") in ("pending", "uncertain")]
 
 
 # These are fixed public descriptions. Never export terminal instructions, endpoint details or saved messages.
@@ -263,7 +263,7 @@ def current_findings(status):
 
 
 def diagnostic_report(state, platform, status_evidence=None):
-    statuses = {"refused", "cancelled", "pending", "failed", "verified", "restored", "interrupted", "restart required",
+    statuses = {"refused", "cancelled", "pending", "failed", "verified", "restored", "interrupted", "uncertain", "restart required",
                 "installed with findings", "running", "launched", "login pending", "waiting"}
     operations = []
     for kind, code, entry, modified in operation_records(state):
@@ -578,15 +578,17 @@ def discover(home, platform, state=None):
 def windows_payload(state):
     path = state / "windows-status.json"
     try:
-        info = path.lstat()
-        if path.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 8192:
-            return "Unknown. Status file is outside the expected permissions or size."
-        payload = json.loads(path.read_text())
-        if payload["schema"] != 1 or payload["distro"] != os.environ.get("WSL_DISTRO_NAME"):
+        payload, _ = read_private_record(path, 8192)
+        distro = os.environ.get("WSL_DISTRO_NAME")
+        if not distro or type(payload.get("schema")) is not int or payload["schema"] != 1 or payload.get("distro") != distro:
             return "Unknown. Status belongs to another distro or schema."
-        if payload.get("source") not in (None, "windows-lmstudio") or "winllm" in (payload.get("apps") or {}):
+        apps = payload.get("apps", {})
+        if not isinstance(apps, dict) or payload.get("source") not in (None, "windows-lmstudio") or "winllm" in apps:
             return "Unknown. Replace the old Windows helper and rescan."
-        age = time.time() - payload["recordedAt"]
+        recorded = payload.get("recordedAt")
+        if type(recorded) not in (int, float):
+            return "Unknown. No valid Windows helper status."
+        age = time.time() - recorded
         if not 0 <= age <= 3600:
             return "Unknown. Windows helper status is stale."
         return payload

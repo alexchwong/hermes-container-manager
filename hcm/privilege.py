@@ -1518,7 +1518,15 @@ def run(state, code):
             backup_key_selection.unlink(missing_ok=True)
         if plan.get("operation") in PROVIDER_OPERATIONS:
             result["providerFinished"] = True
-        write_record(record, result, durable=True)
+        try:
+            write_record(record, result, durable=True)
+        except OSError:
+            result.update(status="uncertain", message="The result could not be saved durably. Check Activity and rescan before retrying.")
+            try:
+                write_record(record, result)
+            except OSError:
+                print(result["message"], flush=True)
+                raise
     print(result["message"], flush=True)
     success = result["status"] in ("verified", "restart required")
     if cleared and (not success or plan.get("operation") in PROVIDER_OPERATIONS):

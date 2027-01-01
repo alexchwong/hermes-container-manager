@@ -16,7 +16,10 @@ const ASSETS = new Map([
 ]);
 const STATUS_ROUTES = new Set([
     'overview', 'discovery', 'inventory', 'report', 'workflow/result',
-    'models', 'models/startup', 'managed/result', 'managed/desktop/cloud',
+    'agents/confinement', 'models', 'models/rescan', 'models/startup',
+    'models/result', 'service/result', 'maintenance/result', 'desktop/result',
+    'files/status?store=library&path=', 'files/status?store=safe&path=',
+    'managed/result', 'managed/desktop/cloud',
     'managed/desktop/local', 'prerequisite/result', 'docker/result',
 ]);
 

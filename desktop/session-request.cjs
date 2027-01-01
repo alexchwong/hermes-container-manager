@@ -6,6 +6,7 @@ const MAX_REQUEST_BYTES = 8192;
 const MAX_HEADER_BYTES = 16384;
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const RESPONSE_TIMEOUT_MS = 30000;
+const ROOT_STATUS = /^\/api\/files\/status\?store=(?:library|safe)&path=$/;
 
 function parseHeaders(bytes) {
     const [statusLine, ...lines] = bytes.toString('latin1').split('\r\n');
@@ -67,7 +68,9 @@ async function readResponse(socket) {
 }
 
 async function sessionRequest(session, route, payload, isCurrent) {
-    if (typeof route !== 'string' || !/^\/api\/[a-z0-9][a-z0-9/_-]*$/.test(route) ||
+    const validRoute = typeof route === 'string' && (/^\/api\/[a-z0-9][a-z0-9/_-]*$/.test(route) ||
+        (payload === undefined && ROOT_STATUS.test(route)));
+    if (!validRoute ||
         typeof session.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(session.token)) {
         throw new Error('The private HCM request is invalid.');
     }

@@ -244,23 +244,30 @@ class CombinedBackupTest(unittest.TestCase):
                 self.assertFalse(destination.exists())
 
     def test_late_failure_preserves_published_copy(self):
-        for directory_sync in (False, True):
-            with self.subTest(directory_sync=directory_sync), tempfile.TemporaryDirectory() as directory:
+        for failure, status, message in (("ticket", "failed", "sudo -k"),
+                                         ("export", "failed", "Check that it was saved"),
+                                         ("record", "uncertain", "Check Activity")):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                path = root / "private.zip"
+                export = root / "export"
+                export.mkdir(mode=0o700)
+                path = export / "private.zip"
                 original = os.fsync
 
                 def sync(fd):
-                    if directory_sync and os.path.samestat(os.fstat(fd), root.stat()):
+                    target = export if failure == "export" else root
+                    if failure != "ticket" and os.path.samestat(os.fstat(fd), target.stat()):
                         raise OSError("synthetic failure")
                     original(fd)
 
-                saved, starts = self.launch(root, path, self.stream + self.data, ticket=int(not directory_sync),
+                saved, starts = self.launch(root, path, self.stream + self.data, ticket=int(failure == "ticket"),
                                             injections=(patch.object(privilege.os, "fsync", side_effect=sync),))
-                self.assertEqual((saved["status"], starts), ("failed", 1))
+                self.assertEqual((saved["status"], starts), (status, 1))
                 self.assertEqual(path.read_bytes(), self.data)
-                self.assertIn("Check that it was saved" if directory_sync else "sudo -k", saved["message"])
-                self.assertIn(self.receipt["name"], saved["message"])
+                self.assertIn(message, saved["message"])
+                self.assertEqual(saved["portable"]["id"], self.receipt["id"])
+                if failure != "record":
+                    self.assertIn(self.receipt["name"], saved["message"])
 
     def test_force_killing_launcher_leaves_no_named_partial(self):
         with tempfile.TemporaryDirectory() as directory:

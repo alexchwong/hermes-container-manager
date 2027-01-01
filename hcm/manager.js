@@ -125,7 +125,7 @@
     if (!nativeSession) payload = await response.json();
     if (!response.ok) {
       const error = Error(
-        payload?.error || "Request refused. Reopen the current launch URL and check Activity before retrying.",
+        payload?.error || "Request refused. Reopen HCM and check Activity before retrying.",
       );
       error.status = response.status;
       if (
@@ -1104,7 +1104,7 @@
     const link = key => '<button class="hc-btn" data-target="' + key + '">' + targets[key] + '</button>';
     const outcomes = {verified: "Verified", refused: "Refused", failed: "Failed", cancelled: "Cancelled",
       pending: "Pending", running: "Pending", waiting: "Pending", "login pending": "Pending",
-      "restart required": "Pending restart", interrupted: "Interrupted", restored: "Restored",
+      "restart required": "Pending restart", interrupted: "Interrupted", uncertain: "Uncertain", restored: "Restored",
       launched: "Launched", "installed with findings": "Installed with findings"};
     const categories = {privilege: "Managed change", service: "User service", vendor: "Installation",
       "agent-operation": "Agent change", "model-operation": "Model change", desktop: "Desktop installation"};
