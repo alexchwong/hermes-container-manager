@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from hcm import discovery
 from hcm.desktop_session import session_tls
 from hcm.privilege import write_record
 from hcm.server import LocalServer
@@ -69,13 +70,35 @@ class TerminalAttentionTest(unittest.TestCase):
         def finish(command):
             self.assertEqual(command[:4], ["/usr/bin/xterm", "-T", "Hermes Container Manager", "-e"])
             record = server.popup[1]
+            completed.append(json.loads(record.read_text())["plan"]["actions"])
             write_record(record, {"status": "verified", "message": "Fixture result."}, durable=True)
             return SimpleNamespace(wait=lambda: 0, poll=lambda: 0)
 
+        def refuse_expired_review(family, review):
+            status, expired = request(f"{family}/plan", review)
+            self.assertEqual(status, 200, expired)
+            with server.lock:
+                server.managed_deadline = time.monotonic() - 1
+            self.assertEqual(request(f"{family}/apply", {"code": expired["code"]})[0], 409)
+
+        completed = []
+        docker = {"packageStates": dict.fromkeys(discovery.DOCKER_PACKAGES, "absent"),
+                  "paths": [], "socketState": "absent", "snapState": "absent"}
         with (patch("hcm.server.privileged_terminal", return_value="/usr/bin/xterm"),
-              patch("hcm.server.prerequisite_plan", return_value={"kind": "bubblewrap"}),
-              patch("hcm.server.current_plan", side_effect=lambda _, reviewed: reviewed),
+              patch("hcm.privilege.invoke", return_value=SimpleNamespace(returncode=1, stdout="")) as query,
+              patch.object(discovery, "docker_evidence", return_value=docker),
               patch("hcm.server.subprocess.Popen", side_effect=finish) as launch):
+            query.return_value = SimpleNamespace(returncode=0, stdout="installed")
+            for kind in ("bubblewrap", "xephyr", "nftables"):
+                status, refusal = request("prerequisite/plan", {"kind": kind})
+                self.assertEqual(status, 409)
+                self.assertIn("already installed", refusal["error"])
+            docker["paths"] = ["/usr/local/bin/docker"]
+            self.assertEqual(request("docker/plan", {})[0], 409)
+            launch.assert_not_called()
+            docker["paths"] = []
+            query.return_value = SimpleNamespace(returncode=1, stdout="")
+            refuse_expired_review("prerequisite", {"kind": "bubblewrap"})
             status, approved = request("prerequisite/plan", {"kind": "bubblewrap"})
             self.assertEqual(status, 200, approved)
             self.assertEqual(request("prerequisite/apply", {"code": approved["code"]})[0], 202)
@@ -108,3 +131,27 @@ class TerminalAttentionTest(unittest.TestCase):
             self.assertFalse(worker.is_alive(), f"Terminal cancellation exceeded 3s (elapsed {time.monotonic() - started:.2f}s)")
             self.assertEqual(request("prerequisite/result")[1]["status"], "cancelled")
             launch.assert_called_once()
+            self.assertEqual(completed, [[["/usr/bin/apt-get", "install", "-y", "--no-remove", "bubblewrap"]]])
+
+            for kind, package in (("xephyr", "xserver-xephyr"), ("nftables", "nftables"), ("docker", "docker.io")):
+                with self.subTest(kind=kind):
+                    family = "docker" if kind == "docker" else "prerequisite"
+                    review = {} if kind == "docker" else {"kind": kind}
+                    refuse_expired_review(family, review)
+                    status, approved = request(f"{family}/plan", review)
+                    self.assertEqual(status, 200, approved)
+                    action = ["/usr/bin/apt-get", "install", "-y", "--no-remove", package]
+                    self.assertEqual(approved["actions"], [action])
+                    self.assertEqual(request(f"{family}/apply", {"code": approved["code"]})[0], 202)
+                    _, detail = request("native/attention")
+                    self.assertEqual(detail["operation"], kind)
+                    ack = {"id": detail["id"], "step": detail["step"]}
+                    self.assertEqual(request("native/attention", ack), (200, {"status": "acknowledged"}))
+                    worker = server.vendor_job[0]
+                    started = time.monotonic()
+                    worker.join(timeout=3)
+                    self.assertFalse(worker.is_alive(), f"{kind} dispatch exceeded 3s (elapsed {time.monotonic() - started:.2f}s)")
+                    self.assertEqual(request(f"{family}/result")[1]["status"], "verified")
+                    self.assertEqual(completed[-1], [action])
+                    self.assertEqual(request(f"{family}/apply", {"code": approved["code"]})[0], 409)
+            self.assertEqual(launch.call_count, 4)

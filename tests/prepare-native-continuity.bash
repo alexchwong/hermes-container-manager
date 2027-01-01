@@ -7,8 +7,11 @@ backend=$3
 home=$(getent passwd "$owner" | cut -d: -f6)
 [[ -n $home && ! -e /var/lib/hermes-config-manager && -d $backend/hcm ]]
 apt-get update -qq
-apt-get install -y -qq apparmor bubblewrap docker.io nftables python3-yaml \
+apt-get install -y -qq apparmor bubblewrap nftables python3-yaml \
     libatomic1 libglib2.0-bin libgtk-3-0t64 libnss3 xauth xserver-xephyr
+if ! command -v dockerd >/dev/null; then
+    apt-get install -y -qq docker.io
+fi
 restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
 if [[ -r $restriction && $(<"$restriction") == 1 ]]; then
     apparmor_parser --replace tests/apparmor/bwrap

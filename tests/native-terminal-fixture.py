@@ -63,6 +63,18 @@ def main():
                 wait_for("Installed native backend readiness", 20, lambda: True if selector.select(0.1) else None)
                 session = NativeSession(json.loads(process.stdout.readline(2048)))
 
+            for package in ("bubblewrap", "nftables"):
+                observed = subprocess.run(
+                    ["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status}", package],
+                    capture_output=True, text=True, timeout=10,
+                )
+                status, review = session.api("/api/prerequisite/plan", {"kind": package})
+                if observed.returncode == 0 and observed.stdout == "installed":
+                    assert status == 409 and "already installed" in review["error"]
+                else:
+                    assert status == 200
+                    assert review["actions"] == [["/usr/bin/apt-get", "install", "-y", "--no-remove", package]]
+
             def start():
                 status, plan = session.api("/api/prerequisite/plan", {"kind": "xephyr"})
                 assert status == 200 and plan["actions"] == [["/usr/bin/apt-get", "install", "-y", "--no-remove", "xserver-xephyr"]]
