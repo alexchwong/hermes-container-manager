@@ -1,0 +1,157 @@
+#!/usr/bin/python3 -I
+"""Run one HCM entry or maintenance step under the stable Linux package guard."""
+
+import argparse
+from contextlib import contextmanager
+import ctypes
+import errno
+import fcntl
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+GUARD = "package.lock"
+TRANSACTION = "package-transaction.json"
+
+
+class GuardRefused(Exception):
+    pass
+
+
+def verify(info, owner, kind):
+    if info.st_uid != owner or info.st_mode & 0o022 or not kind(info.st_mode):
+        raise GuardRefused("The HCM package guard has unsafe ownership or permissions. Repair the installation using its platform installer.")
+
+
+@contextmanager
+def directory_handle(directory, owner):
+    # Walk from the root by descriptor so a symlink cannot redirect lookup,
+    # even between opening the guard directory and checking the marker.
+    parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for component in directory.parts[1:]:
+            child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent)
+            parent = child
+            info = os.fstat(parent)
+            if info.st_uid not in (0, owner) or info.st_mode & 0o022:
+                raise GuardRefused("An HCM package guard directory can be changed by another account. Repair the installation using its platform installer.")
+        yield parent
+    finally:
+        os.close(parent)
+
+
+@contextmanager
+def package_guard(directory, owner, *, maintenance):
+    with directory_handle(directory, owner) as parent:
+        verify(os.fstat(parent), owner, stat.S_ISDIR)
+        if owner and os.fstat(parent).st_mode & 0o077:
+            raise GuardRefused("The WSL package guard directory is not private. Repair the installation using the matching Windows installer.")
+
+        guard = os.open(GUARD, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            info = os.fstat(guard)
+            verify(info, owner, stat.S_ISREG)
+            if info.st_nlink != 1:
+                raise GuardRefused("The HCM package guard has multiple names. Repair the installation using its platform installer.")
+            try:
+                mode = fcntl.LOCK_EX if maintenance else fcntl.LOCK_SH
+                fcntl.flock(guard, mode | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise GuardRefused("HCM or Hermes Desktop is in use, or installation is in progress. Close active windows, use Quit in HCM and retry.") from None
+
+            current = os.stat(GUARD, dir_fd=parent, follow_symlinks=False)
+            if not os.path.samestat(info, current):
+                raise GuardRefused("The HCM package guard changed. Repair the installation using its platform installer.")
+            if not maintenance:
+                try:
+                    os.stat(TRANSACTION, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise GuardRefused("An HCM package transaction is incomplete. Use the matching platform installer to repair it before launching.")
+            yield guard
+        finally:
+            os.close(guard)
+
+
+def provision_guard(directory, owner):
+    with directory_handle(directory.parent, owner) as parent:
+        try:
+            os.stat(directory.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            stage = Path(tempfile.mkdtemp(prefix=".hcm-package-", dir=directory.parent))
+            try:
+                with directory_handle(stage, owner) as staged:
+                    guard = os.open(GUARD, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=staged)
+                    try:
+                        os.fchmod(guard, 0o600 if owner else 0o644)
+                        os.fsync(guard)
+                    finally:
+                        os.close(guard)
+                    os.fchmod(staged, 0o700 if owner else 0o755)
+                    os.fsync(staged)
+
+                # Publish both objects at once and refuse to replace even an
+                # empty existing directory whose lock identity may have been lost.
+                rename_no_replace = 1
+                rename = ctypes.CDLL(None, use_errno=True).renameat2
+                rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+                if rename(parent, os.fsencode(stage.name), parent, os.fsencode(directory.name), rename_no_replace):
+                    failure = ctypes.get_errno()
+                    if failure != errno.EEXIST:
+                        raise OSError(failure, os.strerror(failure))
+                os.fsync(parent)
+            finally:
+                (stage / GUARD).unlink(missing_ok=True)
+                try:
+                    stage.rmdir()
+                except FileNotFoundError:
+                    pass
+
+    with package_guard(directory, owner, maintenance=True):
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--private", action="store_true", help="use the ordinary WSL owner's guard")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--maintenance", action="store_true", help="require exclusive package access")
+    mode.add_argument("--provision", action="store_true", help="initialise the stable guard before first installation")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.provision and args.command:
+        parser.error("guard provisioning takes no command")
+    if not args.provision and (len(args.command) < 2 or args.command[0] != "--" or not Path(args.command[1]).is_absolute()):
+        parser.error("supply -- followed by an absolute executable path")
+    uid = os.geteuid()
+    writes = args.maintenance or args.provision
+    if (uid == 0 and (args.private or not writes)
+            or uid != 0 and writes and not args.private):
+        parser.error("use system maintenance as administrator or private maintenance as the owning WSL user")
+
+    directory = Path.home() / ".local/state/hcm-package" if args.private else Path("/var/lib/hcm-package")
+    try:
+        if args.provision:
+            provision_guard(directory, uid if args.private else 0)
+            return 0
+        with package_guard(directory, uid if args.private else 0, maintenance=args.maintenance) as guard:
+            # The supervisor holds the lock while waiting. The entry inherits
+            # the same open description to retain exclusion if it outlives us.
+            result = subprocess.run(args.command[1:], pass_fds=(guard,), check=False)
+    except GuardRefused as error:
+        print(error, file=sys.stderr)
+        return 1
+    except OSError:
+        print("Could not verify the HCM package guard or start the entry. Repair the installation using its platform installer.", file=sys.stderr)
+        return 1
+    return result.returncode if result.returncode >= 0 else 128 - result.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

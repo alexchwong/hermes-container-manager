@@ -1,5 +1,57 @@
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
+Add-Type -Path (Join-Path $project 'packaging/WindowsPackageGuard.cs')
+if ($env:OS -eq 'Windows_NT') {
+    & {
+        function Assert-GuardRefusal([string]$directory, [bool]$maintenance, [string]$reason) {
+            try {
+                $unexpected = [Hcm.Packaging.WindowsPackageGuard]::Acquire($directory, $maintenance)
+                $unexpected.Dispose()
+            } catch {
+                if ($_.Exception.GetBaseException().Message -like "*$reason*") { return }
+                throw
+            }
+            throw "The package guard accepted an operation that must refuse. Expected reason '$reason'."
+        }
+
+        $directory = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
+        [void][IO.Directory]::CreateDirectory($directory)
+        try {
+            Assert-GuardRefusal $directory $false 'cannot be verified'
+            $lock = Join-Path $directory 'package.lock'
+            [IO.File]::WriteAllBytes($lock, [byte[]]@())
+            # An elevated runner can default to the Administrators owner SID.
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            try {
+                foreach ($path in $directory, $lock) {
+                    $acl = Get-Acl -LiteralPath $path
+                    $acl.SetOwner($identity.User)
+                    Set-Acl -LiteralPath $path -AclObject $acl
+                }
+            } finally { $identity.Dispose() }
+            $first = [Hcm.Packaging.WindowsPackageGuard]::Acquire($directory, $false)
+            try {
+                $second = [Hcm.Packaging.WindowsPackageGuard]::Acquire($directory, $false)
+                $second.Dispose()
+                Assert-GuardRefusal $directory $true 'maintenance is in progress'
+            } finally { $first.Dispose() }
+
+            $exclusive = [Hcm.Packaging.WindowsPackageGuard]::Acquire($directory, $true)
+            try {
+                Assert-GuardRefusal $directory $false 'maintenance is in progress'
+                [IO.File]::WriteAllText((Join-Path $directory 'package-transaction.json'), 'interrupted')
+            } finally { $exclusive.Dispose() }
+            Assert-GuardRefusal $directory $false 'package transaction is complete'
+            $recovery = [Hcm.Packaging.WindowsPackageGuard]::Acquire($directory, $true)
+            try {
+                [IO.File]::Delete((Join-Path $directory 'package-transaction.json'))
+            } finally { $recovery.Dispose() }
+            $reader = [Hcm.Packaging.WindowsPackageGuard]::Acquire($directory, $false)
+            $reader.Dispose()
+        } finally { Remove-Item -LiteralPath $directory -Recurse -Force }
+        Write-Output 'PASS: Windows package guard exclusion and interrupted transaction refusal'
+    }
+}
 $tokens = $null
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(

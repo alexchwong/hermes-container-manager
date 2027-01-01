@@ -4,6 +4,8 @@ Run commands from the checkout root. Use Python 3.12 or later and python3-yaml o
 
 ## Operations and recovery
 
+The short package guard checks run shared and exclusive opens, interrupted marker refusal and retry after release. Use `PYTHONPATH=tests:. python3 -m unittest test_package_guard` for the Linux executable, including a reader that outlives its launcher. The native Windows guard cases run in `tests/windows-offline.ps1` on Windows. On Linux that script compiles the Windows guard source.
+
 Use Ubuntu 24.04, Node, Playwright Chromium and iproute2 with port 1234 free. Run as an ordinary user.
 
 ```sh
