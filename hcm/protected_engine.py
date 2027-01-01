@@ -22,7 +22,7 @@ PROVIDER_RESULTS = {
     PROVIDER_UNCHANGED: ("unchanged", "No Cloud provider changes were detected. Existing settings are unchanged."),
     PROVIDER_CANCELLED: ("cancelled", "Cloud provider setup was cancelled. Review the current settings before retrying."),
     PROVIDER_INVALID: ("failed", "Cloud settings are missing, unreadable or prohibited. Review the provider selection."),
-    PROVIDER_FAILED: ("failed", "Hermes provider setup failed. Check the private terminal and retry configuration."),
+    PROVIDER_FAILED: ("failed", "Hermes provider setup failed. Rescan Cloud providers and retry the reviewed setup."),
 }
 
 # The private review inherits the terminal. Only its exit status reaches the popup runner.

@@ -102,14 +102,9 @@
     let response, payload;
     try {
       if (nativeSession) {
-        if (body !== undefined) {
-          response = { status: 409, ok: false };
-          payload = { error: "This action is unavailable in the current HCM desktop build." };
-        } else {
-          const result = await nativeSession.read(path);
-          response = { status: result.status, ok: result.status >= 200 && result.status < 300 };
-          payload = result.payload;
-        }
+        const result = body === undefined ? await nativeSession.read(path) : await nativeSession.change(path, body);
+        response = { status: result.status, ok: result.status >= 200 && result.status < 300 };
+        payload = result.payload;
       } else {
         response = await fetch("/api/" + path, request);
       }
@@ -570,8 +565,7 @@
     const done = p.completed || [];
     progressDialog.querySelector("div").textContent = done.map(k => "✓ " + (labels[k] || k)).join(" · ");
     const current = p.current && p.current !== "checking" ? (labels[p.current] || p.current) + " · " : "";
-    const terminal = p.terminal === "launcher" ? "Look in the terminal where you started HCM." :
-      p.terminal === "window" ? "Look in the new terminal window." : "";
+    const terminal = p.terminal === "window" ? "Look in the new terminal window." : "";
     const direction = progressDialog.querySelector("[data-terminal]");
     if (direction.textContent !== terminal) direction.textContent = terminal;
     const status = progressDialog.querySelector("[data-message]");
@@ -593,6 +587,37 @@
     progressDialog.remove();
     progressDialog = null;
     paint();
+  }
+  if (nativeSession) {
+    let attentionDialog;
+    let cancelTerminal = false;
+    Object.defineProperty(window, "hcmTerminalAttention", { value: (pending, finished = true) => {
+      if (!pending) {
+        progressDialog?.querySelector("[data-terminal-cancel]")?.remove();
+        cancelTerminal = false;
+        if (finished) {
+          if (attentionDialog === progressDialog && !busy) endProgress();
+          attentionDialog = null;
+        }
+        return false;
+      }
+      const existing = progressDialog;
+      showProgress("Administrator approval", "Follow the instructions in the private terminal when it opens.", { terminal: "window" });
+      if (!existing) attentionDialog = progressDialog;
+      if (!progressDialog.querySelector("[data-terminal-cancel]")) {
+        const cancel = document.createElement("button");
+        cancel.type = "button";
+        cancel.className = "hc-btn";
+        cancel.dataset.terminalCancel = "";
+        cancel.textContent = "Cancel";
+        cancel.onclick = () => { cancelTerminal = true; cancel.disabled = true; };
+        progressDialog.append(cancel);
+      }
+      if (cancelTerminal) return "cancel";
+      const heading = progressDialog.querySelector("h2");
+      heading.focus();
+      return progressDialog.open && document.hasFocus() && document.activeElement === heading;
+    }});
   }
   async function foreground(work) {
     if (busy) return;

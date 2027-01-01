@@ -25,6 +25,29 @@ def reviewed_agent():
 
 
 class SetupEvidenceTest(unittest.TestCase):
+    def test_native_terminal_checks_display_and_uses_the_fixed_guard(self):
+        from hcm import server
+
+        home = Path("/home/fixture")
+        backend = SimpleNamespace(desktop_tls=object(), platform="WSL2 Ubuntu",
+                                  workspace=SimpleNamespace(home=home))
+        with patch.object(Path, "is_dir", return_value=False):
+            with self.assertRaisesRegex(ValueError, "WSLg"):
+                server.privileged_terminal(backend)
+        with patch.object(Path, "is_dir", return_value=True), patch.dict(os.environ, clear=True):
+            with self.assertRaisesRegex(ValueError, "X display"):
+                server.privileged_terminal(backend)
+            with patch.dict(os.environ, DISPLAY=":0"), patch.object(os, "access", return_value=False):
+                with self.assertRaisesRegex(ValueError, "install xterm"):
+                    server.privileged_terminal(backend)
+            with patch.dict(os.environ, DISPLAY=":0"), patch.object(os, "access", return_value=True):
+                terminal = server.privileged_terminal(backend)
+        state = home / ".local/state/hermes-config-manager"
+        command = server.lifecycle_command(backend, state, "a" * 64, terminal)
+        self.assertEqual(command[:7], ["/usr/bin/xterm", "-T", "Hermes Container Manager", "-e",
+                                      str(home / ".local/state/hcm-package/hcm-package-guard"), "--private", "--"])
+        self.assertEqual(command[-2:], [str(state), "a" * 64])
+
     def test_discovery_distinguishes_inaccessible_from_missing(self):
         from hcm import inventory, managed_service, server
         from types import SimpleNamespace
@@ -677,7 +700,7 @@ class LocalSessionTest(unittest.TestCase):
             groups.assert_not_called()
             popup.assert_not_called()
 
-    @patch("hcm.server.launcher_terminal", new=lambda: True)
+    @patch("hcm.server.sudo_terminal", new=lambda: "/usr/bin/xterm")
     def test_workflow_client_reads_only_verified_storage(self):
         from workflow_client import WorkflowClient
 
@@ -1006,7 +1029,7 @@ class LocalSessionTest(unittest.TestCase):
               patch("hcm.managed_service.service_version", return_value="current"),
               patch("hcm.inventory.managed_installation", return_value="Installed") as install,
               patch("hcm.privilege.retained_status", return_value=None) as retained,
-              patch("hcm.server.launcher_terminal", return_value=True), patch("hcm.server.subprocess.Popen") as start):
+              patch("hcm.server.sudo_terminal", return_value="/usr/bin/xterm"), patch("hcm.server.subprocess.Popen") as start):
             for body in (operation, dict(operation, reference=None), dict(operation, reference="c" * 64),
                          dict(operation, reference=reference, backup="a" * 32),
                          dict(operation, reference=reference, destination="/private.zip")):
@@ -1058,57 +1081,53 @@ class LocalSessionTest(unittest.TestCase):
             _, overview = self.request("/api/overview", **self.auth())
             self.assertIsNone(overview["managedRetained"])
 
-    def test_storage_never_uses_xterm(self):
-        with (patch("hcm.server.sudo_terminal") as xterm,
+    def test_storage_requires_xterm_and_refuses_when_it_disappears(self):
+        with (patch("hcm.server.shutil.which", return_value="/usr/bin/xterm") as which,
               patch("hcm.server.subprocess.Popen") as process,
-              patch("hcm.server.launcher_terminal", return_value=False) as tty,
               patch("hcm.privilege.retained_status", return_value="retained"),
               patch("hcm.managed_service.UNIT_PATH", self.server.workspace.state / "missing.service"),
               patch("hcm.inventory.managed_installation", return_value="Missing")):
             self.addCleanup(setattr, self.server, "popup", None)
             for op in ("inspect-storage", "portable-create"):
                 with self.subTest(operation=op):
-                    tty.return_value = False
                     request = {"operation": op, **({"reference": "a" * 64} if op == "portable-create" else {})}
+                    which.return_value = None
+                    status, error = self.request("/api/managed/plan", "POST", request, **self.auth())
+                    self.assertEqual(status, 409)
+                    self.assertIn("sudo apt install xterm", error["error"])
+                    which.return_value = "/usr/bin/xterm"
                     status, plan = self.request("/api/managed/plan", "POST", request, **self.auth())
                     self.assertEqual(status, 200, plan)
+                    which.return_value = None
                     status, error = self.request("/api/managed/apply", "POST", {"code": plan["code"]}, **self.auth())
                     self.assertEqual(status, 409)
-                    self.assertIn("No popup was opened", error["error"])
-                    xterm.assert_not_called()
+                    self.assertIn("sudo apt install xterm", error["error"])
                     process.assert_not_called()
-            tty.return_value = True
+            which.return_value = "/usr/bin/xterm"
             status, plan = self.request("/api/managed/plan", "POST", {"operation": "inspect-storage"}, **self.auth())
             self.assertEqual(status, 200)
-            self.assertEqual(self.request("/api/managed/apply", "POST", {"code": plan["code"]}, **self.auth())[0], 202)
-            self.assertEqual(process.call_args.args[0][1:3], ["-m", "hcm.privilege"])
-            xterm.assert_not_called()
+            status, result = self.request("/api/managed/apply", "POST", {"code": plan["code"]}, **self.auth())
+            self.assertEqual(status, 202)
+            self.assertEqual(result["terminal"], "window")
+            self.assertEqual(process.call_args.args[0][0], "/usr/bin/xterm")
 
-    def test_restore_and_deletion_use_foreground_terminal_with_popup_fallback(self):
-        with (patch("hcm.server.sudo_terminal", return_value="/usr/bin/xterm") as popup,
-              patch("hcm.server.launcher_terminal") as tty,
+    def test_restore_and_deletion_use_xterm(self):
+        with (patch("hcm.server.sudo_terminal", return_value="/usr/bin/xterm"),
               patch("hcm.backup_envelope.summary_record", return_value={"summary": {}, "digest": "f" * 64}),
               patch("hcm.server.subprocess.Popen") as process):
             self.addCleanup(setattr, self.server, "popup", None)
-            for foreground in (True, False):
-                tty.return_value = foreground
-                for op in ("portable-restore", "delete-backup", "delete-backups", "delete-retained", "delete-all"):
-                    with self.subTest(operation=op, foreground=foreground):
-                        self.server.popup = None
-                        request = {"operation": op, "reference": "d" * 64}
-                        if op in ("portable-restore", "delete-backup"):
-                            request["backup"] = "a" * 32
-                        status, plan = self.request("/api/managed/plan", "POST", request, **self.auth())
-                        self.assertEqual(status, 200, plan)
-                        status, result = self.request("/api/managed/apply", "POST", {"code": plan["code"]}, **self.auth())
-                        self.assertEqual(status, 202, result)
-                        self.assertEqual(result["terminal"], "launcher" if foreground else "window")
-                        command = process.call_args.args[0]
-                        if foreground:
-                            popup.assert_not_called()
-                            self.assertEqual(command[1:3], ["-m", "hcm.privilege"])
-                        else:
-                            self.assertEqual(command[0], "/usr/bin/xterm")
+            for op in ("portable-restore", "delete-backup", "delete-backups", "delete-retained", "delete-all"):
+                with self.subTest(operation=op):
+                    self.server.popup = None
+                    request = {"operation": op, "reference": "d" * 64}
+                    if op in ("portable-restore", "delete-backup"):
+                        request["backup"] = "a" * 32
+                    status, plan = self.request("/api/managed/plan", "POST", request, **self.auth())
+                    self.assertEqual(status, 200, plan)
+                    status, result = self.request("/api/managed/apply", "POST", {"code": plan["code"]}, **self.auth())
+                    self.assertEqual(status, 202, result)
+                    self.assertEqual(result["terminal"], "window")
+                    self.assertEqual(process.call_args.args[0][0], "/usr/bin/xterm")
 
     def test_deletion_requires_review_before_launching_sudo(self):
         with (patch("hcm.server.sudo_terminal", return_value="/usr/bin/xterm"),
@@ -1166,7 +1185,7 @@ class LocalSessionTest(unittest.TestCase):
             self.assertEqual(self.request("/api/managed/apply", "POST", approve, **self.auth())[0], 409)
             terminal.assert_not_called()
 
-    def test_online_provider_uses_one_review_and_waits_for_terminal_acknowledgement(self):
+    def test_online_provider_uses_one_review_and_waits_for_terminal_exit(self):
         request = {"operation": "cloud-provider-online", "environment": "cloud", "reference": "a" * 64}
         with patch("hcm.server.subprocess.Popen") as popup, patch("hcm.server.sudo_terminal", return_value="/usr/bin/xterm"):
             status, plan = self.request("/api/managed/plan", "POST", request, **self.auth())
@@ -1180,7 +1199,7 @@ class LocalSessionTest(unittest.TestCase):
                                           "message": "No changes.", "private": "fixture-secret"}))
             _, waiting = self.request("/api/managed/result", **self.auth())
             self.assertEqual(waiting["status"], "pending")
-            self.assertIn("Enter", waiting["message"])
+            self.assertEqual(waiting["message"], "Finishing the private terminal.")
             process.poll.return_value = 1
             _, finished = self.request("/api/managed/result", **self.auth())
             self.assertEqual(finished["status"], "unchanged")

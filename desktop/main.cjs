@@ -121,6 +121,10 @@ function startup() {
     let starting = true;
     let ending = false;
     let quitPending = false;
+    let attentionSession;
+    let terminalNeedsOwner = false;
+    let terminalRequests = 0;
+    let attentionRevision = 0;
     if (!app.requestSingleInstanceLock()) {
         app.exit(0);
         return;
@@ -132,6 +136,68 @@ function startup() {
             if (window.isMinimized()) window.restore();
             window.show();
             window.focus();
+        }
+    }
+
+    function startTerminalRequest() {
+        terminalRequests += 1;
+        terminalNeedsOwner = true;
+        return () => {
+            terminalRequests -= 1;
+            attentionRevision += 1;
+            void watchTerminalAttention();
+        };
+    }
+
+    async function watchTerminalAttention() {
+        const current = backend?.current();
+        const view = window;
+        if (!current || !view || attentionSession === current || quitPending || ending) return;
+        attentionSession = current;
+        const isCurrent = () => !ending && backend?.current() === current && window === view && !view.isDestroyed();
+        let prompted;
+        let shown = false;
+        let canCancel = false;
+        try {
+            while (isCurrent() && !quitPending) {
+                const revision = attentionRevision;
+                const response = await sessionRequest(current, '/api/native/attention', undefined, isCurrent);
+                if (response.status !== 200 || !isCurrent()) return;
+                const attention = response.payload;
+                terminalNeedsOwner = terminalRequests > 0 || revision !== attentionRevision || attention.needsOwner !== false;
+                if (attention.status === 'pending' && /^[a-f0-9]{32}$/.test(attention.id) && Number.isSafeInteger(attention.step)) {
+                    if (prompted !== attention.id) {
+                        prompted = attention.id;
+                        reveal();
+                    }
+                    if (view.isFocused() && view.isVisible()) {
+                        const decision = await view.webContents.executeJavaScript('globalThis.hcmTerminalAttention?.(true)');
+                        shown = true;
+                        canCancel = true;
+                        if (decision === 'cancel') {
+                            await sessionRequest(current, '/api/native/attention/cancel', { id: attention.id, step: attention.step },
+                                isCurrent).catch(() => {});
+                        } else if (decision === true && view.isFocused() && isCurrent() && !quitPending) {
+                            // Query the server again after either an acknowledgement or a lost reply.
+                            await sessionRequest(current, '/api/native/attention', { id: attention.id, step: attention.step },
+                                () => isCurrent() && view.isFocused() && !quitPending).catch(() => {});
+                        }
+                    }
+                } else if (attention.status === 'idle') {
+                    if (shown) await view.webContents.executeJavaScript('globalThis.hcmTerminalAttention?.(false)');
+                    shown = false;
+                    canCancel = false;
+                    if (!attention.busy && !terminalNeedsOwner) return;
+                } else if (canCancel) {
+                    await view.webContents.executeJavaScript('globalThis.hcmTerminalAttention?.(false, false)');
+                    canCancel = false;
+                }
+                await delay(250);
+            }
+        } catch {
+            if (prompted && isCurrent()) terminalNeedsOwner = true;
+        } finally {
+            if (attentionSession === current) attentionSession = undefined;
         }
     }
 
@@ -191,6 +257,7 @@ function startup() {
         } finally {
             quitPending = false;
             handleQueuedShortcut();
+            void watchTerminalAttention();
         }
     }
 
@@ -209,6 +276,7 @@ function startup() {
         } finally {
             quitPending = false;
             handleQueuedShortcut();
+            void watchTerminalAttention();
         }
     }
 
@@ -221,13 +289,17 @@ function startup() {
 
     app.on('second-instance', (_event, args) => {
         reveal();
+        void watchTerminalAttention();
         const requests = args.filter((arg) => arg.startsWith('--wsl-registration='));
         if (process.platform === 'win32' && requests.length) {
             queuedShortcut = requests;
             handleQueuedShortcut();
         }
     });
-    app.on('activate', reveal);
+    app.on('activate', () => {
+        reveal();
+        void watchTerminalAttention();
+    });
     app.on('window-all-closed', () => {});
     app.on('before-quit', (event) => {
         if (!ending && window) {
@@ -280,7 +352,8 @@ function startup() {
             return;
         }
         window = await createDesktopWindow(path.join(__dirname, '..', 'hcm'), () => backend?.current(),
-            (route) => activeSelection ? refreshWindows(activeSelection, route === 'discovery') : undefined);
+            (route) => activeSelection ? refreshWindows(activeSelection, route === 'discovery') : undefined,
+            startTerminalRequest);
         if (!backend.current()) {
             throw new Error('The private HCM backend closed during startup. Reopen HCM before continuing.');
         }
@@ -288,7 +361,8 @@ function startup() {
         activeSelection = selection;
         startupCheckpoint('manager window ready');
         window.on('query-session-end', () => { ending = true; });
-        keepDesktopWindow(window, () => ending);
+        window.on('focus', () => void watchTerminalAttention());
+        keepDesktopWindow(window, () => ending, () => !terminalNeedsOwner);
     }
 
     async function verifyStartupSession(candidate, forwarded) {
@@ -372,6 +446,7 @@ function startup() {
         await launch(selection);
         starting = false;
         handleQueuedShortcut();
+        void watchTerminalAttention();
     }).catch((error) => {
         startupCheckpoint('host startup refused');
         void backend?.closeInput();

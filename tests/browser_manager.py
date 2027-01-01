@@ -71,7 +71,7 @@ class Screen:
             "workflow/result": {"status": "idle"},
             "workflow/cancel": {"status": "cancelled"},
             "managed/result": {"status": "verified"},
-            "managed/apply": {"status": "pending", "terminal": "launcher"},
+            "managed/apply": {"status": "pending", "terminal": "window"},
             "desktop/apply": {"status": "pending"},
             "desktop/result": {"status": "verified"},
             "backup/restore-review": {"reference": OTHER},
@@ -456,7 +456,7 @@ def main():
 def privileged_progress(t):
     t.overview.update(managedInstallation="Incomplete", managedServiceInstalled=False, serviceVersion=None)
     for width, terminal, message, status in (
-        (1340, "launcher", "Look in the terminal where you started HCM.", "verified"),
+        (1340, "window", "Look in the new terminal window.", "verified"),
         (420, "window", "Look in the new terminal window.", "interrupted"),
     ):
         display = dict(terminal=terminal, family="managed", operation="inspect-recovery")
@@ -481,7 +481,7 @@ def privileged_progress(t):
         if status == "interrupted":
             t.see("Terminal closed before verification.")
 
-    for width, terminal in ((1340, "launcher"), (420, "window")):
+    for width, terminal in ((1340, "window"), (420, "window")):
         t.page.set_viewport_size({"width": width, "height": 760})
         for operation, message in (
             ("assign-servers", "Server assignments verified."),
@@ -1883,7 +1883,7 @@ def exercise_keep_choices(t, unit, package):
             privilege.recovery_hints(t.app.workspace.state, {"state": "review-required"})
             privilege.write_record(t.app.workspace.state / "managed-post-purge.json", {"reference": REF})
         write(result)
-        route.fulfill(json={"status": "pending", "terminal": "launcher"})
+        route.fulfill(json={"status": "pending", "terminal": "window"})
 
     t.values["managed/apply"] = apply
     installed = t.overview.copy()
@@ -1926,7 +1926,7 @@ def exercise_keep_choices(t, unit, package):
         t.values["managed/result"] = dict(status="pending", plan={"operation": "inspect-recovery"})
         t.button("Reinstall Hermes").press("Enter")
         expect(t.button("Check storage")).to_have_count(0)
-        expect(t.page.get_by_role("dialog").get_by_text("Look in the terminal where you started HCM.")).to_be_visible()
+        expect(t.page.get_by_role("dialog").get_by_text("Look in the new terminal window.")).to_be_visible()
         if refresh:
             t.focus()
         t.see("Selected")

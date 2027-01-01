@@ -513,7 +513,7 @@ class PrivilegeTest(unittest.TestCase):
             self.assertEqual(err.getvalue(), "HCM-FAILURE:docker-socket\n")
 
     @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
-    def test_cloud_picker_waits_after_revoking_sudo_and_never_records_output(self):
+    def test_cloud_picker_clears_sudo_and_records_result_without_dismissal(self):
         import json
         from pathlib import Path
         import tempfile
@@ -528,25 +528,81 @@ class PrivilegeTest(unittest.TestCase):
                 record = state / f"privilege-{code}.json"
                 privilege.write_record(record, {"status": "pending", "plan": plan})
 
-                def acknowledge(prompt):
+                with (patch("builtins.open", mock_open()), patch("builtins.print"),
+                      patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+                      patch("signal.signal"), patch.object(privilege, "verify_policy"),
+                      patch.object(privilege, "invoke", side_effect=[result(rc, "private-code", "private-code"), result()]) as invoke,
+                      patch("builtins.input") as pause):
+                    self.assertEqual(privilege.run(state, code), int(rc != 0))
+                    pause.assert_not_called()
+                    self.assertFalse(invoke.call_args_list[0].kwargs["capture"])
                     self.assertEqual(invoke.call_args.args[0], [SUDO, "-k"])
-                    self.assertIn("Enter", prompt)
                     self.assertNotIn("private-code", record.read_text())
                     saved = json.loads(record.read_text())
                     self.assertEqual(saved["status"], status)
                     self.assertTrue(saved["providerFinished"])
 
+    @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
+    def test_only_unattended_recovery_releases_attention_after_authentication(self):
+        cases = [("portable-recover", None, True), ("repair-service", None, True),
+                 ("recover-transaction", None, True), ("portable-recover", "keep", False),
+                 ("cloud-provider-online", None, False)]
+        for operation, choice, unattended in cases:
+            with self.subTest(operation=operation, choice=choice), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory)
+                plan = {**privilege.with_sudo([["/usr/bin/false"]], "Test"), "kind": "managed",
+                        "operation": operation, "choice": choice}
+                code = privilege.code_for(plan)
+                record = state / f"privilege-{code}.json"
+                initial = {"status": "pending", "plan": plan}
+                privilege.write_record(record, initial)
+
+                def verify(_):
+                    self.assertEqual(json.loads(record.read_text()), initial)
+
+                def invoke(command, **_):
+                    if command == [SUDO, "-k"]:
+                        return result()
+                    running = json.loads(record.read_text())
+                    if unattended:
+                        self.assertEqual(running["operation"], operation)
+                        self.assertIs(running["needsOwner"], False)
+                    else:
+                        self.assertEqual(running, initial)
+                    return result(1)
+
                 with (patch("builtins.open", mock_open()), patch("builtins.print"),
                       patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
-                      patch("signal.signal"), patch.object(privilege, "verify_policy"),
-                      patch.object(privilege, "invoke", side_effect=[result(rc, "private-code", "private-code"), result()]) as invoke,
-                      patch("builtins.input", side_effect=acknowledge) as pause):
-                    self.assertEqual(privilege.run(state, code), int(rc != 0))
-                    pause.assert_called_once()
-                    self.assertFalse(invoke.call_args_list[0].kwargs["capture"])
+                      patch("signal.signal"), patch.object(privilege, "current_plan", return_value=plan) as recheck,
+                      patch.object(privilege, "verify_policy", side_effect=verify), patch.object(privilege, "invoke", side_effect=invoke)):
+                    self.assertEqual(privilege.run(state, code), 1)
+                    self.assertEqual(recheck.call_count, 2)
 
     @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
-    def test_failed_step_saves_safe_reason_and_clears_ticket_before_pause(self):
+    def test_apt_failure_names_the_reviewed_package_and_stage_without_output(self):
+        packages = {"docker": "docker.io", **privilege.PREREQUISITES}
+        for kind, package in packages.items():
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory)
+                plan = {**privilege.with_sudo([[privilege.APT, "install", "-y", "--no-remove", package]], "Test"),
+                        "kind": kind, "target": package}
+                code = privilege.code_for(plan)
+                record = state / f"privilege-{code}.json"
+                privilege.write_record(record, {"status": "pending", "plan": plan})
+                with (patch("builtins.open", mock_open()), patch("builtins.print"),
+                      patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+                      patch("signal.signal"), patch.object(privilege, "current_plan", return_value=plan),
+                      patch.object(privilege, "verify_policy"),
+                      patch.object(privilege, "invoke", side_effect=[result(42, "private output", "private output"), result()])):
+                    self.assertEqual(privilege.run(state, code), 1)
+                saved = json.loads(record.read_text())
+                self.assertEqual(saved["status"], "failed")
+                self.assertIn(f"{package} installation failed during apt install (exit status 42)", saved["message"])
+                self.assertIn("rescan prerequisites", saved["message"])
+                self.assertNotIn("private output", record.read_text())
+
+    @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
+    def test_failed_step_saves_safe_reason_and_clears_ticket_without_dismissal(self):
         import json
         from pathlib import Path
         import tempfile
@@ -562,31 +618,28 @@ class PrivilegeTest(unittest.TestCase):
                 record = state / f"privilege-{code}.json"
                 privilege.write_record(record, {"status": "pending", "plan": plan})
 
-                def acknowledge(prompt):
-                    self.assertIn("Enter", prompt)
-                    self.assertEqual(invoke.call_args.args[0], [SUDO, "-k"])
-                    saved = json.loads(record.read_text())
-                    self.assertEqual(saved["status"], "failed")
-                    self.assertIn(reason, saved["message"])
-                    self.assertNotIn("secret", record.read_text())
-                    saved["message"] = "secret"
-                    privilege.write_record(record, saved)
-                    report = discovery.diagnostic_report(state, "test")
-                    self.assertNotIn("secret", json.dumps(report))
-                    row = report["operations"][0]
-                    self.assertEqual((row["exitCode"], row["completed"], row["remaining"]), (1, 0, 1))
-                    self.assertIn(reason, row["reason"])
-
                 failure = result(1, stdout="secret", stderr=f"secret\nHCM-FAILURE:{marker}\n")
                 with (patch("builtins.open", mock_open()), patch("builtins.print"),
                       patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
                       patch("signal.signal"), patch.object(privilege, "current_plan", return_value=plan),
                       patch.object(privilege, "verify_policy"), patch.object(privilege, "invoke", side_effect=[failure, result()]) as invoke,
-                      patch("builtins.input", side_effect=acknowledge) as pause):
+                      patch("builtins.input") as pause):
                     self.assertEqual(privilege.run(state, code), 1)
                     self.assertTrue(invoke.call_args_list[0].kwargs["stream_stdout"])
                     self.assertTrue(invoke.call_args_list[0].kwargs["capture"])
-                    pause.assert_called_once()
+                    pause.assert_not_called()
+                    self.assertEqual(invoke.call_args.args[0], [SUDO, "-k"])
+                saved = json.loads(record.read_text())
+                self.assertEqual(saved["status"], "failed")
+                self.assertIn(reason, saved["message"])
+                self.assertNotIn("secret", record.read_text())
+                saved["message"] = "secret"
+                privilege.write_record(record, saved)
+                report = discovery.diagnostic_report(state, "test")
+                self.assertNotIn("secret", json.dumps(report))
+                row = report["operations"][0]
+                self.assertEqual((row["exitCode"], row["completed"], row["remaining"]), (1, 0, 1))
+                self.assertIn(reason, row["reason"])
 
     @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
     def test_interactive_assignment_results_keep_only_fixed_reasons(self):

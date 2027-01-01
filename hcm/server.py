@@ -22,14 +22,10 @@ from hcm import backup_envelope, inventory, versions
 from hcm import managed_files
 from hcm import maintenance, models, services
 from hcm.cloud_boundary import NFT
-from hcm.discovery import asset, diagnostic_report, discover, pending_operations, verify_idle_operations, windows_status, wsl_hardening
-from hcm.privilege import COMBINED_BACKUP, DOCKER_REMOVAL_RETIRED, code_for, current_plan, docker_plan, managed_plan, plan_change, prerequisite_plan, recovery_details_address, write_record
+from hcm.discovery import asset, diagnostic_report, discover, pending_operations, read_private_record, verify_idle_operations, windows_status, wsl_hardening
+from hcm.privilege import COMBINED_BACKUP, DOCKER_REMOVAL_RETIRED, UNATTENDED_TERMINALS, code_for, current_plan, docker_plan, managed_plan, plan_change, prerequisite_plan, read_privilege_review, recovery_details_address, write_record
+from hcm.terminal_attention import TerminalAttention
 from hcm.workspace import Workspace, private_directory
-
-
-LIFECYCLE = {"install", "remove-managed", "resume-removal", "reinstall", "inspect-recovery", "install-after-purge",
-             "portable-restore", "delete-backup", "delete-backups", "delete-retained", "delete-all"}
-STORAGE_TERMINAL = {"inspect-storage", "portable-create", COMBINED_BACKUP, "portable-export"}
 
 
 def purge_install_candidate(evidence):
@@ -149,26 +145,35 @@ def popup_overview(server):
     return True, result
 
 
-def launcher_terminal():
-    try:
-        return all(os.isatty(fd) and os.tcgetpgrp(fd) == os.getpgrp() for fd in (0, 1, 2))
-    except OSError:
-        return False
-
-
-def lifecycle_command(state, code, terminal=None):
+def lifecycle_command(server, state, code, terminal):
     runner = [sys.executable, "-m", "hcm.privilege", str(state), code]
-    if terminal is None and launcher_terminal():
-        return runner
-    return [terminal or sudo_terminal(), "-T", "Hermes Container Manager", "-e", *runner]
+    if server.desktop_tls is not None:
+        private = "WSL2" in server.platform
+        directory = server.workspace.home / ".local/state/hcm-package" if private else Path("/var/lib/hcm-package")
+        guard = [str(directory / "hcm-package-guard"), *(["--private"] if private else []), "--"]
+        entry = ("import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
+                 "runpy.run_module('hcm.privilege',run_name='__main__',alter_sys=True)")
+        source = str(Path(__file__).resolve().parent.parent)
+        runner = [*guard, sys.executable, "-I", "-c", entry, source, str(state), code]
+    return [terminal, "-T", "Hermes Container Manager", "-e", *runner]
 
 
-def sudo_terminal():
-    terminal = shutil.which("xterm")
-    if not terminal:
+def sudo_terminal(*, fixed=False):
+    terminal = "/usr/bin/xterm" if fixed else shutil.which("xterm")
+    if not terminal or (fixed and not os.access(terminal, os.X_OK)):
         raise ValueError("HCM cannot find xterm for the sudo password prompt. "
-                         "In an Ubuntu terminal run sudo apt install xterm, then retry this operation.")
+                         "In an Ubuntu terminal run sudo apt install xterm, then rescan and review the operation again.")
     return terminal
+
+
+def privileged_terminal(server):
+    if server.desktop_tls is None:
+        return sudo_terminal()
+    if "WSL2" in server.platform and not Path("/mnt/wslg").is_dir():
+        raise ValueError("WSLg is required for the administrator terminal. Update WSL, restart Ubuntu and rescan before reviewing this operation again.")
+    if not os.environ.get("DISPLAY"):
+        raise ValueError("xterm needs a working X display. Open HCM from a graphical desktop or repair WSLg, then rescan and review this operation again.")
+    return sudo_terminal(fixed=True)
 
 
 def choose_local_file(label, file_filter, *, otherwise):
@@ -364,6 +369,8 @@ def workflow_result(server):
         if (not approved or plan.get("code") != approved[0] or time.monotonic() >= server.managed_deadline
                 or not setup_matches(server, plan)):
             return {"status": "interrupted"}
+    if server.desktop_tls is not None and result.get("status") == "pending":
+        return {**result, "needsOwner": server.native_attention_status()["needsOwner"]}
     return result
 
 
@@ -463,6 +470,72 @@ def review_workflow(server, operation):
     return plan
 
 
+class NativeTerminalJob:
+    def __init__(self):
+        self.process = None
+        self.finished = False
+
+    def poll(self):
+        if self.process is not None:
+            return self.process.poll()
+        return 1 if self.finished else None
+
+
+def reserve_native_terminal(server, plan, record, family, step, deadline):
+    identity, saved = read_privilege_review(record)
+    if saved != {"status": "pending", "plan": plan}:
+        raise ValueError("The terminal review changed. Rescan and review the operation again.")
+    operation = plan.get("operation") or plan["kind"]
+    request = server.terminal_attention.reserve(family, operation, step, deadline)
+    job = NativeTerminalJob()
+    if operation in {COMBINED_BACKUP, "portable-create"} and plan.get("retained"):
+        server.retained_backup_overview = (record, popup_overview(server))
+    else:
+        server.retained_backup_overview = None
+    server.popup = (job, record)
+    server.popup_display = (record, {"terminal": "window", "family": family, "operation": operation})
+    return request, job, identity, saved
+
+
+def dispatch_native_terminal(server, reservation, record, plan, terminal, recheck):
+    request, job, identity, saved = reservation
+    try:
+        if not server.terminal_attention.wait(request):
+            raise ValueError("HCM could not confirm attention for the administrator terminal. Bring HCM to the foreground and review the operation again.")
+        with server.lock:
+            current = recheck()
+            if current != plan:
+                raise ValueError(plan_change(plan, current))
+            if privileged_terminal(server) != terminal:
+                raise ValueError("The administrator terminal changed. Rescan and review the operation again.")
+            code = code_for(plan)
+            current_identity, current_record = read_privilege_review(record)
+            if not os.path.samestat(identity, current_identity) or saved != current_record:
+                raise ValueError("The terminal review changed. Rescan and review the operation again.")
+            with server.native_admission:
+                if server.native_stopping or not server.terminal_attention.begin(request):
+                    raise ValueError("The terminal reservation ended. Review the operation again.")
+                inspect = plan.get("operation") == "inspect-recovery"
+                server.open_recovery_details(record, code if inspect else None)
+                job.process = subprocess.Popen(lifecycle_command(server, server.workspace.state, code, terminal))
+        job.process.wait()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        if job.process is None:
+            server.open_recovery_details(None)
+            try:
+                current_identity, current_record = read_privilege_review(record)
+                if os.path.samestat(identity, current_identity) and saved == current_record:
+                    cancelled = server.terminal_attention.was_cancelled(request)
+                    message = "Administrator approval was cancelled before opening xterm." if cancelled else operation_error(error)
+                    write_record(record, {**saved, "status": "cancelled" if cancelled else "refused",
+                                          "completed": [], "message": message}, durable=True)
+            except (OSError, ValueError):
+                pass  # The original evidence still requires review.
+    finally:
+        job.finished = True
+        server.terminal_attention.finish(request)
+
+
 def execute_workflow(server, plan, record):
     from hcm import application_update, desktop_client, managed_service
     state = server.workspace.state
@@ -471,7 +544,7 @@ def execute_workflow(server, plan, record):
     try:
         if workflow_plan(server, plan["operation"], plan["nonce"]) != plan:
             raise ValueError("The reviewed installation or release changed. Rescan and review again.")
-        for step in plan["steps"]:
+        for step_number, step in enumerate(plan["steps"], start=1):
             kind = step["kind"]
             name = step.get("operation", kind)
             pending = {"status": "pending", "operation": plan["operation"], "completed": done, "current": name}
@@ -498,15 +571,21 @@ def execute_workflow(server, plan, record):
             else:
                 if current_plan(state, step) != step:
                     raise ValueError("The protected review changed. Rescan before continuing.")
+                terminal = privileged_terminal(server)
                 code = code_for(step)
                 target = state / f"privilege-{code}.json"
                 write_record(target, {"status": "pending", "plan": step})
-                terminal = None if plan["operation"] == "setup" and launcher_terminal() else sudo_terminal()
-                process = subprocess.Popen(lifecycle_command(state, code, terminal))
-                server.popup = (process, target)
                 write_record(record, {**pending, "message": "Waiting for administrator approval…",
-                                      "terminal": "launcher" if terminal is None else "window"})
-                process.wait()
+                                      "terminal": "window"})
+                if server.desktop_tls is not None:
+                    with server.lock:
+                        deadline = min(server.managed_deadline, review_deadline(step))
+                        reserved = reserve_native_terminal(server, step, target, "workflow", step_number, deadline)
+                    dispatch_native_terminal(server, reserved, target, step, terminal, lambda: current_plan(state, step))
+                else:
+                    process = subprocess.Popen(lifecycle_command(server, state, code, terminal))
+                    server.popup = (process, target)
+                    process.wait()
             result = json.loads(target.read_text())
             if result["status"] != "verified":
                 raise ValueError(result.get("message", "The operation was interrupted. Inspect recovery before retrying."))
@@ -558,6 +637,7 @@ class LocalServer(ThreadingHTTPServer):
         self.native_connections = 0
         self.native_stopping = False
         self.native_exit_locks = ExitStack()
+        self.terminal_attention = TerminalAttention()
         self.desktop_processes = {}
         self.file_client = managed_files.FileClient(state)
         self.restart_required = False
@@ -576,6 +656,21 @@ class LocalServer(ThreadingHTTPServer):
                 pass
         super().__init__(("127.0.0.1", 0), request_handler or Handler)
         self.authority = f"127.0.0.1:{self.server_port}"
+
+    def native_attention_status(self):
+        attention = self.terminal_attention.status()
+        worker = self.vendor_job
+        busy = bool(worker and worker[0].is_alive())
+        needs_owner = attention["needsOwner"] or busy
+        popup = self.popup
+        if attention["status"] == "running" and attention["operation"] in UNATTENDED_TERMINALS and popup:
+            try:
+                result, _ = read_private_record(popup[1], 512 * 1024)
+                if result.get("operation") == attention["operation"] and result.get("needsOwner") is False:
+                    needs_owner = False
+            except (OSError, ValueError):
+                pass
+        return {**attention, "busy": busy, "needsOwner": needs_owner}
 
     def process_request_thread(self, request, address):
         if self.desktop_tls is None:
@@ -770,6 +865,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed(self.path.startswith("/api/")):
             self.reply(403, {"error": "Request refused. Reopen HCM from its installed desktop entry."})
             return
+        if self.path == "/api/native/attention" and self.server.desktop_tls is not None:
+            self.reply(200, self.server.native_attention_status())
+            return
         if self.path.startswith("/api/files/"):
             self.file_browser()
             return
@@ -783,8 +881,14 @@ class Handler(BaseHTTPRequestHandler):
             process, record = job
             closed = process.poll() is not None
             result = json.loads(record.read_text())
+            attention = self.server.native_attention_status() if self.server.desktop_tls is not None else None
+            if attention and attention["status"] in ("pending", "acknowledged"):
+                self.reply(200, {"status": "pending", "message": "Bring HCM to the foreground to open the administrator terminal.",
+                                 "needsOwner": True})
+                return
             if not closed and result.get("providerFinished"):
-                self.reply(200, {"status": "pending", "message": "Read the private terminal, then press Enter to close it."})
+                self.reply(200, {"status": "pending", "message": "Finishing the private terminal.",
+                                 **({"needsOwner": True} if attention is not None else {})})
                 return
             if closed and result["status"] == "pending":
                 result.update(status="interrupted", message="Terminal closed before the result was verified. Some steps may have finished. Rescan and check Activity before retrying.")
@@ -805,6 +909,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 portable = {key: portable[key] for key in ("id", "exported")}
             self.reply(200, {"status": result["status"], "message": result.get("message", "Terminal is running."),
+                             **({"needsOwner": attention["needsOwner"]} if attention is not None else {}),
                              "completedCount": len(result.get("completed", [])),
                              "remainingCount": len(result.get("remaining", initial_steps)),
                              **({"detailState": result["detailState"]} if result["status"] == "verified" and "detailState" in result else {}),
@@ -1051,7 +1156,6 @@ class Handler(BaseHTTPRequestHandler):
                 "retainedLanding": landing,
                 "reuseReference": reuse,
                 "postPurgeReference": post_purge,
-                "launcherTerminal": launcher_terminal(),
                 "backupSummaries": backups,
                 "backupKeyReminder": bool(backups) and not (state / "backup-key-reminded.json").exists(),
                 "privilegedWork": (self.server.popup_display[1] if self.server.popup_display and self.server.popup
@@ -1076,9 +1180,41 @@ class Handler(BaseHTTPRequestHandler):
             self.server.plans.pop("managed", None)
             raise ValueError("The managed review expired. Review the current plan again.")
 
+    def json_request(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if not (0 < length <= 8192) or self.headers.get("Content-Type") != "application/json":
+            raise ValueError("Expected a small JSON request. Reload HCM and submit the form again.")
+        body = self.rfile.read(length)
+        if self.server.desktop_tls is not None and len(body) != length:
+            raise ValueError("The request body ended early. Retry the operation from HCM.")
+        request = json.loads(body)
+        if not isinstance(request, dict):
+            raise ValueError("Expected a JSON object. Reload HCM and submit the form again.")
+        return request
+
+    def update_terminal_attention(self):
+        try:
+            request = self.json_request()
+            if (set(request) != {"id", "step"} or not isinstance(request["id"], str)
+                    or not re.fullmatch(r"[a-f0-9]{32}", request["id"])):
+                raise ValueError("The administrator terminal acknowledgement is invalid.")
+            cancelling = self.path.endswith("/cancel")
+            attention = self.server.terminal_attention
+            action = attention.cancel if cancelling else attention.acknowledge
+            with self.server.native_admission:
+                accepted = not self.server.native_stopping and action(request["id"], request["step"])
+            if not accepted:
+                raise ValueError("The administrator terminal reservation is no longer awaiting attention.")
+            self.reply(200, {"status": "cancelled" if cancelling else "acknowledged"})
+        except ValueError as error:
+            self.reply(409, {"error": str(error)})
+
     def do_POST(self):
         if not self.allowed(api=True):
             self.reply(403, {"error": "Request refused. Reopen HCM from its installed desktop entry."})
+            return
+        if self.path in ("/api/native/attention", "/api/native/attention/cancel") and self.server.desktop_tls is not None:
+            self.update_terminal_attention()
             return
         if self.path in {"/api/docker-remove/plan", "/api/docker-remove/apply"}:
             self.reply(409, {"error": DOCKER_REMOVAL_RETIRED})
@@ -1102,15 +1238,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.vendor_job and self.server.vendor_job[0].is_alive():
                 self.reply(409, {"error": "A user operation is in progress. Wait for the current operation to finish before starting another."})
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            if not (0 < length <= 8192) or self.headers.get("Content-Type") != "application/json":
-                raise ValueError("Expected a small JSON request. Reload HCM and submit the form again.")
-            body = self.rfile.read(length)
-            if self.server.desktop_tls is not None and len(body) != length:
-                raise ValueError("The request body ended early. Retry the operation from HCM.")
-            request = json.loads(body)
-            if not isinstance(request, dict):
-                raise ValueError("Expected a JSON object. Reload HCM and submit the form again.")
+            request = self.json_request()
             if self.path in ("/api/native/quit", "/api/native/quit-check") and self.server.desktop_tls is not None:
                 if request:
                     raise ValueError("Quit does not accept operation parameters.")
@@ -1629,9 +1757,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(202, {"status": "pending"})
             elif self.path in ("/api/managed/plan", "/api/docker/plan", "/api/prerequisite/plan"):
                 kind = self.path.split("/")[2]
-                if not (kind == "managed" and request.get("operation") in STORAGE_TERMINAL) and not (
-                        kind == "managed" and request.get("operation") in LIFECYCLE and launcher_terminal()):
-                    sudo_terminal()
+                privileged_terminal(self.server)
                 nonce = secrets.token_hex(16)
                 if kind == "managed":
                     if request.get("operation") in {"inspect-storage", "inspect-cloud"} and set(request) != {"operation"}:
@@ -1668,15 +1794,14 @@ class Handler(BaseHTTPRequestHandler):
                 code = code_for(plan)
                 self.server.plans.clear()
                 self.server.plans[kind] = (code, plan)
-                if kind == "managed":
-                    self.server.managed_deadline = review_deadline(plan)
+                self.server.managed_deadline = review_deadline(plan)
                 self.reply(200, {"code": code, **plan})
             elif self.path in ("/api/managed/apply", "/api/docker/apply", "/api/prerequisite/apply"):
                 kind = self.path.split("/")[2]
                 approved = self.server.plans.get(kind)
                 if approved is None or request.get("code") != approved[0]:
                     raise ValueError("Review this plan before confirming.")
-                if kind == "managed":
+                if kind == "managed" or self.server.desktop_tls is not None:
                     self.check_managed_review()
                 code, plan = approved
                 if kind == "managed" and plan.get("operation") in {"remove-managed", "resume-removal"} and plan.get("removalMode") != "keep":
@@ -1691,31 +1816,34 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.plans.pop(kind)
                     raise ValueError("This maintenance operation has retired. Use Storage & Backups to review a portable restore.")
                 del self.server.plans[kind]
-                if plan.get("setup"):
-                    current = setup_plan(self.server, plan["nonce"], setup_decision(self.server, inventory.managed_installation()))
-                else:
-                    current = current_plan(self.server.workspace.state, plan)
+                def recheck():
+                    if plan.get("setup"):
+                        return setup_plan(self.server, plan["nonce"], setup_decision(self.server, inventory.managed_installation()))
+                    return current_plan(self.server.workspace.state, plan)
+
+                current = recheck()
                 if current != plan:
                     raise ValueError(plan_change(plan, current))
-                storage_terminal = kind == "managed" and plan.get("operation") in STORAGE_TERMINAL
-                if storage_terminal and not launcher_terminal():
-                    raise ValueError("Storage still uses protected system records. Close this HCM session and start "
-                                     "./hermes-config-manager in a visible Ubuntu terminal, then review the operation again. "
-                                     "No popup was opened.")
-                terminal = None if kind == "managed" and (storage_terminal or (
-                    plan.get("operation") in LIFECYCLE and launcher_terminal())) else sudo_terminal()
+                terminal = privileged_terminal(self.server)
                 state = self.server.workspace.state
                 record = state / f"privilege-{code}.json"
                 write_record(record, {"status": "pending", "plan": plan})
+                if self.server.desktop_tls is not None:
+                    reserved = reserve_native_terminal(self.server, plan, record, kind, 1, self.server.managed_deadline)
+                    worker = threading.Thread(target=dispatch_native_terminal,
+                                              args=(self.server, reserved, record, plan, terminal, recheck))
+                    self.server.vendor_job = (worker, record)
+                    worker.start()
+                    managed_started = True
+                    self.reply(202, {"status": "pending", "terminal": "window", "family": kind,
+                                     "operation": plan.get("operation"), "needsOwner": True})
+                    return
                 try:
                     inspect = kind == "managed" and plan.get("operation") == "inspect-recovery"
                     self.server.open_recovery_details(record, code if inspect else None)
-                    process = subprocess.Popen([sys.executable, "-m", "hcm.privilege", str(state), code]
-                                               if storage_terminal else lifecycle_command(state, code, terminal))
+                    process = subprocess.Popen(lifecycle_command(self.server, state, code, terminal))
                 except OSError:
                     self.server.open_recovery_details(None)
-                    if storage_terminal:
-                        raise ValueError("Could not start the storage operation in the launcher terminal. Restart HCM from Ubuntu and review again.") from None
                     raise ValueError("Could not launch xterm. Test xterm from your Ubuntu desktop terminal. "
                                      "On WSL2 check WSLg, then review a new plan.") from None
                 managed_started = kind == "managed"
@@ -1724,7 +1852,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.server.retained_backup_overview = None
                 self.server.popup = (process, record)
-                display = {"terminal": "launcher" if terminal is None else "window",
+                display = {"terminal": "window",
                            "family": kind, "operation": plan.get("operation")}
                 self.server.popup_display = (record, display)
                 self.reply(202, {"status": "pending", **display})
@@ -1774,6 +1902,7 @@ def stop_with_window(server):
         if server.desktop_tls is not None:
             with server.native_admission:
                 server.native_stopping = True
+                server.terminal_attention.stop()
             while True:
                 with server.native_admission:
                     active = server.native_connections

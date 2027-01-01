@@ -10,7 +10,6 @@ ROOT = Path(__file__).resolve().parents[1]
 OLD_PAGE = {"hcm/index.html", "hcm/app.js", "hcm/style.css", "hcm/assignments.js"}
 PRIVATE_INPUT = {
     ("hcm/privilege.py", "run"): {
-        "input('Press Enter to close this window.')",
         "input(f'Absolute path to backup key {key_id} (Enter cancels): ')",
         "input('Absolute path to the trusted portable ZIP: ')",
         "input('New private ZIP destination (absolute path): ')",

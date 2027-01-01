@@ -43,17 +43,30 @@ async function smoke() {
             refused: (await window.hcmDesktop.read('hcm-update/apply')).status,
             absentService: (await window.hcmDesktop.read('files/status?store=library&path=')).status,
             refusedPath: (await window.hcmDesktop.read('files/status?store=library&path=folder')).status,
+            refusedUpgrade: (await window.hcmDesktop.change('workflow/plan', {operation: 'upgrade'})).status,
+            unreviewedApply: (await window.hcmDesktop.change('docker/apply', {code: 'a'.repeat(64)})).status,
         }))()`);
         assert.deepEqual(reported, { isolated: true, loaded: true, accepted: 200, refused: 403,
-            absentService: 503, refusedPath: 403 });
+            absentService: 503, refusedPath: 403, refusedUpgrade: 403, unreviewedApply: 409 });
         simulateReplacement = true;
         assert.equal(await window.webContents.executeJavaScript(
             "window.hcmDesktop.read('discovery').then(result => result.status)"
         ), 503);
         simulateReplacement = false;
         available = true;
-        keepDesktopWindow(window, () => false);
+        const terminal = await window.webContents.executeJavaScript(`(() => {
+            globalThis.hcmTerminalAttention(true);
+            const text = document.querySelector('dialog[open] #progress-terminal')?.textContent;
+            globalThis.hcmTerminalAttention(false);
+            return { text, finished: !document.querySelector('dialog[open]') };
+        })()`);
+        assert.deepEqual(terminal, { text: 'Look in the new terminal window.', finished: true });
+        let mayHide = false;
+        keepDesktopWindow(window, () => false, () => mayHide);
+        window.close();
+        assert.equal(window.isVisible(), true);
         const original = backend.current();
+        mayHide = true;
         window.close();
         assert.equal(window.isDestroyed(), false);
         assert.equal(window.isVisible(), false);

@@ -46,6 +46,7 @@ DEFAULTS = (
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 CLASSIC_PASSWORD_REQUIRED = "sudo: a password is required"
 RUST_0213_PASSWORD_REQUIRED = "sudo: interactive authentication is required"
+UNATTENDED_TERMINALS = {"portable-recover", "repair-service", "recover-transaction"}
 
 
 class PasswordlessPolicy(ValueError):
@@ -1201,10 +1202,6 @@ def run(state, code):
         return 1
     if reviewed.get("kind") == "docker-remove":
         print(DOCKER_REMOVAL_RETIRED, flush=True)
-        try:
-            input("Press Enter to close this window.")
-        except (EOFError, OSError, KeyboardInterrupt):
-            pass
         return 1
     # Persist the claim before revalidating. A rejected plan cannot be replayed,
     # and only this runner can record that the reviewed action never started.
@@ -1272,6 +1269,9 @@ def run(state, code):
         current = current_plan(state, plan)
         if current != plan:
             raise ValueError(plan_change(plan, current))
+        if operation in UNATTENDED_TERMINALS and plan.get("choice") != "keep":
+            result.update(operation=operation, needsOwner=False)
+            write_record(record, {**result, "status": "pending", "message": "The reviewed administrator operation is running."})
         if plan["kind"] == "managed" and operation not in {"inspect-recovery", "inspect-storage", "inspect-cloud", "portable-inspect", "portable-export", COMBINED_BACKUP}:
             (state / "managed-post-purge.json").unlink(missing_ok=True)
         if plan["kind"] == "managed" and operation in UNINSTALL_OPERATIONS:
@@ -1358,6 +1358,9 @@ def run(state, code):
                     elif failure in ("assignment-stale", "assignment-history", "assignment-restart"):
                         result["status"] = "refused"
                     raise ValueError(protected_engine.FAILURES[failure])
+                if stream_install and action[-1] in ("docker.io", *PREREQUISITES.values()):
+                    raise ValueError(f"{action[-1]} installation failed during apt install (exit status {process.returncode}). "
+                                     "Check package availability in Ubuntu and rescan prerequisites before retrying.")
                 raise ValueError(f"{protected_engine.FAILURES[failure]} Administrator step {index + 1} "
                                  f"of {len(plan['actions'])} failed (exit code {process.returncode}).")
             result["completed"].append(action)
@@ -1529,7 +1532,7 @@ def run(state, code):
         elif isinstance(error, InterruptedError):
             if operation != COMBINED_BACKUP:
                 result["status"] = "interrupted"
-            result["message"] = "Administrator operation interrupted. Rescan before retrying and keep the terminal open until completion."
+            result["message"] = "Administrator operation interrupted. Review Activity and rescan the affected component before repeating any step."
         elif isinstance(error, subprocess.TimeoutExpired):
             result["message"] = "Administrator operation timed out. Check Activity and rescan before repeating any steps."
     finally:
@@ -1565,13 +1568,7 @@ def run(state, code):
                 print(result["message"], flush=True)
                 raise
     print(result["message"], flush=True)
-    success = result["status"] in ("verified", "restart required")
-    if cleared and (not success or plan.get("operation") in PROVIDER_OPERATIONS):
-        try:
-            input("Press Enter to close this window.")
-        except (EOFError, OSError, KeyboardInterrupt):
-            pass
-    return 0 if success else 1
+    return 0 if result["status"] in ("verified", "restart required") else 1
 
 
 def main():

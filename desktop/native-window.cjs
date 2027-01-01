@@ -7,6 +7,7 @@ const { sessionRequest } = require('./session-request.cjs');
 
 const ORIGIN = 'hcm://desktop';
 const CHANNEL = 'hcm:read-session';
+const CHANGE = 'hcm:reviewed-change';
 const ASSETS = new Map([
     ['/', ['manager.html', 'text/html; charset=utf-8']],
     ['/manager.js', ['manager.js', 'text/javascript; charset=utf-8']],
@@ -22,13 +23,24 @@ const STATUS_ROUTES = new Set([
     'managed/result', 'managed/desktop/cloud',
     'managed/desktop/local', 'prerequisite/result', 'docker/result',
 ]);
+const APPROVAL_ROUTES = new Set(['workflow/apply', 'workflow/cancel', 'docker/apply', 'prerequisite/apply']);
+
+function allowedChange(route, body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+    const keys = Object.keys(body);
+    if (route === 'docker/plan') return keys.length === 0;
+    if (keys.length !== 1) return false;
+    if (route === 'workflow/plan') return keys[0] === 'operation' && body.operation === 'setup';
+    if (route === 'prerequisite/plan') return keys[0] === 'kind' && ['bubblewrap', 'xephyr', 'nftables'].includes(body.kind);
+    return APPROVAL_ROUTES.has(route) && keys[0] === 'code' && typeof body.code === 'string' && /^[a-f0-9]{64}$/.test(body.code);
+}
 
 protocol.registerSchemesAsPrivileged([{
     scheme: 'hcm',
     privileges: { standard: true, secure: true },
 }]);
 
-async function createDesktopWindow(assetsRoot, getSession, refreshStatus) {
+async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startTerminalRequest) {
     const isolated = session.fromPartition('hcm-desktop');
     isolated.setPermissionCheckHandler(() => false);
     isolated.setPermissionRequestHandler((_contents, _permission, accept) => accept(false));
@@ -81,10 +93,14 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus) {
             event.preventDefault();
         }
     });
+    function trustedFrame(event) {
+        const frame = event.senderFrame;
+        return event.sender === window.webContents && frame === window.webContents.mainFrame &&
+            frame?.url === ORIGIN + '/';
+    }
     ipcMain.handle(CHANNEL, async (event, route) => {
         const frame = event.senderFrame;
-        if (event.sender !== window.webContents || frame !== window.webContents.mainFrame ||
-            frame.url !== ORIGIN + '/' || !STATUS_ROUTES.has(route)) {
+        if (!trustedFrame(event) || !STATUS_ROUTES.has(route)) {
             return { status: 403, payload: { error: 'This request is unavailable in the current HCM session.' } };
         }
         const current = getSession();
@@ -102,13 +118,29 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus) {
         try {
             const result = await sessionRequest(current, '/api/' + route, undefined, isCurrent);
             return isCurrent() ? result : unavailable;
-        } catch (error) {
-            if (error.code === 'HCM_SESSION_CHANGED') return unavailable;
-            throw error;
+        } catch {
+            return unavailable;
+        }
+    });
+    ipcMain.handle(CHANGE, async (event, route, body) => {
+        if (!trustedFrame(event) || !allowedChange(route, body)) {
+            return { status: 403, payload: { error: 'This change is unavailable in the current HCM desktop session.' } };
+        }
+        const current = getSession();
+        if (!current) return { status: 503, payload: { error: 'The private HCM backend is unavailable. Reopen HCM.' } };
+        const complete = route.endsWith('/apply') ? startTerminalRequest?.() : undefined;
+        try {
+            return await sessionRequest(current, '/api/' + route, body,
+                () => getSession() === current && !window.isDestroyed() && trustedFrame(event));
+        } catch {
+            return { status: 503, payload: { error: 'The private HCM response could not be verified. Check Activity before retrying the change.' } };
+        } finally {
+            complete?.();
         }
     });
     window.once('closed', () => {
         ipcMain.removeHandler(CHANNEL);
+        ipcMain.removeHandler(CHANGE);
         isolated.protocol.unhandle('hcm');
         isolated.webRequest.onBeforeRequest(null);
     });
@@ -125,11 +157,11 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus) {
     }
 }
 
-function keepDesktopWindow(window, mayEnd) {
+function keepDesktopWindow(window, mayEnd, mayHide = () => true) {
     window.on('close', (event) => {
         if (!mayEnd()) {
             event.preventDefault();
-            window.hide();
+            if (mayHide()) window.hide();
         }
     });
 }
