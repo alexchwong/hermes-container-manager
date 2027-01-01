@@ -135,6 +135,10 @@ while (( SECONDS - start < 30 )); do
                 if [[ $mode == desktop-continuity ]]; then
                     browser_pid=$(DISPLAY="$display" XAUTHORITY="$auth" xdotool getwindowpid "$id")
                     snapshot=(sudo python3 tests/native-continuity-snapshot.py "$(id -un)" "$root/backend")
+                    manager_visible() {
+                        DISPLAY="$display" XAUTHORITY="$auth" xdotool search --onlyvisible --name '^Hermes Container Manager$' |
+                            grep -qx "$id"
+                    }
                     for desktop in closed open; do
                         options=()
                         if [[ $desktop == open ]]; then
@@ -146,14 +150,17 @@ while (( SECONDS - start < 30 )); do
                             before=$("${snapshot[@]}")
                         fi
                         DISPLAY="$display" XAUTHORITY="$auth" xdotool windowclose "$id"
+                        hiding=$SECONDS
+                        while manager_visible && (( SECONDS - hiding < 5 )); do sleep .2; done
+                        if manager_visible; then
+                            echo "Ubuntu close did not hide the manager (limit 5s, elapsed $((SECONDS - hiding))s)." >&2
+                            exit 1
+                        fi
                         sleep 185
                         DISPLAY="$display" XAUTHORITY="$auth" /usr/bin/hermes-container-manager >/dev/null 2>&1 &
                         activation=$SECONDS
                         while (( SECONDS - activation < 15 )); do
-                            if DISPLAY="$display" XAUTHORITY="$auth" xdotool search --onlyvisible --name '^Hermes Container Manager$' |
-                                grep -qx "$id"; then
-                                break
-                            fi
+                            if manager_visible; then break; fi
                             sleep .2
                         done
                         if (( SECONDS - activation >= 15 )); then
