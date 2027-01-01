@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const { app, dialog } = require('electron');
 const { createDesktopWindow, keepDesktopWindow, officialLink } = require('../desktop/native-window.cjs');
 const { startBackend } = require('../desktop/backend-process.cjs');
@@ -13,6 +14,15 @@ app.enableSandbox();
 app.on('window-all-closed', () => {});
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hcm-native-window-'));
 app.setPath('userData', path.join(home, 'electron'));
+
+async function waitForBackendReply(filename) {
+    const started = Date.now();
+    while (Date.now() - started < 5000) {
+        if (fs.existsSync(filename)) return;
+        await delay(20);
+    }
+    assert.fail('Backend reply did not reach the hide fixture after ' + (Date.now() - started) + 'ms (limit 5000ms)');
+}
 
 async function smoke() {
     assert.equal(process.versions.electron, release.version);
@@ -26,14 +36,39 @@ async function smoke() {
     const root = path.resolve(__dirname, '..');
     const state = path.join(home, 'state');
     fs.mkdirSync(state, { mode: 0o700 });
+    const hold = path.join(home, 'hold-reply');
+    const admitted = path.join(home, 'admitted-replies');
+    const releaseReply = path.join(home, 'release-reply');
     const backend = await startBackend('python3', ['-c',
-        'from pathlib import Path; from sys import argv; ' +
-        'from unittest.mock import Mock; from hcm import application_update, versions; ' +
-        'application_update.stable_release_metadata = Mock(return_value=({}, "v1.2.3")); ' +
-        'versions.linux_desktop_release = Mock(side_effect=ValueError("offline fixture")); ' +
-        'from hcm.desktop_session import serve_desktop; ' +
-        'serve_desktop(Path(argv[1]), Path(argv[2]), "Native Ubuntu")',
-        home, state], {
+`from pathlib import Path
+from sys import argv
+import time
+from unittest.mock import Mock
+from hcm import application_update, versions
+from hcm.desktop_session import serve_desktop
+from hcm.server import Handler
+
+application_update.stable_release_metadata = Mock(return_value=({}, "v1.2.3"))
+versions.linux_desktop_release = Mock(side_effect=ValueError("offline fixture"))
+home, state, hold, admitted, released = map(Path, argv[1:])
+reply = Handler.reply
+
+def delayed_reply(handler, status, *args, **kwargs):
+    if handler.path == "/api/workflow/result" and hold.exists():
+        with admitted.open("a") as log:
+            log.write("reply admitted\\n")
+        started = time.monotonic()
+        while not released.exists():
+            elapsed = time.monotonic() - started
+            if elapsed >= 10:
+                raise TimeoutError(f"Hide fixture held a backend reply for {elapsed:.2f}s (limit 10s)")
+            time.sleep(0.02)
+    return reply(handler, status, *args, **kwargs)
+
+Handler.reply = delayed_reply
+serve_desktop(home, state, "Native Ubuntu")
+`,
+        home, state, hold, admitted, releaseReply], {
         cwd: root, distribution: null, direct: true, invalidate: () => {},
         version: fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim(),
         env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, 'config'),
@@ -117,16 +152,26 @@ async function smoke() {
         window.close();
         assert.equal(window.isVisible(), true);
         const original = backend.current();
+        fs.writeFileSync(hold, '');
+        const inFlight = window.webContents.executeJavaScript("window.hcmDesktop.read('workflow/result')");
+        inFlight.catch(() => {});
+        await waitForBackendReply(admitted);
         mayHide = true;
         window.close();
         assert.equal(window.isDestroyed(), false);
         assert.equal(window.isVisible(), false);
         assert.equal(backend.current(), original);
+        fs.writeFileSync(releaseReply, '');
+        assert.equal((await inFlight).status, 200);
+        assert.equal(window.isVisible(), false);
+        assert.equal(fs.readFileSync(admitted, 'utf8'), 'reply admitted\n');
+        fs.unlinkSync(hold);
         window.show();
         assert.equal(await window.webContents.executeJavaScript(
             "window.hcmDesktop.read('workflow/result').then(result => result.status)"
         ), 200);
     } finally {
+        fs.writeFileSync(releaseReply, '');
         window?.destroy();
         const started = Date.now();
         let timeout;

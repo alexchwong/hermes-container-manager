@@ -6,9 +6,9 @@ Run commands from the checkout root. Use Python 3.12 or later and python3-yaml o
 
 The short package guard checks run shared and exclusive opens, interrupted marker refusal and retry after release. Use `PYTHONPATH=tests:. python3 -m unittest test_package_guard` for the Linux executable, including a reader that outlives its launcher. The native Windows guard cases run in `tests/windows-offline.ps1` on Windows. On Linux that script compiles the Windows guard source.
 
-Run `PYTHONPATH=tests:. python3 -m unittest test_desktop_session test_server` on Ubuntu for the private desktop backend and existing API regressions. The desktop cases use OpenSSL and Node to check the inherited readiness pipe, pinned TLS, request framing, browser refusal and session contention over loopback. Run `node tests/desktop-readiness.cjs` for the main process's readiness frame validation.
+Run `PYTHONPATH=tests:. python3 -m unittest test_desktop_session test_server` on Ubuntu for the private desktop backend and existing API regressions. The desktop cases use OpenSSL and Node to check the inherited readiness pipe, pinned TLS, request framing, browser refusal, session contention and refusal of a previous backend's token and approval over loopback. Run `node tests/desktop-readiness.cjs` for the main process's readiness frame validation.
 
-With the verified Electron version from `desktop/electron-release.json`, run `electron --ozone-platform=headless tests/desktop-window-smoke.cjs` on Linux to exercise the sandboxed window, the existing manager assets and a scoped read from the real private backend.
+With the verified Electron version from `desktop/electron-release.json`, run `electron --ozone-platform=headless tests/desktop-window-smoke.cjs` on Linux. The smoke test opens the sandboxed manager and verifies that one scoped backend reply completes while the window is hidden.
 
 The Ubuntu push check builds and installs the actual DEB on a disposable Ubuntu 24.04 runner. It verifies the fixed entry with Chromium sandboxing, private publication and a refused removal while HCM holds the guard. The Windows push check builds the EXE from the pinned distribution, pairs it with the ordinary Ubuntu owner and exercises the fixed launcher, NTFS publication and private key ACL checks. Both fixtures require disposable runners.
 

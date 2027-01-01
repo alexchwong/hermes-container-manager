@@ -15,9 +15,11 @@ import unittest
 
 
 class DesktopSessionTest(unittest.TestCase):
-    def backend_command(self):
+    def backend_command(self, *, terminal_fixture=False):
+        fixture = ("from hcm import server; server.privileged_terminal = lambda _: '/usr/bin/false'; "
+                   if terminal_fixture else "")
         return [sys.executable, "-c",
-                "from pathlib import Path; from sys import argv; "
+                fixture + "from pathlib import Path; from sys import argv; "
                 "from hcm.desktop_session import serve_desktop; "
                 "serve_desktop(Path(argv[1]), Path(argv[2]), 'Native Ubuntu')",
                 str(self.home), str(self.state)]
@@ -26,31 +28,35 @@ class DesktopSessionTest(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.state = self.home / "state"
         self.state.mkdir(mode=0o700)
+        self.backend, self.ready = self.start_backend()
+        self.authority = f"127.0.0.1:{self.ready['port']}"
+
+    def start_backend(self, *, terminal_fixture=False):
         # Use the real pipe and backend. Host support is separately checked by
         # desktop_session.main before it enters this session.
-        self.backend = self.enterContext(subprocess.Popen(
-            self.backend_command(),
+        backend = self.enterContext(subprocess.Popen(
+            self.backend_command(terminal_fixture=terminal_fixture),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         ))
-        self.addCleanup(self.finish_backend)
+        self.addCleanup(self.finish_backend, backend)
         with selectors.DefaultSelector() as selector:
-            selector.register(self.backend.stdout, selectors.EVENT_READ)
+            selector.register(backend.stdout, selectors.EVENT_READ)
             started = time.monotonic()
             self.assertTrue(selector.select(15),
                             f"Desktop readiness timed out after {time.monotonic() - started:.2f}s (limit 15s)")
-            self.ready = json.loads(self.backend.stdout.readline(2048))
-        self.assertEqual(self.ready["pid"], self.backend.pid)
-        self.authority = f"127.0.0.1:{self.ready['port']}"
+            ready = json.loads(backend.stdout.readline(2048))
+        self.assertEqual(ready["pid"], backend.pid)
+        return backend, ready
 
-    def finish_backend(self):
-        self.backend.stdin.close()
+    def finish_backend(self, backend):
+        backend.stdin.close()
         started = time.monotonic()
         try:
-            self.assertEqual(self.backend.wait(timeout=5), 0)
+            self.assertEqual(backend.wait(timeout=5), 0)
         except subprocess.TimeoutExpired:
-            self.backend.kill()
+            backend.kill()
             self.fail(f"Desktop pipe shutdown timed out after {time.monotonic() - started:.2f}s (limit 5s)")
-        self.assertEqual(self.backend.stdout.read(2048), b"")
+        self.assertEqual(backend.stdout.read(2048), b"")
 
     def request(self, request, *, with_body=False):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -104,6 +110,40 @@ class DesktopSessionTest(unittest.TestCase):
         self.assertEqual(competing.returncode, 1)
         self.assertEqual(competing.stdout, b"")
         self.assertIn(b"HCM already owns this session", competing.stderr)
+
+    def test_replacement_backend_rejects_previous_token_and_approval(self):
+        def post(route, payload, token):
+            body = json.dumps(payload)
+            request = (f"POST /api/managed/{route} HTTP/1.0\r\nHost: {self.authority}\r\n"
+                       f"Origin: hcm://desktop\r\nX-HCM-Token: {token}\r\n"
+                       f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n{body}")
+            return self.request(request, with_body=True)
+
+        # Simulate terminal availability only. A real terminal must never be
+        # launched by this test, even if stale approval is accepted by mistake.
+        self.finish_backend(self.backend)
+        self.backend, original = self.start_backend(terminal_fixture=True)
+        self.ready = original
+        self.authority = f"127.0.0.1:{original['port']}"
+        status, plan = post("plan", {"operation": "inspect-storage"}, original["token"])
+        self.assertEqual(status, 200)
+        self.assertEqual(plan["operation"], "inspect-storage")
+        old_code = plan["code"]
+        self.finish_backend(self.backend)
+        self.backend, self.ready = self.start_backend(terminal_fixture=True)
+        self.authority = f"127.0.0.1:{self.ready['port']}"
+        self.assertNotEqual(self.ready["token"], original["token"])
+        self.assertNotEqual(self.ready["certificateSha256"], original["certificateSha256"])
+
+        status, fresh_plan = post("plan", {"operation": "inspect-storage"}, self.ready["token"])
+        self.assertEqual(status, 200)
+        self.assertNotEqual(fresh_plan["code"], old_code)
+        self.assertEqual(post("apply", {"code": fresh_plan["code"]}, original["token"])[0], 403)
+        status, refusal = post("apply", {"code": old_code}, self.ready["token"])
+        self.assertEqual(status, 409)
+        self.assertIn("Review this plan", refusal["error"])
+        self.assertEqual(list(self.state.glob("privilege-*.json")), [])
+        self.assertIsNone(self.backend.poll())
 
     def test_quit_refuses_an_independent_role_then_stops_after_release(self):
         request = (f"POST /api/native/quit HTTP/1.0\r\nHost: {self.authority}\r\n"
