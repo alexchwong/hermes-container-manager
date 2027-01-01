@@ -247,20 +247,32 @@ def exercise_role(server, pin, checks, role):
                 assert post("native/quit")[0] == 409
                 assert post("managed/desktop", body)[0] in (200, 202)
                 assert role not in server.desktop_processes
-            assert post("managed/desktop", body)[0] == 202
-            worker = server.desktop_processes[role]
-            assert post("native/quit-check")[0] == 409
-            started = time.monotonic()
-            while True:
-                assert worker.poll() is None
-                connection, status = open_gateway(role, "status", token)
-                connection.close()
-                if status.get("status") == "connected":
-                    break
-                elapsed = time.monotonic() - started
-                if elapsed > 140:
-                    raise RuntimeError(f"{role} did not connect after {elapsed:.1f}s (limit 140s)")
-                time.sleep(.5)
+            # The other role is open from startup until this one connects.
+            other = {"local": "cloud", "cloud": "local"}[role]
+            published = (active.parent.parent / "current").stat().st_ino, sorted(os.listdir(active.parent))
+            with desktop_lock(state, other) as acquired:
+                assert acquired
+                server.tools_status = None
+                server.initial_adoption()
+                assert server.tools_status == "ready"
+                assert post("managed/desktop", body)[0] == 202
+                worker = server.desktop_processes[role]
+                assert other not in server.desktop_processes
+                # Name the starting role, because the other lock refuses Quit too.
+                status, refusal = post("native/quit-check")
+                assert status == 409 and f"Close {role.title()} Hermes Desktop" in refusal["error"]
+                started = time.monotonic()
+                while True:
+                    assert worker.poll() is None
+                    connection, status = open_gateway(role, "status", token)
+                    connection.close()
+                    if status.get("status") == "connected":
+                        break
+                    elapsed = time.monotonic() - started
+                    if elapsed > 140:
+                        raise RuntimeError(f"{role} did not connect after {elapsed:.1f}s (limit 140s)")
+                    time.sleep(.5)
+                assert published == ((active.parent.parent / "current").stat().st_ino, sorted(os.listdir(active.parent)))
             assert post("managed/desktop", body) == (200, {"status": "already-open"})
             assert server.desktop_processes[role] is worker
             assert post("native/quit")[0] == 409

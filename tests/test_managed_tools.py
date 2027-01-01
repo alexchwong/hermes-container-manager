@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -93,6 +95,37 @@ class ManagedToolsTest(unittest.TestCase):
         # The unbuilt source verifier has no inventory and trusts nothing.
         with self.assertRaises(ValueError):
             runpy.run_path(str(ROOT / "packaging/hcm-managed-tools"))["official_manifest"](version)
+
+    def test_command_refusals_give_advice_without_a_traceback_or_private_path(self):
+        runpy.run_path(str(ROOT / "tools/build-deb.py"))["stage_backend"](self.root / "stage")
+        backend = self.root / "stage/backend"
+        state = self.root / "xdg/hermes-config-manager"
+        state.mkdir(mode=0o700, parents=True)
+        # Run the whole command. Only the account's home directory is replaced.
+        command = ("import pwd, runpy, sys, types; home = sys.argv[1]; del sys.argv[:2]; "
+                   "pwd.getpwuid = lambda _: types.SimpleNamespace(pw_dir=home); "
+                   "runpy.run_path(sys.argv[0], run_name='__main__')")
+
+        def refuse(*arguments):
+            result = subprocess.run(
+                [sys.executable, "-I", "-c", command, str(self.home),
+                 str(backend / "packaging/hcm-managed-tools"), *arguments],
+                env={"XDG_STATE_HOME": str(state.parent), "PATH": "/usr/bin:/bin"}, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertNotIn(str(self.root), result.stderr)
+            return result.stderr
+
+        session = self.bootstrap["session_lock"]
+        with session(state, self.owner):
+            self.assertEqual(refuse("remove"), "Use Quit in HCM and wait for other managed maintenance before using this command.\n")
+        for role in ("local", "cloud"):
+            with session(state, self.owner, f"desktop-{role}.lock"):
+                self.assertEqual(refuse("role", role), "The selected Desktop is open or starting. Use its existing window.\n")
+            self.assertEqual(refuse("role", role), self.bootstrap["REPAIR"] + "\n")
+        (backend / "managed-tools/hcm/privilege.py").write_bytes(b"changed")
+        self.assertEqual(refuse("remove"), self.bootstrap["REPAIR"] + "\n")
+        self.assertFalse(list(state.glob("*.json")))
 
     def test_earlier_version_verifies_from_the_inventory_kept_beside_the_verifier(self):
         stage = runpy.run_path(str(ROOT / "tools/build-deb.py"))["stage_backend"]

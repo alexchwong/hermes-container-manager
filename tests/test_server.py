@@ -9,7 +9,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 from hcm import desktop_client as desk, privilege as priv
 from hcm.server import LocalServer
@@ -244,6 +244,41 @@ class LocalSessionTest(unittest.TestCase):
         self.assertEqual(saved(records + other), {"interrupted"})
         app.prepare_native_quit(commit=False)
         app.prepare_native_quit()
+
+    def test_refused_rescan_leaves_a_never_started_review_unclaimed(self):
+        app = self.server
+        app.native_connections = 1
+        state = app.workspace.state
+        installed = patch("hcm.server.inventory.managed_installation", return_value="Installed")
+        healthy = patch("hcm.server.workflow_status", return_value={})
+        for name, refusal in (
+                ("unhealthy", patch("hcm.server.workflow_status", side_effect=ValueError("unhealthy"))),
+                ("incomplete", patch("hcm.server.inventory.managed_installation", return_value="Incomplete"))):
+            with self.subTest(name=name), installed, healthy:
+                plan = {"kind": "managed", "operation": "dispatch", "nonce": name}
+                code = priv.code_for(plan)
+                path, claim = state / f"privilege-{code}.json", state / ("claim-" + code)
+                priv.write_record(path, {"status": "pending", "plan": plan})
+                with refusal, self.assertRaises(ValueError):
+                    app.reconcile_interruptions()
+                self.assertFalse(claim.exists())
+                self.assertEqual(json.loads(path.read_text()), {"status": "pending", "plan": plan})
+                with self.assertRaises(ValueError):
+                    app.prepare_native_quit(commit=False)
+                # Once healthy, the same Ubuntu session settles it.
+                app.reconcile_interruptions()
+                settled = path.read_bytes()
+                self.assertEqual(json.loads(settled)["status"], "interrupted")
+                self.assertIn("Outcome unknown", json.loads(settled)["message"])
+                self.assertTrue(claim.exists())
+                app.reconcile_interruptions()
+                with (patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+                      patch("hcm.privilege.open", mock_open(), create=True),
+                      patch.object(priv, "current_plan") as proceed):
+                    self.assertEqual(priv.run(state, code), 1)
+                proceed.assert_not_called()
+                self.assertEqual(path.read_bytes(), settled)
+                app.prepare_native_quit(commit=False)
 
     def test_rescan_needs_desktop_locks_only_for_a_stranded_record(self):
         from hcm.desktop_client import DesktopBusy, desktop_lock

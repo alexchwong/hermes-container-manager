@@ -844,16 +844,14 @@ class LocalServer(ThreadingHTTPServer):
                     raise ValueError("Operation evidence changed. Review the installation and recovery records.")
                 # A permanent claim alone says nothing about descendants. Only
                 # a never-started review or a verified boot boundary suffices.
-                safe = False
+                safe = unstarted = False
                 if match[1] == "privilege":
                     claim = state / ("claim-" + code)
                     try:
                         fd = os.open(claim, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                     except FileNotFoundError:
                         if plan and entry == {"status": "pending", "plan": plan}:
-                            os.close(os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-                            sync_record_directory(state)
-                            safe = True
+                            safe = unstarted = True
                     else:
                         with os.fdopen(fd, "rb") as stream:
                             info = os.fstat(fd)
@@ -905,6 +903,11 @@ class LocalServer(ThreadingHTTPServer):
                     raise ValueError("Operation evidence changed. Check Activity and rescan.")
                 interrupted = {**entry, "status": "interrupted", "previousStatus": entry["status"],
                                "message": "Outcome unknown. Inspect affected files and review recovery before retrying."}
+                if unstarted:
+                    # Claim last. A refusal above must leave the review unclaimed,
+                    # or the next rescan would take it for a started one.
+                    os.close(os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                    sync_record_directory(state)
                 try:
                     write_record(path, interrupted, durable=True)
                 except OSError:
