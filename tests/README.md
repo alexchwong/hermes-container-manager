@@ -101,6 +101,8 @@ After the audit, use `installed-ubuntu:desktop-shell` or `installed-wsl:desktop-
 
 After native Ubuntu package removal, `desktop-shell` launches each role from its retained menu entry and checks that reinstall refuses while that Desktop remains connected. The Local gateway uses the installed service's reviewed synthetic Ollama assignment.
 
+Windows `desktop-shell` also uninstalls while the selected Ubuntu registration is still present. It checks the retained files before and after a verified WSL reboot, uses the independent command to review and cancel keep-data removal, and retries the Windows install against the same registration.
+
 The Windows shell part starts the packaged backend independently after the manager exits and holds its private pipes open. The installer must refuse replacement at the WSL guard, preserve both installed manifests and succeed once the backend's input pipe closes.
 
 Both native shell parts publish a 257 MiB fixture through the installed output helper and check the saved length and SHA-256. The `restore-reinstall` part exercises the portable ZIP export and reimport.

@@ -1,9 +1,11 @@
 #!/bin/bash
 # Provision the official managed Agent only on a disposable Ubuntu runner.
 set -euo pipefail
-[[ $(id -u) == 0 && ${1:-} == --disposable && $# == 3 ]]
+[[ $(id -u) == 0 && ${1:-} == --disposable && $# -ge 3 && $# -le 4 ]]
 owner=$2
 backend=$3
+mode=${4:-desktop}
+[[ $mode == desktop || $mode == retained-tools ]]
 home=$(getent passwd "$owner" | cut -d: -f6)
 [[ -n $home && ! -e /var/lib/hermes-config-manager && -d $backend/hcm ]]
 apt-get update -qq
@@ -34,6 +36,8 @@ if uname -r | grep -qi wsl2; then
 fi
 runuser -u "$owner" -- mkdir -m 700 -p "$state"
 SUDO_UID=$(id -u "$owner") /usr/bin/python3 -I -B "$backend/hcm/managed_service.py" install "$state"
+systemctl is-active --quiet hermes-config-manager.service
+if [[ $mode == retained-tools ]]; then exit 0; fi
 runuser -u "$owner" -- /usr/bin/python3 -I -B - "$backend" "$state" <<'PY'
 import json
 from pathlib import Path

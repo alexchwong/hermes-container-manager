@@ -81,6 +81,43 @@ function Install-Pair([string]$Registration, [string]$Label) {
     }
 }
 
+function Open-InstalledManager {
+    $link = Join-Path ([Environment]::GetFolderPath('Programs')) "$title.lnk"
+    Start-Process -FilePath $link
+    Wait-DesktopCondition 'Windows Start menu launched the verified paired manager' 45 {
+        Get-Process -Name electron -ErrorAction SilentlyContinue | Where-Object {
+            $_.Path -eq (Join-Path $root 'electron.exe') -and $_.MainWindowTitle -ceq $title
+        } | Select-Object -First 1
+    }
+}
+
+function Close-InstalledManager($Manager) {
+    $keys = New-Object -ComObject WScript.Shell
+    if (!$keys.AppActivate($Manager.Id)) { throw 'Could not focus the installed HCM manager.' }
+    $keys.SendKeys('^q')
+    Click-SetupButton 'Quit'
+    Wait-DesktopCondition 'Voluntary quit of the paired Windows manager' 25 {
+        if ($Manager.HasExited) { $true }
+    } | Out-Null
+    Wait-DesktopCondition 'Windows launcher exited after voluntary quit' 10 {
+        $launchers = @(Get-Process -Name 'hcm-desktop' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -ieq (Join-Path $root 'hcm-desktop.exe') })
+        if (!$launchers.Count) { $true }
+    } | Out-Null
+}
+
+function Remove-InstalledPair([string]$Executable, [string]$Label) {
+    $remove = Start-Process -FilePath $Executable -ArgumentList '/uninstall' -PassThru
+    Click-SetupButton 'Remove HCM'
+    Complete-Setup $remove $Label 0
+    $entry = Join-Path ([Environment]::GetFolderPath('Programs')) "$title.lnk"
+    $app = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HermesContainerManager'
+    foreach ($path in @($root, $entry, $app, (Join-Path $state 'installed-pair.json'),
+            (Join-Path $state 'package-transaction.json'))) {
+        if (Test-Path -LiteralPath $path) { throw "$Label left an HCM application entry or transaction record." }
+    }
+}
+
 function Confirm-SurvivingBackendRefusesReplacement([string]$Registration) {
     $backend = '/home/hcm-launch/.local/share/hermes-container-manager/backend'
     $guard = '/home/hcm-launch/.local/state/hcm-package/hcm-package-guard'
@@ -169,13 +206,7 @@ Invoke-FixtureWsl --terminate $distro
 $repair = Start-Process -FilePath $Installer -ArgumentList '/repair' -PassThru
 Click-SetupButton 'Continue'
 Complete-Setup $repair 'Windows repair of a registered, stopped Ubuntu copy' 0
-$link = Join-Path ([Environment]::GetFolderPath('Programs')) "$title.lnk"
-Start-Process -FilePath $link
-$manager = Wait-DesktopCondition 'Windows Start menu launched the verified paired manager' 45 {
-    Get-Process -Name electron -ErrorAction SilentlyContinue | Where-Object {
-        $_.Path -eq (Join-Path $root 'electron.exe') -and $_.MainWindowTitle -ceq $title
-    } | Select-Object -First 1
-}
+$manager = Open-InstalledManager
 $before = Get-FileHash -LiteralPath (Join-Path $root 'host-files.json')
 $busy = Start-Process -FilePath $Installer -ArgumentList '/uninstall' -PassThru
 # The stable guard refuses before opening the setup controller.
@@ -193,27 +224,11 @@ Complete-Setup $busy 'Refusal during active Windows session' 1
 if ((Get-FileHash -LiteralPath (Join-Path $root 'host-files.json')).Hash -ne $before.Hash) {
     throw 'Busy refusal changed the installed host.'
 }
-$keys = New-Object -ComObject WScript.Shell
-if (!$keys.AppActivate($manager.Id)) { throw 'Could not focus the installed HCM manager.' }
-$keys.SendKeys('^q')
-Click-SetupButton 'Quit'
-Wait-DesktopCondition 'Voluntary quit of the paired Windows manager' 25 {
-    if ($manager.HasExited) { $true }
-} | Out-Null
-Wait-DesktopCondition 'Windows launcher exited after voluntary quit' 10 {
-    $launchers = @(Get-Process -Name 'hcm-desktop' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -ieq (Join-Path $root 'hcm-desktop.exe') })
-    if (!$launchers.Count) { $true }
-} | Out-Null
+Close-InstalledManager $manager
 Confirm-SurvivingBackendRefusesReplacement $registration
 # This is the freshly created, disposable CI registration, with fixture files only.
 Invoke-FixtureWsl --unregister $distro
-$remove = Start-Process -FilePath $Installer -ArgumentList '/uninstall' -PassThru
-Click-SetupButton 'Remove HCM'
-Complete-Setup $remove 'Windows uninstall after proven registration absence' 0
-if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath (Join-Path $state 'package-transaction.json'))) {
-    throw 'The verified Windows-only removal left an application or transaction marker.'
-}
+Remove-InstalledPair $Installer 'Windows uninstall after proven registration absence'
 Write-Output 'PASS: actual EXE paired installation, Start menu launch, busy refusal and removal after proven WSL absence'
 
 Invoke-FixtureWsl -d $replacement -u hcm-launch --exec sh -ec 'test -f ~/fixture-retained; test ! -e ~/.local/share/hermes-container-manager'
@@ -281,3 +296,35 @@ const { windowsOutputParent } = require('./desktop/native-output.cjs');
     }
     Remove-Item -LiteralPath $storageFixture -Recurse
 }
+
+# This registration survives normal uninstall. Exercise its retained tools
+# independently of the earlier case where the first registration is absent.
+$source = (Invoke-FixtureWsl -d $replacement --exec wslpath -a (Get-Location).Path | Out-String).Trim()
+$backend = '/home/hcm-launch/.local/share/hermes-container-manager/backend'
+Invoke-FixtureWsl -d $replacement -u root --cd $source --exec bash tests/prepare-native-continuity.bash --disposable hcm-launch $backend retained-tools
+$manager = Open-InstalledManager
+Wait-DesktopCondition 'Publication of independent WSL removal and role entries' 30 {
+    $published = Invoke-FixtureWsl -d $replacement --exec sh -c 'if test -x ~/.local/bin/hermes-managed-remove && test -f ~/.local/share/applications/hcm-hermes-local.desktop && test -f ~/.local/share/applications/hcm-hermes-cloud.desktop; then printf ready; fi'
+    if (($published | Out-String).Trim() -ceq 'ready') { $true }
+} | Out-Null
+Close-InstalledManager $manager
+$retained = (Invoke-FixtureWsl -d $replacement --cd $source --exec bash tests/wsl-retained-tools.bash --disposable installed | Out-String).Trim()
+$bootBefore = (Invoke-FixtureWsl -d $replacement --exec cat /proc/sys/kernel/random/boot_id | Out-String).Trim()
+Remove-InstalledPair (Join-Path $state 'hermes-container-manager-setup.exe') 'Windows uninstall with a retained Ubuntu registration'
+if ((RegistrationId $replacement) -cne $replacementId) { throw 'The reviewed Ubuntu registration changed during uninstall.' }
+$removed = (Invoke-FixtureWsl -d $replacement --cd $source --exec bash tests/wsl-retained-tools.bash --disposable removed | Out-String).Trim()
+if (!$retained -or $retained -cne $removed) { throw 'Normal uninstall changed the independent launcher, icons or owner fixture.' }
+
+Invoke-FixtureWsl --shutdown
+$bootAfter = (Invoke-FixtureWsl -d $replacement --exec cat /proc/sys/kernel/random/boot_id | Out-String).Trim()
+if ($bootBefore -notmatch '^[a-f0-9-]{36}$' -or $bootAfter -notmatch '^[a-f0-9-]{36}$' -or $bootBefore -ceq $bootAfter) {
+    throw 'The fixture did not establish a new WSL kernel boot after package removal.'
+}
+Wait-DesktopCondition 'Protected service restarted in retained Ubuntu' 60 {
+    $service = Invoke-FixtureWsl -d $replacement --exec sh -c 'if systemctl is-active --quiet hermes-config-manager.service; then printf ready; fi'
+    if (($service | Out-String).Trim() -ceq 'ready') { $true }
+} | Out-Null
+$afterReview = (Invoke-FixtureWsl -d $replacement --cd $source --exec bash tests/wsl-retained-tools.bash --disposable review | Out-String).Trim()
+if ($afterReview -cne $retained) { throw 'Reboot or cancelled removal review changed the independent files.' }
+Install-Pair $replacementId 'Reinstall after retained WSL tools survived a reboot'
+Write-Output 'PASS: normal Windows uninstall retained the registered WSL tools across reboot and accepted an idle reinstall'
