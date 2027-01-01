@@ -86,7 +86,13 @@ async function digest(file) {
 
 class PackageCheckRefused extends Error {
     constructor(phase) {
-        super(REPAIR);
+        const messages = {
+            'worker-busy': 'Close both Hermes Desktop roles in the paired Ubuntu distribution. Use Quit in HCM, then retry the installer.',
+            'worker-owner': 'Choose a supported Ubuntu WSL2 distribution that starts as the ordinary Ubuntu owner. Then retry the installer.',
+            'worker-platform': 'Choose a supported Ubuntu 24.04 WSL2 distribution and retry the installer.',
+            'worker-openssl': 'Install OpenSSL in the owning Ubuntu distribution, then retry the installer.',
+        };
+        super(messages[phase] ?? REPAIR);
         this.phase = phase;
     }
 }
@@ -159,7 +165,10 @@ function wslLease(worker, registration) {
                 } catch {
                     throw new PackageCheckRefused('worker-invalid-response');
                 }
-                if (result?.status === 'refused') {
+                if (!result || typeof result !== 'object' || Array.isArray(result)) {
+                    throw new PackageCheckRefused('worker-invalid-response');
+                }
+                if (result.status === 'refused') {
                     const reasons = ['worker-owner', 'worker-platform', 'worker-openssl', 'worker-busy', 'worker-validation'];
                     throw new PackageCheckRefused(reasons.includes(result.reason) ? result.reason : 'worker-validation');
                 }
@@ -196,40 +205,62 @@ async function choose(registrations, detail) {
 async function shortcuts(operation, preferred) {
     const script = String.raw`
 $ErrorActionPreference = 'Stop'
-$link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Hermes Container Manager.lnk'
-$entry = Join-Path $env:HCM_SETUP_ROOT 'hcm-desktop.exe'
-$menu = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
-$owned = $menu.TargetPath -ieq $entry -and $menu.Arguments -cmatch '^--wsl-registration=[a-f0-9-]{36}$'
-$uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HermesContainerManager'
-$command = '"' + $env:HCM_SETUP_MAINTENANCE + '" /uninstall'
-if ($env:HCM_SETUP_REMOVE -eq '1') {
-    if ((Test-Path -LiteralPath $link) -and $owned) { Remove-Item -LiteralPath $link }
-    if ((Test-Path -LiteralPath $uninstall) -and (Get-ItemProperty -LiteralPath $uninstall).UninstallString -ceq $command) {
-        Remove-Item -LiteralPath $uninstall
+$remove = $env:HCM_SETUP_REMOVE -eq '1'
+try {
+    $option = if ($remove) { 'DoNotVerify' } else { 'Create' }
+    $programs = [Environment]::GetFolderPath('Programs', $option)
+    if (!$programs) { throw 'No Start menu folder for this user.' }
+    $link = Join-Path $programs 'Hermes Container Manager.lnk'
+    if (!$remove -or (Test-Path -LiteralPath $link)) {
+        $entry = Join-Path $env:HCM_SETUP_ROOT 'hcm-desktop.exe'
+        $menu = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+        $owned = $menu.TargetPath -ieq $entry -and $menu.Arguments -cmatch '^--wsl-registration=[a-f0-9-]{36}$'
+        if ($remove -and $owned) {
+            Remove-Item -LiteralPath $link
+        } elseif (!$remove -and $env:HCM_SETUP_REGISTRATION -and (!(Test-Path -LiteralPath $link) -or $owned)) {
+            $menu.TargetPath = $entry
+            $menu.Arguments = '--wsl-registration=' + $env:HCM_SETUP_REGISTRATION
+            $menu.Description = 'Hermes Container Manager'
+            $menu.Save()
+        }
     }
-} else {
-    if ($env:HCM_SETUP_REGISTRATION -and (!(Test-Path -LiteralPath $link) -or $owned)) {
-        $menu.TargetPath = $entry
-        $menu.Arguments = '--wsl-registration=' + $env:HCM_SETUP_REGISTRATION
-        $menu.Description = 'Hermes Container Manager'
-        $menu.Save()
+} catch { exit 31 }
+try {
+    $base = [Microsoft.Win32.Registry]::CurrentUser
+    $uninstall = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\HermesContainerManager'
+    $command = '"' + $env:HCM_SETUP_MAINTENANCE + '" /uninstall'
+    $key = if ($remove) { $base.OpenSubKey($uninstall, $true) } else { $base.CreateSubKey($uninstall) }
+    if ($null -eq $key) { exit 0 }
+    $removeKey = $false
+    try {
+        $existing = $key.GetValue('UninstallString', $null)
+        if ($remove -and $existing -ceq $command) {
+            $key.DeleteValue('UninstallString', $false)
+            if ($key.GetValue('DisplayName') -ceq 'Hermes Container Manager') { $key.DeleteValue('DisplayName', $false) }
+            if ($key.GetValue('InstallLocation') -ceq $env:HCM_SETUP_ROOT) { $key.DeleteValue('InstallLocation', $false) }
+            $removeKey = $key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0
+        } elseif (!$remove -and ($existing -ceq $command -or ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0))) {
+            $key.SetValue('DisplayName', 'Hermes Container Manager')
+            $key.SetValue('UninstallString', $command)
+            $key.SetValue('InstallLocation', $env:HCM_SETUP_ROOT)
+        }
+    } finally {
+        $key.Close()
     }
-    if (!(Test-Path -LiteralPath $uninstall)) { [void](New-Item -Path $uninstall) }
-    $existing = (Get-ItemProperty -LiteralPath $uninstall).UninstallString
-    if ($null -eq $existing -or $existing -ceq $command) {
-        Set-ItemProperty -LiteralPath $uninstall -Name DisplayName -Value 'Hermes Container Manager'
-        Set-ItemProperty -LiteralPath $uninstall -Name UninstallString -Value $command
-        Set-ItemProperty -LiteralPath $uninstall -Name InstallLocation -Value $env:HCM_SETUP_ROOT
-    }
-}
-
+    if ($removeKey) { $base.DeleteSubKey($uninstall, $false) }
+} catch { exit 32 }
 `;
-    await run(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
-        windowsHide: true, timeout: 10000, env: { ...process.env, HCM_SETUP_ROOT: root, HCM_SETUP_MAINTENANCE: maintenanceExe,
-            HCM_SETUP_REMOVE: operation === 'remove' ? '1' : '0', HCM_SETUP_REGISTRATION: preferred?.id || '' },
-    });
+    try {
+        await run(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+            windowsHide: true, timeout: 10000, env: { ...process.env, HCM_SETUP_ROOT: root, HCM_SETUP_MAINTENANCE: maintenanceExe,
+                HCM_SETUP_REMOVE: operation === 'remove' ? '1' : '0', HCM_SETUP_REGISTRATION: preferred?.id || '' },
+        });
+    } catch (error) {
+        const phase = error.code === 31 ? 'windows-start-menu' :
+            error.code === 32 ? 'windows-app-inventory' : 'windows-registration';
+        throw new PackageCheckRefused(phase);
+    }
 }
-
 
 async function updateMaintenance(prior, pending) {
     await regular(sourceExe);
@@ -372,10 +403,14 @@ async function install() {
             await shortcuts(operation, null);
             await fs.rm(installedFile, { force: true });
         } else {
+            checkpoint = 'retain-maintenance-entry';
             const maintenance = await updateMaintenance(prior, pending);
+            checkpoint = 'update-registration';
             await shortcuts(operation, chosen ?? selected.present[0]);
+            checkpoint = 'write-pair-receipt';
             await writeRecord(installedFile, { sid, host: packaged.host, linux: packaged.linux, maintenance, affected: marker.affected });
         }
+        checkpoint = 'release-wsl-guard';
         for (const lease of leases) if ((await lease.send({phase: 'release'})).status !== 'complete') throw new Error(REPAIR);
         await fs.unlink(markerFile);
         checkpoint = 'complete';
@@ -395,8 +430,9 @@ app.whenReady().then(async () => {
             const reason = error instanceof PackageCheckRefused ? error.phase : undefined;
             await writeRecord(outcomeFile, {status: 'refused', phase: checkpoint, reason}).catch(() => {});
         } else {
-            dialog.showErrorBox(TITLE, error?.message?.includes('verified') || error?.message?.startsWith('Install a supported') ?
-                error.message : REPAIR);
+            const known = error instanceof PackageCheckRefused || error?.message?.includes('verified') ||
+                error?.message?.startsWith('Install a supported');
+            dialog.showErrorBox(TITLE, known ? error.message : REPAIR);
         }
         app.exit(1);
     }

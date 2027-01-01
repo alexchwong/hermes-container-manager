@@ -56,7 +56,7 @@ function Install-Pair([string]$Registration, [string]$Label) {
         if (Test-Path -LiteralPath $result) {
             $evidence = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json
             if ($evidence.phase -cmatch '^[a-z-]{1,32}$') { Write-Output "Windows installer stopped at $($evidence.phase)." }
-            if ($evidence.reason -cmatch '^(host-tree|worker)-[a-z-]{1,20}$') { Write-Output "Package check refused at $($evidence.reason)." }
+            if ($evidence.reason -cmatch '^(host-tree|worker|windows)-[a-z-]{1,20}$') { Write-Output "Package check refused at $($evidence.reason)." }
         }
         throw
     }
@@ -66,6 +66,18 @@ function Install-Pair([string]$Registration, [string]$Label) {
     $receipt = Get-Content -LiteralPath (Join-Path $state 'installed-pair.json') -Raw | ConvertFrom-Json
     if ($receipt.affected.Count -ne 1 -or $receipt.affected[0].id -cne $Registration) {
         throw 'The receipt did not identify the reviewed Ubuntu registration.'
+    }
+    $entry = Join-Path ([Environment]::GetFolderPath('Programs')) "$title.lnk"
+    if (!(Test-Path -LiteralPath $entry -PathType Leaf)) { throw 'The installed Start menu entry is missing.' }
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($entry)
+    if ($shortcut.TargetPath -ine (Join-Path $root 'hcm-desktop.exe') -or
+        $shortcut.Arguments -cne "--wsl-registration=$Registration") {
+        throw 'The installed Start menu entry did not bind the exact launcher and registration.'
+    }
+    $maintenance = Join-Path $state 'hermes-container-manager-setup.exe'
+    $app = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HermesContainerManager'
+    if (!(Test-Path -LiteralPath $maintenance -PathType Leaf) -or $app.UninstallString -cne ('"' + $maintenance + '" /uninstall')) {
+        throw 'The installed Windows Apps entry did not point to the verified maintenance executable.'
     }
 }
 

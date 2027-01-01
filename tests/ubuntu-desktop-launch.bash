@@ -10,8 +10,10 @@ guard=/var/lib/hcm-package
 
 tmp=$(mktemp -d)
 pid=
+role_display=
 cleanup() {
     if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi
+    if [[ -n $role_display ]]; then kill "$role_display" 2>/dev/null || true; fi
     rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -35,7 +37,7 @@ if [[ $mode == desktop-terminal ]]; then
     sudo bash tests/run-native-terminal.bash --disposable
     exit
 fi
-if [[ $mode == desktop-continuity ]]; then
+if [[ $mode == desktop-continuity || $mode == desktop-shell ]]; then
     sudo bash tests/prepare-native-continuity.bash --disposable "$(id -un)" "$root/backend"
 fi
 for role in local cloud; do
@@ -48,7 +50,7 @@ done
 export XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state"
 export XDG_DATA_HOME="$tmp/data"
 mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME"
-if [[ $mode == desktop-continuity ]]; then
+if [[ $mode == desktop-continuity || $mode == desktop-shell ]]; then
     export XDG_STATE_HOME="$HOME/.local/state"
 fi
 node - "$tmp" <<'JS'
@@ -119,25 +121,39 @@ while (( SECONDS - start < 30 )); do
                 echo "PASS: fixed Ubuntu launcher displayed the manager with Chromium sandbox enabled"
                 echo "PASS: Ubuntu package removal refused a live manager without blocking the installed pair"
                 if [[ $mode == desktop-continuity ]]; then
-                    before=$(sudo python3 tests/native-continuity-snapshot.py "$(id -un)")
                     browser_pid=$(DISPLAY="$display" XAUTHORITY="$auth" xdotool getwindowpid "$id")
-                    DISPLAY="$display" XAUTHORITY="$auth" xdotool windowclose "$id"
-                    sleep 185
-                    DISPLAY="$display" XAUTHORITY="$auth" /usr/bin/hermes-container-manager >/dev/null 2>&1 &
-                    activation=$SECONDS
-                    while (( SECONDS - activation < 15 )); do
-                        if DISPLAY="$display" XAUTHORITY="$auth" xdotool search --onlyvisible --name '^Hermes Container Manager$' |
-                            grep -qx "$id"; then
-                            test "$(DISPLAY="$display" XAUTHORITY="$auth" xdotool getwindowpid "$id")" = "$browser_pid"
-                            after=$(sudo python3 tests/native-continuity-snapshot.py "$(id -un)")
-                            test "$before" = "$after"
-                            echo 'PASS: HCM, backend, live gateway and protected service retained their identities after 185 seconds'
-                            exit 0
+                    snapshot=(sudo python3 tests/native-continuity-snapshot.py "$(id -un)" "$root/backend")
+                    for desktop in closed open; do
+                        options=()
+                        if [[ $desktop == open ]]; then
+                            DISPLAY="$display" XAUTHORITY="$auth" gio launch \
+                                "$XDG_DATA_HOME/applications/hcm-hermes-cloud.desktop"
+                            options=(--desktop)
+                            before=$("${snapshot[@]}" "${options[@]}" --wait)
+                        else
+                            before=$("${snapshot[@]}")
                         fi
-                        sleep .2
+                        DISPLAY="$display" XAUTHORITY="$auth" xdotool windowclose "$id"
+                        sleep 185
+                        DISPLAY="$display" XAUTHORITY="$auth" /usr/bin/hermes-container-manager >/dev/null 2>&1 &
+                        activation=$SECONDS
+                        while (( SECONDS - activation < 15 )); do
+                            if DISPLAY="$display" XAUTHORITY="$auth" xdotool search --onlyvisible --name '^Hermes Container Manager$' |
+                                grep -qx "$id"; then
+                                break
+                            fi
+                            sleep .2
+                        done
+                        if (( SECONDS - activation >= 15 )); then
+                            echo "Ubuntu reactivation timed out after $((SECONDS - activation))s (limit 15s)." >&2
+                            exit 1
+                        fi
+                        test "$(DISPLAY="$display" XAUTHORITY="$auth" xdotool getwindowpid "$id")" = "$browser_pid"
+                        after=$("${snapshot[@]}" "${options[@]}")
+                        test "$before" = "$after"
+                        echo "PASS: HCM, backend, gateway and protected service survived 185 seconds with Desktop $desktop"
                     done
-                    echo "Ubuntu reactivation timed out after $((SECONDS - activation))s (limit 15s)." >&2
-                    exit 1
+                    exit 0
                 fi
                 if [[ $mode == desktop-shell ]]; then
                     if sudo dpkg -i "$tmp/hermes-container-manager.deb" >"$tmp/replace.log" 2>&1; then
@@ -157,6 +173,20 @@ while (( SECONDS - start < 30 )); do
                     test -x "$guard/hcm-package-guard" && test -x "$guard/hcm-managed-tools"
                     test ! -e "$guard/package-transaction.json"
                     echo 'PASS: idle replacement and removal retained the stable managed tools guard'
+                    menu="$XDG_DATA_HOME/applications/hcm-hermes-cloud.desktop"
+                    test ! -e "$root" && test -x "$HOME/.local/bin/hermes-managed-remove"
+                    test -f "$XDG_DATA_HOME/applications/hcm-hermes-local.desktop"
+                    timeout 210s xvfb-run -a bash -ec 'gio launch "$1"; sleep 200' bash "$menu" &
+                    role_display=$!
+                    sudo python3 tests/native-continuity-snapshot.py "$(id -un)" "$root/backend" \
+                        --after-uninstall --desktop --wait >/dev/null
+                    if sudo dpkg -i "$tmp/hermes-container-manager.deb" >"$tmp/role-replace.log" 2>&1; then
+                        echo 'The package installed while independent Cloud Desktop held the stable guard.' >&2
+                        exit 1
+                    fi
+                    grep -q 'HCM or Hermes Desktop is in use' "$tmp/role-replace.log"
+                    test ! -e "$root" && test ! -e "$guard/package-transaction.json"
+                    echo 'PASS: standalone Cloud Desktop opened from its menu after HCM removal and blocked reinstall'
                 fi
                 exit 0
             fi

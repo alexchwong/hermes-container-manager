@@ -220,40 +220,53 @@ try {
     }
     Assert-BackendLock
     Write-Output 'PASS: guarded Windows launcher displayed HCM with the ordinary WSL backend holding the session lock'
-    if ($Mode -eq 'desktop-continuity') {
-        $before = (wsl.exe -d $distro -u root --cd $source --exec python3 tests/native-continuity-snapshot.py hcm-launch).Trim()
-    }
-    if ([HcmWindowProbe]::Classify($window.Id, $true) -cne 'close-requested') {
-        throw 'Could not close the native HCM manager to verify its resident session.'
-    }
-    $watch.Restart()
-    while ([HcmWindowProbe]::Classify($window.Id) -ceq 'manager' -and $watch.Elapsed.TotalSeconds -lt 5) {
-        Start-Sleep -Milliseconds 100
-    }
-    if ([HcmWindowProbe]::Classify($window.Id) -ceq 'manager') {
-        throw "Closing the HCM manager did not hide it (limit 5s, elapsed $($watch.Elapsed.TotalSeconds)s)."
-    }
-    if ($start.HasExited -or $window.HasExited) { throw 'Closing the manager ended its guarded Windows process.' }
-    Assert-BackendLock
-    if ($Mode -eq 'desktop-continuity') {
-        Start-Sleep -Seconds 185
-        $running = @(wsl.exe --list --running --quiet | ForEach-Object { ($_ -replace '\x00','').Trim() })
-        if ($running -cnotcontains $distro) { throw 'The selected WSL registration stopped during the 185-second idle interval.' }
-    }
-    $activation = Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$id" -PassThru
-    $watch.Restart()
-    while ([HcmWindowProbe]::Classify($window.Id) -cne 'manager' -and $watch.Elapsed.TotalSeconds -lt 10) {
-        Start-Sleep -Milliseconds 100
-    }
-    if ([HcmWindowProbe]::Classify($window.Id) -cne 'manager' -or $start.HasExited -or $window.HasExited) {
-        throw "The second activation did not reveal the existing manager (limit 10s, elapsed $($watch.Elapsed.TotalSeconds)s)."
-    }
-    Assert-BackendLock
-    Write-Output 'PASS: closing and reopening HCM preserved the Windows manager and its WSL session lock'
-    if ($Mode -eq 'desktop-continuity') {
-        $after = (wsl.exe -d $distro -u root --cd $source --exec python3 tests/native-continuity-snapshot.py hcm-launch).Trim()
-        if ($before -cne $after) { throw 'A backend, protected service or gateway identity changed during the wait.' }
-        Write-Output 'PASS: Windows manager, WSL backend, real gateway and service survived the 185-second idle interval'
+    $controls = if ($Mode -eq 'desktop-continuity') { @('closed', 'open') } else { @('short') }
+    $backendSource = '/home/hcm-launch/.local/share/hermes-container-manager/backend'
+    foreach ($control in $controls) {
+        $snapshotOptions = @()
+        if ($control -eq 'open') {
+            $menu = '/home/hcm-launch/.local/share/applications/hcm-hermes-cloud.desktop'
+            $null = Start-Process -FilePath "$env:SystemRoot\System32\wsl.exe" -WindowStyle Hidden -ArgumentList @(
+                '--distribution', $distro, '--exec', '/usr/bin/env', 'WAYLAND_DISPLAY=wayland-0',
+                'XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir', '/usr/bin/gio', 'launch', $menu)
+            $snapshotOptions = @('--desktop')
+            $before = (wsl.exe -d $distro -u root --cd $source --exec python3 tests/native-continuity-snapshot.py hcm-launch $backendSource --desktop --wait).Trim()
+        } elseif ($control -eq 'closed') {
+            $before = (wsl.exe -d $distro -u root --cd $source --exec python3 tests/native-continuity-snapshot.py hcm-launch $backendSource).Trim()
+        }
+        if ([HcmWindowProbe]::Classify($window.Id, $true) -cne 'close-requested') {
+            throw 'Could not close the native HCM manager to verify its resident session.'
+        }
+        $watch.Restart()
+        while ([HcmWindowProbe]::Classify($window.Id) -ceq 'manager' -and $watch.Elapsed.TotalSeconds -lt 5) {
+            Start-Sleep -Milliseconds 100
+        }
+        if ([HcmWindowProbe]::Classify($window.Id) -ceq 'manager') {
+            throw "Closing the HCM manager did not hide it (limit 5s, elapsed $($watch.Elapsed.TotalSeconds)s)."
+        }
+        if ($start.HasExited -or $window.HasExited) { throw 'Closing the manager ended its guarded Windows process.' }
+        Assert-BackendLock
+        if ($control -ne 'short') {
+            Start-Sleep -Seconds 185
+            $running = @(wsl.exe --list --running --quiet | ForEach-Object { ($_ -replace '\x00','').Trim() })
+            if ($running -cnotcontains $distro) { throw 'The selected WSL registration stopped during the 185-second idle interval.' }
+        }
+        $activation = Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$id" -PassThru
+        $watch.Restart()
+        while ([HcmWindowProbe]::Classify($window.Id) -cne 'manager' -and $watch.Elapsed.TotalSeconds -lt 10) {
+            Start-Sleep -Milliseconds 100
+        }
+        if ([HcmWindowProbe]::Classify($window.Id) -cne 'manager' -or $start.HasExited -or $window.HasExited) {
+            throw "The second activation did not reveal the existing manager (limit 10s, elapsed $($watch.Elapsed.TotalSeconds)s)."
+        }
+        Assert-BackendLock
+        if ($control -eq 'short') {
+            Write-Output 'PASS: closing and reopening HCM preserved the Windows manager and its WSL session lock'
+        } else {
+            $after = (wsl.exe -d $distro -u root --cd $source --exec python3 tests/native-continuity-snapshot.py hcm-launch $backendSource @snapshotOptions).Trim()
+            if ($before -cne $after) { throw 'A backend, protected service, gateway or Desktop identity changed during the wait.' }
+            Write-Output "PASS: Windows manager, WSL backend, real gateway and service survived 185 seconds with Desktop $control"
+        }
     }
 } finally {
     Get-Process -Name electron -ErrorAction SilentlyContinue |
