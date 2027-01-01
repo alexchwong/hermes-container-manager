@@ -11,6 +11,7 @@ home=$(getent passwd "$owner" | cut -d: -f6)
 apt-get update -qq
 apt-get install -y -qq apparmor bubblewrap nftables python3-yaml \
     libatomic1 libglib2.0-bin libgtk-3-0t64 libnss3 xauth xserver-xephyr xvfb
+if [[ $mode == desktop-package ]]; then apt-get install -y -qq sudo xdotool xterm; fi
 if ! command -v dockerd >/dev/null; then
     apt-get install -y -qq docker.io
 fi

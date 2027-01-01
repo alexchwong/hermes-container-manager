@@ -103,6 +103,8 @@ After native Ubuntu package removal, `desktop-shell` launches each role from its
 
 Windows `desktop-shell` also uninstalls while the selected Ubuntu registration is still present. It checks the retained files before and after a verified WSL reboot and uses the independent command to review and cancel keep-data removal. After reboot it opens each role from its retained menu in a disposable X11 display, checks that the Desktop connects and excludes maintenance through the WSL package guard, then verifies that the guard becomes available after each exit. The Windows install retries against the same registration when both roles have closed.
 
+The same fixture interrupts a real keep-data uninstall after protected service deletion and reboots again. The retained command opens an authenticated terminal to inspect the pending record, cancel a re-review, resume on a fresh review and confirm a completed rerun. The fixture checks the five volume identities and seeded bytes in both homes, Library and Safe across recovery.
+
 The Windows shell part starts the packaged backend independently after the manager exits and holds its private pipes open. The installer must refuse replacement at the WSL guard, preserve both installed manifests and succeed once the backend's input pipe closes.
 
 Both native shell parts publish a 257 MiB fixture through the installed output helper and check the saved length and SHA-256. The `restore-reinstall` part exercises the portable ZIP export and reimport.

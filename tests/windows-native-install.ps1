@@ -329,5 +329,8 @@ if ($afterReview -cne $retained) { throw 'Reboot or cancelled removal review cha
 Invoke-FixtureWsl -d $replacement -u root --cd $source --exec python3 tests/native-continuity-snapshot.py hcm-launch $backend --after-wsl-reboot $bootAfter
 $afterRoles = (Invoke-FixtureWsl -d $replacement --cd $source --exec bash tests/wsl-retained-tools.bash --disposable removed | Out-String).Trim()
 if ($afterRoles -cne $retained) { throw 'Launching the two roles changed the retained entry and tools inventory.' }
+Invoke-FixtureWsl -d $replacement -u root --cd $source --exec python3 tests/native-removal-recovery.py interrupt
+Invoke-FixtureWsl --shutdown
+Invoke-FixtureWsl -d $replacement -u root --cd $source --exec python3 tests/native-removal-recovery.py recover
 Install-Pair $replacementId 'Reinstall after retained WSL tools survived a reboot'
 Write-Output 'PASS: normal Windows uninstall retained the registered WSL tools across reboot and accepted an idle reinstall'
