@@ -1,0 +1,6 @@
+{
+  "name": "hermes-container-manager",
+  "productName": "Hermes Container Manager",
+  "private": true,
+  "main": "main.cjs"
+}

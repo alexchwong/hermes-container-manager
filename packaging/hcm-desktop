@@ -1,0 +1,5 @@
+#!/bin/sh
+# Fixed native Ubuntu entry. The guard precedes Electron and the application.
+exec /var/lib/hcm-package/hcm-package-guard -- \
+    /usr/lib/hermes-container-manager/electron \
+    /usr/lib/hermes-container-manager/desktop
