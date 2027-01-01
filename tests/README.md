@@ -10,7 +10,7 @@ Run `PYTHONPATH=tests:. python3 -m unittest test_desktop_session test_server` on
 
 With the verified Electron version from `desktop/electron-release.json`, run `electron --ozone-platform=headless tests/desktop-window-smoke.cjs` on Linux. The smoke test opens the sandboxed manager and verifies that one scoped backend reply completes while the window is hidden.
 
-The Ubuntu push check builds and installs the actual DEB on a disposable Ubuntu 24.04 runner. It verifies the fixed entry with Chromium sandboxing, private publication and a refused removal while HCM holds the guard. The Windows push check builds the EXE from the pinned distribution, pairs it with the ordinary Ubuntu owner and exercises the fixed launcher, NTFS publication and private key ACL checks. Both fixtures require disposable runners.
+The Ubuntu push check builds and installs the actual DEB on a disposable Ubuntu 24.04 runner. It verifies the fixed entry with Chromium sandboxing, private publication and a refused removal while HCM holds the guard. It also verifies that an ordinary reader under a second Ubuntu account blocks package replacement. The Windows push check builds the EXE from the pinned distribution, pairs it with the ordinary Ubuntu owner and exercises the fixed launcher, NTFS publication and private key ACL checks. Both fixtures require disposable runners.
 
 Run `node tests/wsl-registration.cjs` to check complete WSL registration snapshots, owner and identity mismatches and proven absence. The native Windows job also reads the current user's registration store.
 
@@ -97,7 +97,7 @@ Only the six short checks above run by default. Installer, privilege and integra
 | `installed-ubuntu` | `tests/run-installed-browser.sh --disposable <part>` for each part below, each on its own host | Fresh Ubuntu, rootful Docker, systemd and Xephyr |
 | `installed-wsl` | The same parts under WSLg. `files` adds `--after-reboot`; `windows-relay` adds `tests/wsl_windows_foundation.py`: before installation, which servers are recognised at Windows' own addresses and what Cloud then reaches, opening the helper from Ubuntu, and the transfer pattern through WSL NAT. Then the paired helper with the installed service | Windows Server with real Ubuntu WSL2 |
 
-After the audit, use `installed-ubuntu:desktop-shell` or `installed-wsl:desktop-shell` for the native installation and maintenance paths. Use `desktop-terminal` for graphical xterm and disposable sudo. The `desktop-continuity` part compares the installed gateway, service and backend across two 185-second hide and reactivation intervals on each host. The first interval leaves independent Desktop closed. The second launches the verified official Cloud Desktop from its menu and checks that the same client stays connected. Use the existing installed role, storage and recovery parts for real protected effects.
+After the audit, use `installed-ubuntu:desktop-shell` or `installed-wsl:desktop-shell` for the native installation and maintenance paths. The native Ubuntu shell part runs on both Ubuntu 24.04 and 26.04. Use `desktop-terminal` for graphical xterm and disposable sudo. The `desktop-continuity` part compares the installed gateway, service and backend across two 185-second hide and reactivation intervals on each host. The first interval leaves independent Desktop closed. The second launches the verified official Cloud Desktop from its menu and checks that the same client stays connected. Use the existing installed role, storage and recovery parts for real protected effects.
 
 ### Installed parts (long)
 

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run on a disposable, native Ubuntu 24.04 runner as an ordinary user.
+# Run on a disposable native Ubuntu runner as an ordinary user.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mode=${1:-short}
@@ -33,6 +33,53 @@ if [[ $mode != short && $mode != desktop-terminal ]]; then sudo apt-get install 
 python3 tools/build-deb.py --electron "$tmp/electron.zip" "$tmp/hermes-container-manager.deb"
 sudo dpkg -i "$tmp/hermes-container-manager.deb"
 test ! -e "$guard/package-transaction.json"
+if [[ $mode == short || $mode == desktop-shell ]]; then
+    python3 - "$guard" "$tmp/hermes-container-manager.deb" <<'PY'
+import os
+from pathlib import Path
+import pwd
+import selectors
+import subprocess
+import sys
+import time
+
+guard, package = Path(sys.argv[1]), sys.argv[2]
+assert pwd.getpwnam("nobody").pw_uid != os.getuid()
+command = ["sudo", "-n", "runuser", "-u", "nobody", "--", str(guard / "hcm-package-guard"),
+           "--", "/usr/bin/python3", "-I", "-c", "import sys; print('held', flush=True); sys.stdin.read(1)"]
+with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as holder:
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(holder.stdout, selectors.EVENT_READ)
+            started = time.monotonic()
+            if not selector.select(8):
+                raise RuntimeError(f"Cross-account guard readiness took {time.monotonic() - started:.2f}s (limit 8s).")
+            if holder.stdout.readline().strip() != b"held":
+                raise RuntimeError("The other Ubuntu account did not acquire the package guard.")
+        started = time.monotonic()
+        try:
+            replacement = subprocess.run(["sudo", "-n", "dpkg", "-i", package],
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(
+                f"Cross-account package refusal took {time.monotonic() - started:.2f}s (limit 20s)."
+            ) from None
+        if replacement.returncode == 0 or b"HCM or Hermes Desktop is in use" not in replacement.stdout:
+            raise RuntimeError("Native replacement did not prove that it refused the other Ubuntu account.")
+        if os.path.lexists(guard / "package-transaction.json"):
+            raise RuntimeError("Refused cross-account replacement left a package transaction marker.")
+    finally:
+        holder.stdin.close()
+        started = time.monotonic()
+        try:
+            assert holder.wait(timeout=8) == 0
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            raise RuntimeError(f"Cross-account guard release took {time.monotonic() - started:.2f}s (limit 8s).") from None
+PY
+    dpkg-query -W -f='${db:Status-Status}\n' hermes-container-manager | grep -qx installed
+    echo 'PASS: native package replacement refused a shared guard held by another Ubuntu account'
+fi
 if [[ $mode == desktop-terminal ]]; then
     sudo bash tests/run-native-terminal.bash --disposable
     exit

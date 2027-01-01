@@ -50,11 +50,13 @@ jobs:
 
   installed-ubuntu:
     if: fromJSON(inputs.request).installed-ubuntu[0] != ''
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.ubuntu }}
     strategy:
       fail-fast: false
       matrix:
         part: ${{ fromJSON(inputs.request).installed-ubuntu }}
+        ubuntu: [ubuntu-24.04]
+        include: ${{ contains(fromJSON(inputs.request).installed-ubuntu, 'desktop-shell') && fromJSON('[{"part":"desktop-shell","ubuntu":"ubuntu-26.04"}]') || fromJSON('[]') }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
