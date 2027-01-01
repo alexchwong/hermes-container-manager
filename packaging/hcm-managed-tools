@@ -255,11 +255,11 @@ def session_lock(state, owner, name="session.lock"):
 def verify_no_package_guard(home, owner):
     private = "wsl2" in os.uname().release.lower()
     guard = home / ".local/state/hcm-package" if private else PROOF_DIR
-    with directory(guard.parent, owner if private else 0) as parent:
-        try:
+    try:
+        with directory(guard.parent, owner if private else 0) as parent:
             os.stat(guard.name, dir_fd=parent, follow_symlinks=False)
-        except FileNotFoundError:
-            return
+    except FileNotFoundError:
+        return
     raise ValueError("Use the extracted command again through the existing HCM package guard.")
 
 

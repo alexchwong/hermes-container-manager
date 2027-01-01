@@ -156,3 +156,60 @@ if ($replacementId -ceq $registration) { throw 'The replacement registration did
 Install-Pair $replacementId 'Explicitly selected replacement Ubuntu installation'
 Invoke-FixtureWsl -d $replacement -u hcm-launch --exec sh -ec 'test -f ~/fixture-retained; test -f ~/.local/share/hermes-container-manager/backend/VERSION'
 Write-Output 'PASS: stopped registration repaired and explicitly selected replacement installed while preserving its existing files'
+
+# Attach only a new, named test image and confirm the storage cmdlets resolve it
+# to an empty virtual disk before initializing it.
+$storageFixture = Join-Path $env:RUNNER_TEMP ('hcm-exfat-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $storageFixture | Out-Null
+$image = Join-Path $storageFixture 'unsupported.vhd'
+$commands = Join-Path $storageFixture 'diskpart.txt'
+try {
+    [IO.File]::WriteAllLines($commands, @(
+        ('create vdisk file="' + $image + '" maximum=128 type=expandable'),
+        ('select vdisk file="' + $image + '"'),
+        'attach vdisk'
+    ))
+    & "$env:SystemRoot\System32\diskpart.exe" /s $commands | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not attach the disposable exFAT test image.' }
+    $virtual = @(Get-DiskImage -ImagePath $image | Get-Disk)
+    if ($virtual.Count -ne 1 -or $virtual[0].PartitionStyle -cne 'RAW' -or $virtual[0].Size -ne 128MB) {
+        throw 'Could not verify the empty virtual disk. No disk was formatted.'
+    }
+    $initialized = Initialize-Disk -InputObject $virtual[0] -PartitionStyle MBR -PassThru
+    $partition = New-Partition -DiskNumber $initialized.Number -UseMaximumSize -AssignDriveLetter
+    $volume = Format-Volume -Partition $partition -FileSystem exFAT -NewFileSystemLabel 'HCM evidence' -Confirm:$false
+    if ($volume.FileSystem -ine 'exFAT' -or $volume.DriveLetter -notmatch '^[A-Z]$') {
+        throw 'The disposable exFAT volume did not finish mounting.'
+    }
+    $destination = Join-Path "$($volume.DriveLetter):\" 'fixture.txt'
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $acl = Get-Acl -LiteralPath $storageFixture
+        $acl.SetOwner($identity.User)
+        Set-Acl -LiteralPath $storageFixture -AclObject $acl
+    } finally { $identity.Dispose() }
+    $env:HCM_STORAGE_FIXTURE_CONTROL = Join-Path $storageFixture 'fixture.txt'
+    $env:HCM_STORAGE_FIXTURE_DESTINATION = $destination
+    $env:HCM_STORAGE_FIXTURE_LAUNCHER = Join-Path $root 'hcm-desktop.exe'
+    @'
+const assert = require('node:assert/strict');
+const { windowsOutputParent } = require('./desktop/native-output.cjs');
+(async () => {
+    const launcher = process.env.HCM_STORAGE_FIXTURE_LAUNCHER;
+    assert.ok(await windowsOutputParent(launcher, process.env.HCM_STORAGE_FIXTURE_CONTROL),
+        'The launcher did not accept the positive NTFS control.');
+    const parent = await windowsOutputParent(launcher, process.env.HCM_STORAGE_FIXTURE_DESTINATION);
+    assert.equal(parent, null, 'The launcher accepted an unsupported exFAT destination.');
+})().catch(error => { console.error(error.message); process.exitCode = 1; });
+'@ | node -
+    if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $destination)) {
+        throw 'The native output helper did not safely refuse the exFAT volume.'
+    }
+    Write-Output 'PASS: native Windows output refused a real exFAT destination without writing'
+} finally {
+    Remove-Item Env:HCM_STORAGE_FIXTURE_DESTINATION,Env:HCM_STORAGE_FIXTURE_LAUNCHER,Env:HCM_STORAGE_FIXTURE_CONTROL -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $image) {
+        if ((Get-DiskImage -ImagePath $image).Attached) { Dismount-DiskImage -ImagePath $image }
+    }
+    Remove-Item -LiteralPath $storageFixture -Recurse
+}

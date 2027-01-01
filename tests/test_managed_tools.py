@@ -1,13 +1,15 @@
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from unittest.mock import patch
 
+from hcm import managed_tools_cli
 from hcm.desktop_client import desktop_lock, locked_packages, menu_entry, register_managed_entries
 
 
@@ -80,9 +82,11 @@ class ManagedToolsTest(unittest.TestCase):
     def test_legacy_extraction_refuses_to_bypass_a_present_or_redirected_guard(self):
         check = self.bootstrap["verify_no_package_guard"]
         guard = self.home / ".local/state/hcm-package"
-        guard.parent.mkdir(parents=True, mode=0o700)
         with patch("os.uname") as machine:
             machine.return_value.release = "fixture-standard-WSL2"
+            # A legacy account may store HCM state in a custom XDG directory.
+            check(self.home, self.owner)
+            guard.parent.mkdir(parents=True, mode=0o700)
             check(self.home, self.owner)
             guard.mkdir(mode=0o700)
             with self.assertRaises(ValueError):
@@ -91,3 +95,51 @@ class ManagedToolsTest(unittest.TestCase):
             guard.symlink_to(self.home / "missing-guard")
             with self.assertRaises(ValueError):
                 check(self.home, self.owner)
+
+
+    def test_standalone_removal_rechecks_review_and_only_requests_keep(self):
+        reference = "f" * 64
+        reviewed = {"reference": reference, "running": []}
+        bootstrap = self.root / "bootstrap"
+        for changed in (False, True):
+            visible = io.StringIO()
+            later = {**reviewed, "reference": "e" * 64} if changed else reviewed
+            with (self.subTest(changed=changed), redirect_stdout(visible),
+                  patch.object(managed_tools_cli, "service_review", side_effect=[(reviewed, None), (later, None)]),
+                  patch.object(managed_tools_cli, "confirmed", return_value=True),
+                  patch.object(managed_tools_cli.privilege, "managed_plan", return_value={"mode": "keep"}) as plan,
+                  patch.object(managed_tools_cli, "execute", return_value={"status": "verified"}) as execute):
+                self.assertEqual(managed_tools_cli.remove(self.state, self.source, bootstrap), int(changed))
+                self.assertEqual(plan.call_args.args[2:], ("remove-managed", reference))
+                self.assertEqual(plan.call_args.kwargs, {"mode": "keep"})
+                if changed:
+                    execute.assert_not_called()
+                    self.assertIn("changed", visible.getvalue())
+                else:
+                    execute.assert_called_once_with(self.state, self.source, bootstrap, {"mode": "keep"},
+                                                    legacy_extraction=False)
+
+    def test_standalone_recovery_reviews_again_or_reports_completed_keep_removal(self):
+        reference = "c" * 64
+        bootstrap = self.root / "bootstrap"
+        for completed in (False, True):
+            visible = io.StringIO()
+            recovery = {"state": "removed" if completed else "removing", "mode": "keep", "reference": reference}
+            with (self.subTest(completed=completed), redirect_stdout(visible),
+                  patch.object(managed_tools_cli, "service_review", side_effect=FileNotFoundError),
+                  patch.object(managed_tools_cli, "confirmed", return_value=True) as confirm,
+                  patch.object(managed_tools_cli, "desktop_removal_target", return_value=None),
+                  patch.object(managed_tools_cli.privilege, "managed_plan", side_effect=lambda *a, **k: a[2:]) as plan,
+                  patch.object(managed_tools_cli, "execute", side_effect=[
+                      {"status": "verified", "recovery": recovery}, {"status": "verified"}]) as execute):
+                self.assertEqual(managed_tools_cli.remove(self.state, self.source, bootstrap, legacy_extraction=True), 0)
+                self.assertEqual(plan.call_args_list[0].args[2:], ("inspect-recovery",))
+                self.assertEqual(execute.call_args_list[0].args[3], ("inspect-recovery",))
+                self.assertTrue(all(call.kwargs["legacy_extraction"] for call in execute.call_args_list))
+                self.assertEqual(confirm.call_count, 1 if completed else 2)
+                if completed:
+                    self.assertEqual(execute.call_count, 1)
+                    self.assertIn("removal is complete", visible.getvalue())
+                else:
+                    self.assertEqual(execute.call_args.args[3], ("resume-removal", reference))
+                    self.assertEqual(plan.call_args.kwargs, {"mode": "keep"})

@@ -1418,24 +1418,39 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
             for role in ("cloud", "local"):
                 assert not (self.home(role) / "ran-imported").exists()
             self.delete_storage("delete-backup", item["id"])
-            with tempfile.TemporaryFile() as transfer:
+            # Use incompressible fixture data once, after the interruption matrix.
+            large = self.home("cloud") / "hcm-portable-round-trip.bin"
+            with large.open("xb") as seed:
+                for _ in range(257):
+                    seed.write(os.urandom(1024**2))
+            os.chown(large, *self.runtime.AGENT)
+            with large.open("rb") as seed:
+                original = hashlib.file_digest(seed, "sha256").hexdigest()
+            with tempfile.TemporaryDirectory(prefix="hcm-portable-round-trip-") as directory, tempfile.TemporaryFile() as transfer:
                 self.create_portable(transfer=transfer)
                 transfer.seek(0)
                 exported = json.loads(transfer.readline())
                 digest = transfer.readline().strip().decode()
                 assert digest == exported["digest"]
-                position = transfer.tell()
-                assert transfer.seek(0, 2) - position == exported["size"]
-                transfer.seek(position)
-                assert hashlib.file_digest(transfer, "sha256").hexdigest() == digest
-            assert self.active() and not any(row["running"] for row in self.status()["environments"])
-            repeated, = self.records()["portable"]
-            assert repeated["id"] == exported["id"]
-            second, receipt = self.backup.portable_record(PROTECTED, repeated["id"])
-            assert all(receipt[key] == exported[key] for key in ("id", "name", "size", "digest"))
-            with second.open("rb") as saved:
-                assert hashlib.file_digest(saved, "sha256").hexdigest() == digest
-            self.restore_portable(second)
+                external = Path(directory) / "portable.zip"
+                with external.open("xb") as output:
+                    shutil.copyfileobj(transfer, output, 1024**2)
+                assert external.stat().st_size == exported["size"] > 256 * 1024**2
+                with external.open("rb") as exported_file:
+                    assert hashlib.file_digest(exported_file, "sha256").hexdigest() == digest
+                assert self.active() and not any(row["running"] for row in self.status()["environments"])
+                repeated, = self.records()["portable"]
+                assert repeated["id"] == exported["id"]
+                second, receipt = self.backup.portable_record(PROTECTED, repeated["id"])
+                assert all(receipt[key] == exported[key] for key in ("id", "name", "size", "digest"))
+                with second.open("rb") as saved:
+                    assert hashlib.file_digest(saved, "sha256").hexdigest() == digest
+                large.unlink()
+                self.restore_portable(external)
+            with large.open("rb") as restored:
+                assert hashlib.file_digest(restored, "sha256").hexdigest() == original
+            large.unlink()
+            print("PASS portability restored the exact fixture bytes from the exported ZIP above 256 MiB", flush=True)
             for role in ("cloud", "local"):
                 assert not (self.home(role) / "ran-imported").exists()
             self.delete_storage("delete-backup", repeated["id"])
