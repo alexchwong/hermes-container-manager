@@ -1,5 +1,6 @@
 """Exercise the authenticated HTTP and Unix-socket file paths with disposable stores."""
 from contextlib import contextmanager, nullcontext
+import hashlib
 import http.client
 import io
 import json
@@ -94,6 +95,26 @@ class ManagedFilesTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.fixture = FilesFixture(Path(directory.name))
         self.addCleanup(self.fixture.close)
+
+    def test_native_upload_requires_service_support_and_exact_source_digest(self):
+        fixture = self.fixture
+        route = "/upload?store=safe&path=fixture.txt"
+        target = fixture.directory / "safe" / "fixture.txt"
+        content = b"reviewed bytes"
+        digest = hashlib.sha256(content).hexdigest()
+        for supplied, expected in (("0" * 64, 409), (digest, 200)):
+            status, reviewed, _ = fixture.request("POST", "review", "safe", "fixture.txt", b"")
+            self.assertEqual(status, 200, reviewed)
+            with fixture.server.file_client.request("POST", route, fixture.server.token, reviewed["approval"],
+                                                    io.BytesIO(content), len(content), expected_digest=supplied) as response:
+                self.assertEqual(response.status, expected)
+                outcome = json.load(response)
+            if expected == 409:
+                self.assertEqual(outcome["outcome"], "refused")
+                self.assertFalse(target.exists())
+            else:
+                self.assertEqual(outcome["outcome"], "saved")
+                self.assertEqual(target.read_bytes(), content)
 
     def test_windows_startup_is_bound_to_an_owner_observation(self):
         from hcm import managed_service, managed_files, privilege

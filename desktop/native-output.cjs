@@ -8,7 +8,18 @@ const LINUX_ENTRY = 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy
 const MAX_RESULT = 512;
 
 function privateOutput(command, args) {
-    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    const diagnostic = process.env.HCM_NATIVE_OUTPUT_DIAGNOSTICS === '1';
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', diagnostic ? 'pipe' : 'ignore'], windowsHide: true });
+    if (diagnostic) {
+        let pending = '';
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', (chunk) => {
+            const lines = (pending + chunk).split(/\r?\n/);
+            pending = lines.pop().slice(-160);
+            for (const line of lines) if (/^HCM output: [a-z-]{1,32} [0-9]{1,6}$/.test(line)) process.stderr.write(line + '\n');
+        });
+        child.stderr.on('error', () => {});
+    }
     child.stdin.on('error', () => {});
     child.stdout.on('error', () => {});
     let response = Buffer.alloc(0);

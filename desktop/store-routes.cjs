@@ -16,6 +16,11 @@ function downloadRoute(store, relative) {
     return pathFor('download', store, relative);
 }
 
+function uploadRoute(action, store, relative) {
+    if (!['review', 'upload'].includes(action) || !['imports', 'safe'].includes(store) || !relative) return null;
+    return pathFor(action, store, relative);
+}
+
 function pathFor(action, store, relative) {
     if (!STORES.has(store) || typeof relative !== 'string' || relative.length > 4096) return null;
     const parts = relative ? relative.split('/') : [];
@@ -37,4 +42,4 @@ function isStoreRoute(route, change = false) {
     }
 }
 
-module.exports = { downloadRoute, isStoreRoute, storeRoute };
+module.exports = { downloadRoute, isStoreRoute, storeRoute, uploadRoute };

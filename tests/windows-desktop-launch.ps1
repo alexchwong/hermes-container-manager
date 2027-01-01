@@ -47,6 +47,7 @@ try {
 } finally { $identity.Dispose() }
 $env:HCM_CI_OUTPUT_LAUNCHER = $launcher
 $env:HCM_CI_OUTPUT_FOLDER = $export
+$env:HCM_NATIVE_OUTPUT_DIAGNOSTICS = '1'
 try {
     @'
 const assert = require('node:assert/strict');
@@ -86,7 +87,7 @@ const { windowsOutput, windowsOutputParent } = require('./desktop/native-output.
 });
 '@ | node -
 } finally {
-    Remove-Item Env:HCM_CI_OUTPUT_LAUNCHER,Env:HCM_CI_OUTPUT_FOLDER
+    Remove-Item Env:HCM_CI_OUTPUT_LAUNCHER,Env:HCM_CI_OUTPUT_FOLDER,Env:HCM_NATIVE_OUTPUT_DIAGNOSTICS
 }
 
 $distro = 'Ubuntu-24.04'

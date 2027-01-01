@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { app } = require('electron');
+const { app, dialog } = require('electron');
 const { createDesktopWindow, keepDesktopWindow } = require('../desktop/native-window.cjs');
 const { startBackend } = require('../desktop/backend-process.cjs');
 const release = require('../desktop/electron-release.json');
@@ -68,6 +68,21 @@ async function smoke() {
             return { text, finished: !document.querySelector('dialog[open]') };
         })()`);
         assert.deepEqual(terminal, { text: 'Look in the new terminal window.', finished: true });
+        const picked = path.join(home, 'native-picker-fixture.txt');
+        fs.writeFileSync(picked, 'synthetic upload');
+        const openDialog = dialog.showOpenDialog;
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [picked] });
+        try {
+            const choice = await window.webContents.executeJavaScript("window.hcmDesktop.pickStoreFiles('safe', 'fixture')");
+            assert.equal(choice.status, 'selected');
+            assert.equal(choice.files[0].name, 'native-picker-fixture.txt');
+            assert.deepEqual(Object.keys(choice.files[0]).sort(), ['id', 'name']);
+            assert.equal(window.hasPendingFileSelection(), true);
+            await window.webContents.executeJavaScript(`window.hcmDesktop.discardStoreFiles([${JSON.stringify(choice.files[0].id)}])`);
+            assert.equal(window.hasPendingFileSelection(), false);
+        } finally {
+            dialog.showOpenDialog = openDialog;
+        }
         let mayHide = false;
         keepDesktopWindow(window, () => false, () => mayHide);
         window.close();

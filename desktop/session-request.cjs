@@ -1,7 +1,8 @@
 'use strict';
 
 const { connectPinned } = require('./pinned-connection.cjs');
-const { downloadRoute, isStoreRoute } = require('./store-routes.cjs');
+const { downloadRoute, isStoreRoute, uploadRoute } = require('./store-routes.cjs');
+const { readSelectedFile } = require('./store-selection.cjs');
 
 const MAX_REQUEST_BYTES = 8192;
 const MAX_HEADER_BYTES = 16384;
@@ -104,7 +105,7 @@ async function sessionRequest(session, route, payload, isCurrent) {
     return exchange(session, route, body, isCurrent);
 }
 
-async function exchange(session, route, body, isCurrent, transfer) {
+async function exchange(session, route, body, isCurrent, transfer, upload) {
     function verifyCurrent() {
         if (isCurrent && !isCurrent()) {
             const stale = new Error('The private HCM session changed. Review Activity before retrying.');
@@ -116,10 +117,10 @@ async function exchange(session, route, body, isCurrent, transfer) {
     const socket = await connectPinned(session.port, session.certificateSha256);
     const deadline = setTimeout(() => {
         socket.destroy(new Error('The private HCM request did not finish. Check Activity before retrying.'));
-    }, transfer ? 30 * 60 * 1000 : RESPONSE_TIMEOUT_MS);
+    }, transfer || upload ? 30 * 60 * 1000 : RESPONSE_TIMEOUT_MS);
     try {
         verifyCurrent();
-        const method = body ? 'POST' : 'GET';
+        const method = body || upload ? 'POST' : 'GET';
         const envelope = [
             method + ' ' + route + ' HTTP/1.0',
             'Host: 127.0.0.1:' + session.port,
@@ -129,9 +130,22 @@ async function exchange(session, route, body, isCurrent, transfer) {
         if (body) {
             envelope.push('Content-Type: application/json', 'Content-Length: ' + body.length);
         }
+        if (upload) {
+            envelope.push('Content-Type: application/octet-stream', 'Content-Length: ' + upload.size,
+                'X-HCM-Upload-Approval: ' + upload.approval, 'X-HCM-Source-SHA256: ' + upload.digest);
+        }
         socket.write(envelope.join('\r\n') + '\r\n\r\n');
         if (body) {
             socket.write(body);
+        }
+        if (upload) {
+            let sent = 0;
+            for await (const bytes of readSelectedFile(upload.handle, upload.size)) {
+                verifyCurrent();
+                await new Promise((resolve, reject) => socket.write(bytes, (error) => error ? reject(error) : resolve()));
+                sent += bytes.length;
+            }
+            if (sent !== upload.size) throw new Error('The exact selected file could not be read.');
         }
         return await readResponse(socket, transfer ? { ...transfer, verify: verifyCurrent } : undefined);
     } finally {
@@ -162,4 +176,18 @@ async function receiveStoreDownload(session, store, relative, source, createOutp
     }
 }
 
-module.exports = { receiveStoreDownload, sessionRequest };
+async function reviewStoreUpload(session, store, relative, isCurrent) {
+    const route = uploadRoute('review', store, relative);
+    if (!route) throw new Error('Choose a writable store destination.');
+    return exchange(session, route, Buffer.alloc(0), isCurrent);
+}
+
+async function uploadStoreFile(session, store, relative, approval, selected, isCurrent) {
+    const route = uploadRoute('upload', store, relative);
+    if (!route || typeof approval !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(approval) || !/^[a-f0-9]{64}$/.test(selected.digest)) {
+        throw new Error('The reviewed upload is unavailable. Choose the file again.');
+    }
+    return exchange(session, route, null, isCurrent, undefined, { ...selected, approval });
+}
+
+module.exports = { receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile };

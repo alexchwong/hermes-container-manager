@@ -2,6 +2,7 @@
 from contextlib import contextmanager, ExitStack
 import ctypes
 import errno
+from hashlib import sha256
 import os
 import stat
 import struct
@@ -297,19 +298,24 @@ class StoreFiles:
             return relative, directory_identity(directory), self.target_signature(directory, parts[-1])
 
     @contextmanager
-    def stage_upload(self, source, length):
+    def stage_upload(self, source, length, expected_digest=None):
         if type(length) is not int or not 0 <= length <= MAX_UPLOAD:
             raise FileRequestError(f"This file exceeds the upload limit. Choose a file of at most {MAX_UPLOAD // 1024**2} MiB or split it first.")
         with tempfile.NamedTemporaryFile(prefix=UPLOAD_PREFIX, dir=f"/proc/self/fd/{self.staging}",
                                          delete=False) as destination:
             try:
                 remaining = length
+                digest = sha256() if expected_digest is not None else None
                 while remaining:
                     block = source.read(min(remaining, 1024 * 1024))
                     if not block:
                         raise FileRequestError("The upload ended before it was complete. Check the destination and select the original file again for a fresh upload.")
                     destination.write(block)
+                    if digest is not None:
+                        digest.update(block)
                     remaining -= len(block)
+                if digest is not None and digest.hexdigest() != expected_digest:
+                    raise FileRequestError("The selected file changed during transfer. Choose it again before uploading.")
                 destination.flush()
                 os.fsync(destination.fileno())
                 yield destination

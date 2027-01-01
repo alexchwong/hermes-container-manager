@@ -2605,20 +2605,27 @@
       throw Error("File access changed. Check Managed Hermes and refresh the destination.");
     if (options.body !== undefined && !filesCurrent()) throw Error(staleMessage);
     if (nativeSession) {
-      const writing = ["move", "delete", "folder"].includes(action) && typeof options.body === "string";
-      if (!writing && (!["list", "preview"].includes(action) || options.body !== undefined)) {
+      const changing = ["move", "delete", "folder"].includes(action) && typeof options.body === "string";
+      const selecting = ["review", "upload"].includes(action) && typeof options.selection === "string";
+      if (!changing && !selecting && (!["list", "preview"].includes(action) || options.body !== undefined)) {
         throw Error("This file action is unavailable in the current HCM desktop build.");
       }
-      const result = writing ? await nativeSession.changeStore(action, store, path, JSON.parse(options.body))
-        : await nativeSession.readStore(action, store, path);
+      let result;
+      if (selecting) {
+        result = action === "review" ? await nativeSession.reviewStoreUpload(options.selection, store, path)
+          : await nativeSession.uploadStoreFile(options.selection, store, path, options.approval);
+      } else if (changing) result = await nativeSession.changeStore(action, store, path, JSON.parse(options.body));
+      else result = await nativeSession.readStore(action, store, path);
       if (mount !== explorer || fileIdentity !== boundary?.reference) {
-        throw Object.assign(Error("File access changed. Check Managed Hermes and refresh the destination."), { uncertain: writing });
+        throw Object.assign(Error("File access changed. Check Managed Hermes and refresh the destination."),
+          { uncertain: changing || action === "upload" });
       }
       if (options.signal?.aborted) throw options.signal.reason;
       if (result.status !== 200 || !result.payload || typeof result.payload !== "object") {
         throw Object.assign(Error(result.payload?.error || "The file service returned an incomplete result."), {
           uncertain: result.payload?.uncertain === true,
           recovery: result.payload?.environment === "recovery-required",
+          reviewRequired: result.payload?.reviewRequired === true && action !== "upload",
         });
       }
       return result.payload;
@@ -3089,6 +3096,7 @@
     const op = transfers[0];
     if (!op) return;
     op.stop = true;
+    if (nativeSession) discardNativeFiles(transfers.flatMap((job) => job.files || []));
     if (op.stage === "working") {
       renderFileBrowser();
       return;
@@ -3145,6 +3153,36 @@
     if (selected.length !== state.selected.size) return null;
     const paths = new Set(selected.map((row) => (row.directory ? row.path : fileParent(row.path))));
     return paths.size === 1 ? [...paths][0] : null;
+  }
+
+  function discardNativeFiles(files) {
+    if (!nativeSession) return;
+    const ids = files.map((file) => file.id).filter(Boolean);
+    for (let index = 0; index < ids.length; index += 64) {
+      void nativeSession.discardStoreFiles(ids.slice(index, index + 64)).catch(() => {});
+    }
+  }
+
+  async function chooseNativeUpload(destination, dropped = false) {
+    if (!filesCurrent() || filePicker || fileOperation) return;
+    if (destination == null || (currentStore === "imports" && !destination)) {
+      return showFileNotice("Select one writable destination folder before uploading.");
+    }
+    const store = currentStore;
+    const mount = explorer;
+    filePicker = true;
+    try {
+      const selection = await nativeSession.pickStoreFiles(store, destination, dropped);
+      if (selection.status === "selected") {
+        if (store === currentStore && mount === explorer && filesCurrent()) await beginUpload(selection.files, destination);
+        else discardNativeFiles(selection.files);
+      } else if (selection.message) showFileNotice(selection.message);
+    } catch {
+      showFileNotice("The file selection could not be verified. Choose the files again.");
+    } finally {
+      filePicker = null;
+      renderFileBrowser();
+    }
   }
 
   async function beginUpload(files, destination) {
@@ -3212,7 +3250,9 @@
   async function runUpload(op, choice) {
     if (!op || op.type !== "upload") return;
     if (choice === "skip") {
-      op.results.push([fileJoin(op.destination, op.files[op.index++].name), "Skipped"]);
+      const skipped = op.files[op.index++];
+      discardNativeFiles([skipped]);
+      op.results.push([fileJoin(op.destination, skipped.name), "Skipped"]);
       op.ticket = null;
     }
     while (op.index < op.files.length && !op.stop) {
@@ -3221,7 +3261,7 @@
         path = fileJoin(op.destination, file.name);
       try {
         if (!op.ticket) {
-          const ticket = await fileApi("review", op.store, path, { body: "" });
+          const ticket = await fileApi("review", op.store, path, { body: "", selection: file.id });
           if (typeof ticket.approval !== "string" || !ticket.approval || typeof ticket.overwrite !== "boolean")
             throw Error("Incomplete upload review. Check the destination and review the file again.");
           // Older services omit the reference. Accept that for an explicit root upload only.
@@ -3250,7 +3290,7 @@
           return;
         }
         const { approval } = op.ticket;
-        const result = await fileApi("upload", op.store, path, { body: file, approval });
+        const result = await fileApi("upload", op.store, path, { body: file, approval, selection: file.id });
         const modern = fileStores.get(op.store).folders.get("")?.capabilities?.includes("write-results-v1");
         if (
           result.uploaded !== true ||
@@ -3584,11 +3624,14 @@
   function closeFileOperation(showTree = false) {
     const type = fileOperation.type;
     const head = transfers[0];
+    if (type === "upload" && fileOperation.stage === "review" && !transfers.includes(fileOperation)) {
+      discardNativeFiles(fileOperation.files);
+    }
     fileOperation = finishedDuringReview || (!showTree && head?.stage !== "working" ? head : null);
     finishedDuringReview = null;
     if (showTree) explorer.classList.remove("hc-preview-open");
     renderFileBrowser();
-    explorer.querySelector(type === "move" ? '[data-fs="move"]' : '[name="hcmFile"]')?.focus();
+    explorer.querySelector(type === "move" ? '[data-fs="move"]' : '[name="hcmFile"], [data-fs="pick-upload"]')?.focus();
   }
 
   const fileButton = (name, action, image = "", attrs = "", variant = "") =>
@@ -3695,9 +3738,9 @@
               (file) =>
                 "<li><span>" +
                 esc(fileJoin(op.destination, file.name)) +
-                "</span><strong>" +
-                file.size.toLocaleString() +
-                " bytes</strong></li>",
+                "</span>" +
+                (Number.isFinite(file.size) ? "<strong>" + file.size.toLocaleString() + " bytes</strong>" : "") +
+                "</li>",
             )
             .join("") +
           "</ul>" +
@@ -3890,7 +3933,7 @@
         content +=
           info(
             ["Existing", Number.isSafeInteger(size) ? size.toLocaleString() + " bytes" : "Size unavailable"],
-            ["Incoming", file.size.toLocaleString() + " bytes"],
+            ["Incoming", Number.isFinite(file.size) ? file.size.toLocaleString() + " bytes" : file.name],
           ) + "<p>Replace overwrites this file. Skip keeps the existing copy.</p>";
       }
       if (op.stage === "done" && op.stop && pending.length)
@@ -4247,7 +4290,8 @@
             "hc-danger",
           ) +
           (root?.entries && !fileOperation && uploadFolder !== null && !(limited && uploadFolder)
-            ? '<label class="hc-btn hc-primary hc-root-upload" title="' +
+            ? nativeSession ? fileButton("Upload here", "pick-upload", "up", 'data-destination="' + esc(uploadFolder) + '"', "hc-primary")
+            : '<label class="hc-btn hc-primary hc-root-upload" title="' +
               esc(uploadLabel) +
               '">' +
               icon("up") +
@@ -4374,6 +4418,7 @@
       const action = event.target.closest("[data-fs]");
       if (!action || action.disabled) return;
       const kind = action.dataset.fs;
+      if (kind === "pick-upload") return void chooseNativeUpload(action.dataset.destination);
       if (kind === "guide") return folderGuide(action, state);
       if (kind === "retained") return folderDialog(rows.find((row) => state.selected.has(row.path)));
       if (kind === "folder-archives") return folderDialog();
@@ -4647,7 +4692,9 @@
         drag.items.length &&
         [...drag.items].every((item) => item.kind === "file" && item.webkitGetAsEntry?.()?.isFile)
       ) {
-        void beginUpload([...drag.files], dropFolder(event));
+        const destination = dropFolder(event);
+        if (nativeSession) void chooseNativeUpload(destination, true);
+        else void beginUpload([...drag.files], destination);
       } else
         showFileNotice(
           "Drop ordinary computer files into the selected store, or move a selection within that store.",
@@ -4706,6 +4753,7 @@
     !!explorer && installed() && checked(boundary) && fileIdentity === boundary.reference &&
     !data.managedRetained && !statusStale() && !uncertain;
   function invalidateFiles() {
+    if (fileOperation?.type === "upload" && !transfers.includes(fileOperation)) discardNativeFiles(fileOperation.files);
     filePicker = null;
     previewJob?.abort();
     filePreview = null;

@@ -3,9 +3,10 @@
 const { BrowserWindow, dialog, ipcMain, protocol, session } = require('electron');
 const { lstat, readFile } = require('node:fs/promises');
 const path = require('node:path');
-const { receiveStoreDownload, sessionRequest } = require('./session-request.cjs');
+const { receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile } = require('./session-request.cjs');
 const { downloadRoute, storeRoute } = require('./store-routes.cjs');
 const { linuxOutput, windowsOutput, windowsOutputParent } = require('./native-output.cjs');
+const { StoreSelections } = require('./store-selection.cjs');
 
 const ORIGIN = 'hcm://desktop';
 const CHANNEL = 'hcm:read-session';
@@ -13,6 +14,10 @@ const CHANGE = 'hcm:reviewed-change';
 const STORE_READ = 'hcm:read-store';
 const STORE_CHANGE = 'hcm:change-store';
 const STORE_SAVE = 'hcm:save-store-file';
+const STORE_PICK = 'hcm:pick-store-files';
+const STORE_REVIEW_UPLOAD = 'hcm:review-store-upload';
+const STORE_UPLOAD = 'hcm:upload-store-file';
+const STORE_DISCARD = 'hcm:discard-store-files';
 const ASSETS = new Map([
     ['/', ['manager.html', 'text/html; charset=utf-8']],
     ['/manager.js', ['manager.js', 'text/javascript; charset=utf-8']],
@@ -46,6 +51,7 @@ protocol.registerSchemesAsPrivileged([{
 }]);
 
 async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startTerminalRequest, startFileActivity) {
+    const selections = new StoreSelections();
     const isolated = session.fromPartition('hcm-desktop');
     isolated.setPermissionCheckHandler(() => false);
     isolated.setPermissionRequestHandler((_contents, _permission, accept) => accept(false));
@@ -90,6 +96,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             devTools: false,
         },
     });
+    window.hasPendingFileSelection = () => selections.hasPending(getSession());
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event) => event.preventDefault());
     window.webContents.on('will-attach-webview', (event) => event.preventDefault());
@@ -104,7 +111,8 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         return event.sender === window.webContents && frame === window.webContents.mainFrame &&
             frame?.url === ORIGIN + '/';
     }
-    for (const channel of [CHANNEL, CHANGE, STORE_READ, STORE_CHANGE, STORE_SAVE]) ipcMain.removeHandler(channel);
+    for (const channel of [CHANNEL, CHANGE, STORE_READ, STORE_CHANGE, STORE_SAVE, STORE_PICK,
+        STORE_REVIEW_UPLOAD, STORE_UPLOAD, STORE_DISCARD]) ipcMain.removeHandler(channel);
     ipcMain.handle(CHANNEL, async (event, route) => {
         const frame = event.senderFrame;
         if (!trustedFrame(event) || !STATUS_ROUTES.has(route)) {
@@ -225,7 +233,76 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             complete?.();
         }
     });
+    ipcMain.handle(STORE_PICK, async (event, store, destination, droppedPaths) => {
+        if (!trustedFrame(event) || !['imports', 'safe'].includes(store) || typeof destination !== 'string' ||
+            (store === 'imports' && !destination)) return { status: 'refused', message: 'Choose a writable store folder.' };
+        const current = getSession();
+        const isCurrent = () => current && getSession() === current && trustedFrame(event);
+        if (!isCurrent()) return { status: 'refused', message: 'Reopen HCM and select the files again.' };
+        const complete = startFileActivity?.();
+        if (startFileActivity && !complete) return { status: 'refused', message: 'Finish the pending HCM session change before choosing files.' };
+        try {
+            let paths = droppedPaths;
+            if (paths === undefined) {
+                const selected = await dialog.showOpenDialog(window, { properties: ['openFile', 'multiSelections'] });
+                if (selected.canceled) return { status: 'cancelled' };
+                paths = selected.filePaths;
+            }
+            if (!isCurrent()) return { status: 'refused', message: 'The session changed. Select the files again.' };
+            const files = await selections.select(paths, { session: current, store, destination });
+            if (!isCurrent()) {
+                selections.discard(files.map((file) => file.id));
+                return { status: 'refused', message: 'The session changed. Select the files again.' };
+            }
+            return { status: 'selected', files };
+        } catch {
+            return { status: 'refused', message: 'Choose uniquely named readable files of at most 256 MiB in a stable location.' };
+        } finally {
+            complete?.();
+        }
+    });
+    ipcMain.handle(STORE_REVIEW_UPLOAD, async (event, id, store, relative) => {
+        const current = getSession();
+        const isCurrent = () => current && getSession() === current && trustedFrame(event);
+        try {
+            if (!isCurrent()) throw new Error();
+            const selected = selections.lookup(id, current, store, relative);
+            selected.approval = null;
+            const result = await reviewStoreUpload(current, store, relative, isCurrent);
+            if (result.status === 200 && isCurrent()) {
+                const unchanged = selections.lookup(id, current, store, relative);
+                unchanged.approval = result.payload.approval;
+            }
+            return result;
+        } catch {
+            return { status: 409, payload: { outcome: 'refused', error: 'The file selection changed. Choose the files and destination again.' } };
+        }
+    });
+    ipcMain.handle(STORE_UPLOAD, async (event, id, store, relative, approval) => {
+        const current = getSession();
+        const isCurrent = () => current && getSession() === current && trustedFrame(event);
+        if (!isCurrent()) return { status: 403, payload: { outcome: 'refused', error: 'Reopen HCM and select the files again.' } };
+        const complete = startFileActivity?.();
+        if (startFileActivity && !complete) {
+            return { status: 409, payload: { outcome: 'refused', error: 'Finish the pending HCM session change before uploading.' } };
+        }
+        let selected;
+        try {
+            selected = await selections.consume(id, current, store, relative, approval);
+            return await uploadStoreFile(current, store, relative, approval, selected, isCurrent);
+        } catch {
+            return selected ? { status: 502, payload: { uncertain: true, error: 'The upload could not be verified. Refresh the destination before retrying.' } }
+                : { status: 409, payload: { outcome: 'refused', error: 'The selected file or approval changed. Choose the file and review it again.' } };
+        } finally {
+            if (selected) await selected.handle.close().catch(() => {});
+            complete?.();
+        }
+    });
+    ipcMain.handle(STORE_DISCARD, (event, ids) => {
+        if (trustedFrame(event) && Array.isArray(ids) && ids.length <= 64) selections.discard(ids);
+    });
     window.once('closed', () => {
+        selections.prune(undefined);
         isolated.protocol.unhandle('hcm');
         isolated.webRequest.onBeforeRequest(null);
     });

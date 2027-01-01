@@ -157,13 +157,16 @@ namespace Hcm.Packaging
             string temporary = Path.Combine(parent.PathName, ".hcm-save-" + Guid.NewGuid().ToString("N"));
             string stageId = null;
             bool published = false;
+            string stage = "open-stage";
             try
             {
                 string digest;
                 using (SafeFileHandle handle = CreateStage(temporary, owner))
                 {
+                    if (handle.IsInvalid) Trace(stage, Marshal.GetLastWin32Error());
                     stageId = Identify(handle, false);
                     WindowsPackageGuard.VerifyOwner(handle, owner);
+                    stage = "copy-bytes";
                     using (var file = new FileStream(handle, FileAccess.ReadWrite, 65536, false))
                     using (SHA256 hash = SHA256.Create())
                     {
@@ -180,32 +183,42 @@ namespace Hcm.Packaging
                         hash.TransformFinalBlock(new byte[0], 0, 0);
                         digest = Hex(hash.Hash);
                         if (ReadLine(input, 65) != digest || input.ReadByte() != -1) throw new IOException();
+                        stage = "verify-bytes";
                         file.Flush(true);
                         file.Position = 0;
                         if (file.Length != length || Hex(hash.ComputeHash(file)) != digest ||
                             Identify(handle, false) != stageId || Identify(parent.Handle, true) != parent.Id) throw new IOException();
+                        stage = "reveal-stage";
                         Reveal(handle);
+                        stage = "rename-stage";
                         int error = Rename(handle, destination);
                         if (error != 0)
                         {
+                            Trace(stage, error);
                             if (error == 80 || error == 183 || File.Exists(destination) || Directory.Exists(destination)) return "occupied";
                             throw new IOException();
                         }
                         published = true;
+                        stage = "flush-file";
                         file.Flush(true);
                     }
                 }
+                stage = "verify-target";
                 using (SafeFileHandle target = WindowsPackageGuard.CreateFileW(destination, ReadAttributes | ReadControl,
                     ShareReadWrite, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
                 {
                     if (Identify(target, false) != stageId) return "uncertain";
                     WindowsPackageGuard.VerifyOwner(target, owner);
-                    if (!FlushFileBuffers(parent.Handle)) return "uncertain";
+                    if (!FlushFileBuffers(parent.Handle))
+                    {
+                        Trace("flush-directory", Marshal.GetLastWin32Error());
+                        return "uncertain";
+                    }
                 }
                 return "saved:" + digest;
             }
-            catch (IOException) { return published ? "uncertain" : "refused"; }
-            catch (UnauthorizedAccessException) { return published ? "uncertain" : "refused"; }
+            catch (IOException error) { Trace(stage, error.HResult & 0xffff); return published ? "uncertain" : "refused"; }
+            catch (UnauthorizedAccessException error) { Trace(stage, error.HResult & 0xffff); return published ? "uncertain" : "refused"; }
             finally
             {
                 if (!published && stageId != null) RemoveStage(temporary, stageId);
@@ -284,6 +297,12 @@ namespace Hcm.Packaging
             return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
         }
 
+        private static void Trace(string stage, int code)
+        {
+            if (Environment.GetEnvironmentVariable("HCM_NATIVE_OUTPUT_DIAGNOSTICS") == "1")
+                Console.Error.WriteLine("HCM output: " + stage + " " + code.ToString(CultureInfo.InvariantCulture));
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct SecurityAttributes
         {
@@ -294,7 +313,7 @@ namespace Hcm.Packaging
 
         [DllImport("kernel32.dll")] private static extern IntPtr GetStdHandle(int handle);
         [DllImport("kernel32.dll")] private static extern uint GetFileType(IntPtr handle);
-        [DllImport("kernel32.dll")] private static extern bool FlushFileBuffers(SafeFileHandle handle);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool FlushFileBuffers(SafeFileHandle handle);
         [DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr pointer);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int informationClass, IntPtr buffer, int size);

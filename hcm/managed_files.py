@@ -182,7 +182,7 @@ class FileClient:
         self.service_uid = service_uid
 
     @contextmanager
-    def request(self, method, target, session, approval="", body=None, length=None):
+    def request(self, method, target, session, approval="", body=None, length=None, *, expected_digest=None):
         try:
             credential = owner_token(self.state)
         except (OSError, ValueError) as error:
@@ -198,14 +198,19 @@ class FileClient:
             # never reconnect the request to a service that has not replied.
             with_connection.auto_open = False
             try:
-                with_connection.request("GET", "/format?store=safe&path=", headers=headers)
+                format_headers = {**headers, "X-HCM-Require-Verified-Upload": "1"} if expected_digest is not None else headers
+                with_connection.request("GET", "/format?store=safe&path=", headers=format_headers)
                 with with_connection.getresponse() as response:
                     if response.status == 403:
                         raise FileServiceUnavailable
                     if response.status != 200 or response.will_close or not 0 < (response.length or 0) <= 64:
                         raise OlderFileService(OLDER_INSTALLATION)
                     reported = json.load(response)
-                    if reported != {"format": INSTALLATION_FORMAT} or type(reported["format"]) is not int:
+                    required = {"format": INSTALLATION_FORMAT}
+                    if expected_digest is not None:
+                        required["verifiedUpload"] = True
+                    if (reported != required or type(reported["format"]) is not int or
+                            (expected_digest is not None and reported["verifiedUpload"] is not True)):
                         raise OlderFileService(OLDER_INSTALLATION)
             except (HTTPException, ValueError) as error:
                 raise FileServiceUnavailable from error
@@ -213,6 +218,8 @@ class FileClient:
                 headers["Content-Length"] = str(length)
             if approval:
                 headers["X-HCM-Upload-Approval"] = approval
+            if expected_digest is not None:
+                headers["X-HCM-Source-SHA256"] = expected_digest
             with_connection.request(method, target, RequestBody(body, length) if body is not None else None, headers)
             with with_connection.getresponse() as response:
                 yield response
@@ -352,7 +359,8 @@ class FileHandler(BaseHTTPRequestHandler):
             if operation == "/format":
                 if store != "safe" or relative:
                     raise ValueError("Check the protected service format.")
-                self.reply(200, {"format": INSTALLATION_FORMAT}, keep_alive=True)
+                capabilities = {"verifiedUpload": True} if self.headers.get_all("X-HCM-Require-Verified-Upload") == ["1"] else {}
+                self.reply(200, {"format": INSTALLATION_FORMAT, **capabilities}, keep_alive=True)
                 return
             source = self.rfile
             if operation == "/upload":
@@ -556,6 +564,9 @@ class FileHandler(BaseHTTPRequestHandler):
     def upload(self, operation, store, relative, session, files, source):
         service = self.server
         now = time.monotonic()
+        digests = self.headers.get_all("X-HCM-Source-SHA256", [])
+        if digests and (operation != "/upload" or len(digests) != 1 or not re.fullmatch(r"[a-f0-9]{64}", digests[0])):
+            raise FileRequestError("The native upload proof is invalid. Select the file again.")
         with service.lock:
             if operation == "/review":
                 if body_size(self.headers, 0) != 0:
@@ -584,7 +595,7 @@ class FileHandler(BaseHTTPRequestHandler):
         saved = False
         uncertain = False
         try:
-            with files.stage_upload(source, length) as staged, service.lock:
+            with files.stage_upload(source, length, digests[0] if digests else None) as staged, service.lock:
                 def verify_approval():
                     self.verify_write(store)
                     if time.monotonic() >= ticket[0]:

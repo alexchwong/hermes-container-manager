@@ -238,8 +238,8 @@ function startup() {
 
     async function quit(switchArgs) {
         if (ending || quitPending) return;
-        if (fileActivities) {
-            dialog.showErrorBox(TITLE, 'Finish the active file operation or cancel the file dialog, then retry.');
+        if (fileActivities || window?.hasPendingFileSelection()) {
+            dialog.showErrorBox(TITLE, 'Finish or cancel the active file selection or operation, then retry.');
             return;
         }
         quitPending = true;

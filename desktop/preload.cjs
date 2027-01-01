@@ -4,7 +4,15 @@ if (process.sandboxed !== true || process.contextIsolated !== true) {
     throw new Error('HCM requires a sandboxed, isolated renderer. Repair the installed desktop package.');
 }
 
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+let dropped;
+window.addEventListener('drop', (event) => {
+    dropped = undefined;
+    if (!event.isTrusted || !event.dataTransfer?.files.length || !webUtils) return;
+    const paths = Array.from(event.dataTransfer.files, (file) => webUtils.getPathForFile(file));
+    if (paths.length && paths.every(Boolean)) dropped = { paths, time: performance.now() };
+}, true);
 
 contextBridge.exposeInMainWorld('hcmDesktop', Object.freeze({
     read: (route) => ipcRenderer.invoke('hcm:read-session', route),
@@ -12,4 +20,15 @@ contextBridge.exposeInMainWorld('hcmDesktop', Object.freeze({
     readStore: (action, store, path) => ipcRenderer.invoke('hcm:read-store', action, store, path),
     changeStore: (action, store, path, body) => ipcRenderer.invoke('hcm:change-store', action, store, path, body),
     saveStoreFile: (store, path, source) => ipcRenderer.invoke('hcm:save-store-file', store, path, source),
+    pickStoreFiles: (store, destination, fromDrop = false) => {
+        const selection = dropped;
+        dropped = undefined;
+        if (fromDrop && (!selection || performance.now() - selection.time > 1000)) {
+            return Promise.resolve({ status: 'refused', message: 'Drop files from the desktop file manager.' });
+        }
+        return ipcRenderer.invoke('hcm:pick-store-files', store, destination, fromDrop ? selection.paths : undefined);
+    },
+    reviewStoreUpload: (id, store, path) => ipcRenderer.invoke('hcm:review-store-upload', id, store, path),
+    uploadStoreFile: (id, store, path, approval) => ipcRenderer.invoke('hcm:upload-store-file', id, store, path, approval),
+    discardStoreFiles: (ids) => ipcRenderer.invoke('hcm:discard-store-files', ids),
 }));

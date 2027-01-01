@@ -804,10 +804,17 @@ class Handler(BaseHTTPRequestHandler):
         if operation == "/upload" and not approval:
             self.reply(403, {"error": "Review this upload before applying it."})
             return
+        options = {}
+        if self.server.desktop_tls is not None and operation == "/upload":
+            digests = self.headers.get_all("X-HCM-Source-SHA256", [])
+            if len(digests) != 1 or not re.fullmatch(r"[a-f0-9]{64}", digests[0]):
+                self.reply(403, {"error": "Review a native file selection before uploading.", "outcome": "refused"})
+                return
+            options["expected_digest"] = digests[0]
         try:
             content = self.rfile if operation in managed_files.BODY_LIMITS else None
             with self.server.file_client.request(self.command, target, self.server.token,
-                                                 approval, content, length) as response:
+                                                 approval, content, length, **options) as response:
                 headers = response.headers
                 zipped = operation in ("/archive", "/folder-zip")
                 size = managed_files.body_size(headers, managed_files.MAX_ARCHIVE if zipped else managed_files.MAX_UPLOAD)
@@ -850,8 +857,10 @@ class Handler(BaseHTTPRequestHandler):
             lengths = self.headers.get_all("Content-Length", [])
             if self.command == "GET" and lengths not in ([], ["0"]):
                 return False
-            if self.command == "POST" and (len(lengths) != 1 or not re.fullmatch(r"[1-9][0-9]{0,11}", lengths[0])):
-                return False
+            if self.command == "POST":
+                allow_empty = self.path.partition("?")[0] in ("/api/files/review", "/api/files/upload")
+                if len(lengths) != 1 or not (re.fullmatch(r"[1-9][0-9]{0,11}", lengths[0]) or allow_empty and lengths == ["0"]):
+                    return False
             api = True
         elif origins and origins != [f"http://{self.server.authority}"]:
             return False
