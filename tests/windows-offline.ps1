@@ -2,7 +2,8 @@ $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 Add-Type -Path @(
     (Join-Path $project 'packaging/WindowsPackageGuard.cs'),
-    (Join-Path $project 'packaging/WindowsDesktopEntry.cs')
+    (Join-Path $project 'packaging/WindowsDesktopEntry.cs'),
+    (Join-Path $project 'packaging/WindowsNativeOutput.cs')
 )
 if ($env:OS -eq 'Windows_NT') {
     & {

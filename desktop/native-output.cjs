@@ -7,10 +7,8 @@ const LINUX_PARENT = '/usr/lib/hermes-container-manager/backend';
 const LINUX_ENTRY = 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module("hcm.native_output",run_name="__main__")';
 const MAX_RESULT = 512;
 
-function linuxOutput(path, parent, length) {
-    const child = spawn('/var/lib/hcm-package/hcm-package-guard',
-        ['--', '/usr/bin/python3', '-I', '-c', LINUX_ENTRY, LINUX_PARENT],
-        { stdio: ['pipe', 'pipe', 'ignore'] });
+function privateOutput(command, args) {
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
     child.stdin.on('error', () => {});
     child.stdout.on('error', () => {});
     let response = Buffer.alloc(0);
@@ -25,6 +23,8 @@ function linuxOutput(path, parent, length) {
                 const result = response && JSON.parse(response.toString('utf8'));
                 if (code === 0 && result?.status === 'saved' && /^[a-f0-9]{64}$/.test(result.digest)) {
                     resolve({ status: 'saved', digest: result.digest });
+                } else if (code === 0 && result?.status === 'ready' && /^(?:[0-9]{1,10}:){2}[0-9]{1,10}$/.test(result.parent)) {
+                    resolve({ status: 'ready', parent: result.parent });
                 } else if (['refused', 'occupied', 'uncertain'].includes(result?.status)) {
                     resolve({ status: result.status });
                 } else {
@@ -35,11 +35,18 @@ function linuxOutput(path, parent, length) {
             }
         });
     });
+    return {
+        stopped,
+        write: (bytes) => new Promise((resolve, reject) => child.stdin.write(bytes, (error) => error ? reject(error) : resolve())),
+        end: () => {
+            if (!child.stdin.writableEnded && !child.stdin.destroyed) child.stdin.end();
+        },
+    };
+}
+
+function streamingOutput(call, header) {
     const digest = createHash('sha256');
-    function write(bytes) {
-        return new Promise((resolve, reject) => child.stdin.write(bytes, (error) => error ? reject(error) : resolve()));
-    }
-    const prelude = write(JSON.stringify({ path, parent, length: String(length), digest: null }) + '\n');
+    const prelude = call.write(header);
     // The first write may fail while the peer is still preparing the response.
     void prelude.catch(() => {});
 
@@ -47,22 +54,46 @@ function linuxOutput(path, parent, length) {
         async write(bytes) {
             await prelude;
             digest.update(bytes);
-            await write(bytes);
+            await call.write(bytes);
         },
         async finish() {
             await prelude;
             const expected = digest.digest('hex');
-            await write(expected + '\n');
-            child.stdin.end();
-            const result = await stopped;
+            await call.write(expected + '\n');
+            call.end();
+            const result = await call.stopped;
             if (result.status !== 'saved') return result;
             return { status: result.digest === expected ? 'saved' : 'uncertain' };
         },
         async abort() {
-            if (!child.stdin.writableEnded && !child.stdin.destroyed) child.stdin.end();
-            return stopped;
+            call.end();
+            return call.stopped;
         },
     };
 }
 
-module.exports = { linuxOutput };
+function linuxOutput(path, parent, length) {
+    const call = privateOutput('/var/lib/hcm-package/hcm-package-guard',
+        ['--', '/usr/bin/python3', '-I', '-c', LINUX_ENTRY, LINUX_PARENT]);
+    return streamingOutput(call, JSON.stringify({ path, parent, length: String(length), digest: null }) + '\n');
+}
+
+async function windowsOutputParent(launcher, path) {
+    const call = privateOutput(launcher, ['--inspect-save-parent']);
+    try {
+        await call.write(Buffer.from(path, 'utf8').toString('base64') + '\n');
+    } catch {
+        return null;
+    } finally {
+        call.end();
+    }
+    const result = await call.stopped;
+    return result.status === 'ready' ? result.parent : null;
+}
+
+function windowsOutput(launcher, path, parent, length) {
+    const call = privateOutput(launcher, ['--publish-store-file']);
+    return streamingOutput(call, [Buffer.from(path, 'utf8').toString('base64'), parent, length].join('\t') + '\n');
+}
+
+module.exports = { linuxOutput, windowsOutput, windowsOutputParent };

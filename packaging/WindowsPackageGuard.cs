@@ -98,7 +98,7 @@ namespace Hcm.Packaging
             return handle;
         }
 
-        private static void VerifyOwner(SafeFileHandle handle, SecurityIdentifier expected)
+        internal static void VerifyOwner(SafeFileHandle handle, SecurityIdentifier expected)
         {
             const uint FileObject = 1;
             const uint OwnerSecurityInformation = 1;
@@ -127,7 +127,7 @@ namespace Hcm.Packaging
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct FileInformation
+        internal struct FileInformation
         {
             public uint Attributes;
             public System.Runtime.InteropServices.ComTypes.FILETIME Creation;
@@ -137,11 +137,11 @@ namespace Hcm.Packaging
         }
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-        private static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
+        internal static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
             IntPtr security, uint disposition, uint flags, IntPtr template);
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation info);
+        internal static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation info);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
         private static extern uint GetFileAttributesW(string path);

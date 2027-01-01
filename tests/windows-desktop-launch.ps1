@@ -34,8 +34,60 @@ $launcher = Join-Path $root 'hcm-desktop.exe'
 # Windows PowerShell 5 supports compiling the windowed entry executable.
 & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command '
     $ErrorActionPreference = "Stop"
-    Add-Type -Path @("packaging/WindowsPackageGuard.cs","packaging/WindowsDesktopEntry.cs") -OutputAssembly (Join-Path $env:LOCALAPPDATA "Programs\Hermes Container Manager\hcm-desktop.exe") -OutputType WindowsApplication
+    Add-Type -Path @("packaging/WindowsPackageGuard.cs","packaging/WindowsDesktopEntry.cs","packaging/WindowsNativeOutput.cs") -OutputAssembly (Join-Path $env:LOCALAPPDATA "Programs\Hermes Container Manager\hcm-desktop.exe") -OutputType WindowsApplication
 '
+
+$export = Join-Path $env:RUNNER_TEMP 'hcm-private-output'
+New-Item -ItemType Directory -Path $export | Out-Null
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    $acl = Get-Acl -LiteralPath $export
+    $acl.SetOwner($identity.User)
+    Set-Acl -LiteralPath $export -AclObject $acl
+} finally { $identity.Dispose() }
+$env:HCM_CI_OUTPUT_LAUNCHER = $launcher
+$env:HCM_CI_OUTPUT_FOLDER = $export
+try {
+    @'
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { windowsOutput, windowsOutputParent } = require('./desktop/native-output.cjs');
+(async () => {
+    const launcher = process.env.HCM_CI_OUTPUT_LAUNCHER;
+    const destination = path.join(process.env.HCM_CI_OUTPUT_FOLDER, 'fixture.txt');
+    const parent = await windowsOutputParent(launcher, destination);
+    assert.ok(parent, 'The private NTFS folder could not be verified.');
+    const data = Buffer.from('synthetic download');
+    const output = windowsOutput(launcher, destination, parent, data.length);
+    let saved;
+    try {
+        await output.write(data);
+        saved = await output.finish();
+    } finally {
+        await output.abort();
+    }
+    assert.equal(saved.status, 'saved', 'The native output helper could not confirm the NTFS save: ' + saved.status);
+    assert.deepEqual(await fs.readFile(destination), data);
+    const collision = windowsOutput(launcher, destination, parent, data.length);
+    try {
+        await collision.write(Buffer.alloc(data.length));
+        assert.equal((await collision.finish()).status, 'occupied');
+    } catch (error) {
+        assert.equal((await collision.abort()).status, 'occupied');
+    } finally {
+        await collision.abort();
+    }
+    assert.deepEqual(await fs.readFile(destination), data);
+    console.log('PASS: Windows output published privately on NTFS and preserved an occupied target');
+})().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+});
+'@ | node -
+} finally {
+    Remove-Item Env:HCM_CI_OUTPUT_LAUNCHER,Env:HCM_CI_OUTPUT_FOLDER
+}
 
 $distro = 'Ubuntu-24.04'
 $archive = Join-Path $env:RUNNER_TEMP 'hcm-desktop-backend.tar'

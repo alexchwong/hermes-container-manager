@@ -11,12 +11,14 @@ namespace Hcm.Packaging
         private static int Main(string[] args)
         {
             const string title = "Hermes Container Manager";
+            bool inspectOutput = args.Length == 1 && args[0] == "--inspect-save-parent";
+            bool publishOutput = args.Length == 1 && args[0] == "--publish-store-file";
             try
             {
                 string selection = "";
                 Guid registration;
                 const string prefix = "--wsl-registration=";
-                if (args.Length != 0)
+                if (args.Length != 0 && !inspectOutput && !publishOutput)
                 {
                     if (args.Length != 1 || !args[0].StartsWith(prefix, StringComparison.Ordinal) ||
                         !Guid.TryParseExact(args[0].Substring(prefix.Length), "D", out registration))
@@ -27,6 +29,7 @@ namespace Hcm.Packaging
                 string guard = Path.Combine(localData, "hermes-container-manager", "package-state");
                 using (WindowsPackageGuard.Acquire(guard, false))
                 {
+                    if (inspectOutput || publishOutput) return WindowsNativeOutput.Run(inspectOutput);
                     string root = Path.Combine(localData, "Programs", title);
                     var start = new ProcessStartInfo(Path.Combine(root, "electron.exe"),
                         "\"" + Path.Combine(root, "desktop") + "\"" + selection)
@@ -61,10 +64,12 @@ namespace Hcm.Packaging
             }
             catch (IOException error)
             {
+                if (inspectOutput || publishOutput) return 1;
                 MessageBoxW(IntPtr.Zero, error.Message, title, 0x10);
             }
             catch (System.ComponentModel.Win32Exception)
             {
+                if (inspectOutput || publishOutput) return 1;
                 MessageBoxW(IntPtr.Zero, "HCM could not start. Repair it with the matching Windows installer and retry.", title, 0x10);
             }
             return 1;

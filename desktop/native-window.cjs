@@ -5,7 +5,7 @@ const { lstat, readFile } = require('node:fs/promises');
 const path = require('node:path');
 const { receiveStoreDownload, sessionRequest } = require('./session-request.cjs');
 const { downloadRoute, storeRoute } = require('./store-routes.cjs');
-const { linuxOutput } = require('./native-output.cjs');
+const { linuxOutput, windowsOutput, windowsOutputParent } = require('./native-output.cjs');
 
 const ORIGIN = 'hcm://desktop';
 const CHANNEL = 'hcm:read-session';
@@ -185,9 +185,6 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         if (!trustedFrame(event) || !downloadRoute(store, relative) || typeof source !== 'string' || !/^[a-f0-9]{64}$/.test(source)) {
             return { status: 'refused', message: 'Refresh File System and select a verified file before saving.' };
         }
-        if (process.platform !== 'linux') {
-            return { status: 'refused', message: 'The native Windows save helper is unavailable in this build.' };
-        }
         const current = getSession();
         const isCurrent = () => current && getSession() === current && trustedFrame(event);
         if (!isCurrent()) return { status: 'refused', message: 'Reopen HCM and review the file before saving.' };
@@ -200,11 +197,19 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             if (!isCurrent() || !selected.filePath || !path.isAbsolute(selected.filePath)) {
                 return { status: 'refused', message: 'The session or destination changed. Review the file and choose a destination again.' };
             }
-            const directory = await lstat(path.dirname(selected.filePath), { bigint: true });
-            if (!directory.isDirectory()) return { status: 'refused', message: 'Choose a normal local destination folder.' };
-            const parent = [String(directory.dev), String(directory.ino)];
-            const result = await receiveStoreDownload(current, store, relative, source,
-                (length) => linuxOutput(selected.filePath, parent, length), isCurrent);
+            let createOutput;
+            if (process.platform === 'win32') {
+                const launcher = path.join(path.dirname(process.execPath), 'hcm-desktop.exe');
+                const parent = await windowsOutputParent(launcher, selected.filePath);
+                if (!parent) return { status: 'refused', message: 'Choose a private destination folder on a supported Windows volume.' };
+                createOutput = (length) => windowsOutput(launcher, selected.filePath, parent, length);
+            } else {
+                const directory = await lstat(path.dirname(selected.filePath), { bigint: true });
+                if (!directory.isDirectory()) return { status: 'refused', message: 'Choose a normal local destination folder.' };
+                const parent = [String(directory.dev), String(directory.ino)];
+                createOutput = (length) => linuxOutput(selected.filePath, parent, length);
+            }
+            const result = await receiveStoreDownload(current, store, relative, source, createOutput, isCurrent);
             if (result.status === 200 && result.payload.status === 'saved') {
                 return { status: 'saved', name: path.basename(selected.filePath) };
             }
