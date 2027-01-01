@@ -1,0 +1,113 @@
+"""Exercise native backend handoff and the actual protected API listener."""
+import hashlib
+import json
+from pathlib import Path
+import selectors
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+class DesktopSessionTest(unittest.TestCase):
+    def backend_command(self):
+        return [sys.executable, "-c",
+                "from pathlib import Path; from sys import argv; "
+                "from hcm.desktop_session import serve_desktop; "
+                "serve_desktop(Path(argv[1]), Path(argv[2]), 'Native Ubuntu')",
+                str(self.home), str(self.state)]
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.state = self.home / "state"
+        self.state.mkdir(mode=0o700)
+        # Use the real pipe and backend. Host support is separately checked by
+        # desktop_session.main before it enters this session.
+        self.backend = self.enterContext(subprocess.Popen(
+            self.backend_command(),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ))
+        self.addCleanup(self.finish_backend)
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.backend.stdout, selectors.EVENT_READ)
+            started = time.monotonic()
+            self.assertTrue(selector.select(15),
+                            f"Desktop readiness timed out after {time.monotonic() - started:.2f}s (limit 15s)")
+            self.ready = json.loads(self.backend.stdout.readline(2048))
+        self.assertEqual(self.ready["pid"], self.backend.pid)
+        self.authority = f"127.0.0.1:{self.ready['port']}"
+
+    def finish_backend(self):
+        self.backend.stdin.close()
+        started = time.monotonic()
+        try:
+            self.assertEqual(self.backend.wait(timeout=5), 0)
+        except subprocess.TimeoutExpired:
+            self.backend.kill()
+            self.fail(f"Desktop pipe shutdown timed out after {time.monotonic() - started:.2f}s (limit 5s)")
+        self.assertEqual(self.backend.stdout.read(2048), b"")
+
+    def request(self, request):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        with socket.create_connection(("127.0.0.1", self.ready["port"]), timeout=5) as connection:
+            with context.wrap_socket(connection) as peer:
+                digest = hashlib.sha256(peer.getpeercert(binary_form=True)).hexdigest()
+                self.assertEqual(digest, self.ready["certificateSha256"])
+                peer.sendall(request.encode("ascii"))
+                with peer.makefile("rb") as response:
+                    return int(response.readline().split()[1])
+
+    def test_native_api_requires_origin_and_token_and_never_serves_browser_assets(self):
+        path = "/api/workflow/result"
+        prefix = f"GET {path} HTTP/1.0\r\nHost: {self.authority}\r\n"
+        credentials = f"Origin: hcm://desktop\r\nX-HCM-Token: {self.ready['token']}\r\n"
+        self.assertEqual(self.request(prefix + credentials + "\r\n"), 200)
+        self.assertEqual(self.request(prefix + "\r\n"), 403)
+        self.assertEqual(self.request(prefix + credentials + "X-HCM-Token: duplicate\r\n\r\n"), 403)
+        self.assertEqual(self.request(prefix.replace(path, "/") + credentials + "\r\n"), 403)
+        self.assertEqual(self.request(prefix.replace(path, "/manager.js") + credentials + "\r\n"), 403)
+
+    def test_ambiguous_framing_is_refused(self):
+        path = "/api/workflow/result"
+        prefix = (f"GET {path} HTTP/1.0\r\nHost: {self.authority}\r\n"
+                  f"Origin: hcm://desktop\r\nX-HCM-Token: {self.ready['token']}\r\n")
+        self.assertEqual(self.request(prefix + "Transfer-Encoding: chunked\r\n\r\n"), 403)
+        self.assertEqual(self.request(prefix + "Content-Length: 0\r\nContent-Length: 0\r\n\r\n"), 403)
+        self.assertEqual(self.request(prefix.replace("HTTP/1.0", "HTTP/1.1") + "\r\n"), 403)
+
+    def test_contending_backend_publishes_no_readiness(self):
+        competing = subprocess.run(self.backend_command(), input=b"", capture_output=True, timeout=10)
+        self.assertEqual(competing.returncode, 1)
+        self.assertEqual(competing.stdout, b"")
+        self.assertIn(b"HCM already owns this session", competing.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the desktop host connection")
+    def test_node_checks_the_pipe_pin_before_sending_the_request(self):
+        probe = r"""
+const fs = require('node:fs');
+const { connectPinned } = require('./desktop/pinned-connection.cjs');
+const ready = JSON.parse(fs.readFileSync(0, 'utf8'));
+async function check() {
+    const socket = await connectPinned(ready.port, ready.certificateSha256);
+    socket.on('error', () => { process.exitCode = 2; });
+    socket.on('data', (data) => process.stdout.write(data));
+    socket.write('GET /api/workflow/result HTTP/1.0\r\nHost: 127.0.0.1:' + ready.port
+        + '\r\nOrigin: hcm://desktop\r\nX-HCM-Token: ' + ready.token + '\r\n\r\n');
+}
+check().catch(() => { process.exitCode = 1; });
+"""
+        correct = subprocess.run(["node", "-e", probe], input=json.dumps(self.ready),
+                                 capture_output=True, text=True, timeout=15)
+        self.assertEqual(correct.returncode, 0, correct.stderr)
+        self.assertTrue(correct.stdout.startswith("HTTP/1.0 200 "))
+        wrong = subprocess.run(["node", "-e", probe],
+                               input=json.dumps({**self.ready, "certificateSha256": "0" * 64}),
+                               capture_output=True, text=True, timeout=15)
+        self.assertEqual(wrong.returncode, 1)
+        self.assertEqual(wrong.stdout, "")

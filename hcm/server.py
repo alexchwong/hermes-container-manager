@@ -541,7 +541,7 @@ def public_providers(rows):
 
 
 class LocalServer(ThreadingHTTPServer):
-    def __init__(self, home, state, platform, desktop=None):
+    def __init__(self, home, state, platform, desktop=None, *, desktop_tls=None):
         self.token = secrets.token_urlsafe(32)
         self.workspace = Workspace(home, state)
         self.platform = platform
@@ -555,6 +555,7 @@ class LocalServer(ThreadingHTTPServer):
         self.retained_backup_overview = None
         self.vendor_job = None
         self.desktop = desktop
+        self.desktop_tls = desktop_tls
         self.desktop_processes = {}
         self.file_client = managed_files.FileClient(state)
         self.restart_required = False
@@ -565,14 +566,16 @@ class LocalServer(ThreadingHTTPServer):
             self.app_version = (source.parent / "VERSION").read_text().strip()
         except OSError:
             self.app_version = "Unknown"
-        preserved = ("index.html", "app.js", "style.css", "assignments.js")
-        manager = os.environ.get("HCM_UI") != "preserved" or not all((source / name).is_file() for name in preserved)
-        page, script = ("manager.html", "manager.js") if manager else ("index.html", "app.js")
-        scripts = (script, "manager_assignments.js" if manager else "assignments.js")
-        styles = ("manager.css", "manager_base.css") if manager else ("style.css",)
-        self.assets = {"/": ((source / page).read_bytes(), "text/html")}
-        for names, mime in ((scripts, "text/javascript"), (styles, "text/css")):
-            self.assets.update({"/" + name: ((source / name).read_bytes(), mime) for name in names})
+        self.assets = {}
+        if desktop_tls is None:
+            preserved = ("index.html", "app.js", "style.css", "assignments.js")
+            manager = os.environ.get("HCM_UI") != "preserved" or not all((source / name).is_file() for name in preserved)
+            page, script = ("manager.html", "manager.js") if manager else ("index.html", "app.js")
+            scripts = (script, "manager_assignments.js" if manager else "assignments.js")
+            styles = ("manager.css", "manager_base.css") if manager else ("style.css",)
+            self.assets = {"/": ((source / page).read_bytes(), "text/html")}
+            for names, mime in ((scripts, "text/javascript"), (styles, "text/css")):
+                self.assets.update({"/" + name: ((source / name).read_bytes(), mime) for name in names})
         self.windows_helper = None
         if "WSL2" in platform:
             try:
@@ -581,6 +584,17 @@ class LocalServer(ThreadingHTTPServer):
                 pass
         super().__init__(("127.0.0.1", 0), Handler)
         self.authority = f"127.0.0.1:{self.server_port}"
+
+    def process_request_thread(self, request, address):
+        if self.desktop_tls is not None:
+            # A peer that never completes TLS must not block the accept loop.
+            request.settimeout(10)
+            try:
+                request = self.desktop_tls.wrap_socket(request, server_side=True)
+            except OSError:
+                request.close()
+                return
+        super().process_request_thread(request, address)
 
     def open_recovery_details(self, record, code=None):
         if self.recovery_details:
@@ -700,7 +714,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get_all("Host") != [self.server.authority]:
             return False
         origins = self.headers.get_all("Origin", [])
-        if origins and origins != [f"http://{self.server.authority}"]:
+        if self.server.desktop_tls is not None:
+            if origins != ["hcm://desktop"] or not (api or self.path == "/hermes-config-manager-windows.ps1"):
+                return False
+            if self.request_version != "HTTP/1.0" or "Transfer-Encoding" in self.headers or "Expect" in self.headers:
+                return False
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.command == "GET" and lengths not in ([], ["0"]):
+                return False
+            if self.command == "POST" and (len(lengths) != 1 or not re.fullmatch(r"[1-9][0-9]{0,11}", lengths[0])):
+                return False
+            api = True
+        elif origins and origins != [f"http://{self.server.authority}"]:
             return False
         if api:
             tokens = self.headers.get_all("X-HCM-Token", [])
@@ -1050,7 +1075,10 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if not (0 < length <= 8192) or self.headers.get("Content-Type") != "application/json":
                 raise ValueError("Expected a small JSON request. Reload HCM and submit the form again.")
-            request = json.loads(self.rfile.read(length))
+            body = self.rfile.read(length)
+            if self.server.desktop_tls is not None and len(body) != length:
+                raise ValueError("The request body ended early. Retry the operation from HCM.")
+            request = json.loads(body)
             if not isinstance(request, dict):
                 raise ValueError("Expected a JSON object. Reload HCM and submit the form again.")
             if self.path == "/api/workflow/plan":
