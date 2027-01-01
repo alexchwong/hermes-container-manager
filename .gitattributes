@@ -1,3 +1,5 @@
+/VERSION text eol=lf
+/hcm/*.py text eol=lf
 /packaging/hcm-desktop text eol=lf
 /packaging/hcm-desktop-role text eol=lf
 /packaging/hcm-package-guard text eol=lf

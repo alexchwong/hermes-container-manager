@@ -84,7 +84,7 @@ async function digest(file) {
     return hash.digest('hex');
 }
 
-class HostTreeRefused extends Error {
+class PackageCheckRefused extends Error {
     constructor(phase) {
         super(REPAIR);
         this.phase = phase;
@@ -93,39 +93,39 @@ class HostTreeRefused extends Error {
 
 async function verifyTree(directory, expected) {
     if (!DIGEST.test(expected) || path.resolve(await fs.realpath(directory)).toUpperCase() !== directory.toUpperCase()) {
-        throw new HostTreeRefused('host-tree-location');
+        throw new PackageCheckRefused('host-tree-location');
     }
     const manifestName = 'host-files.json';
     const manifest = path.join(directory, manifestName);
-    const files = await readRecord(manifest, true).catch(() => { throw new HostTreeRefused('host-tree-manifest'); });
-    if (await digest(manifest) !== expected) throw new HostTreeRefused('host-tree-manifest');
+    const files = await readRecord(manifest, true).catch(() => { throw new PackageCheckRefused('host-tree-manifest'); });
+    if (await digest(manifest) !== expected) throw new PackageCheckRefused('host-tree-manifest');
     const observed = new Set();
     async function list(folder, prefix) {
         for (const item of await fs.readdir(folder, { withFileTypes: true })) {
             if (!/^[A-Za-z0-9_. -]{1,128}$/.test(item.name) || item.name === '.' || item.name === '..' ||
-                item.name !== item.name.trim() || item.name.endsWith('.')) throw new HostTreeRefused('host-tree-filename');
+                item.name !== item.name.trim() || item.name.endsWith('.')) throw new PackageCheckRefused('host-tree-filename');
             const relative = prefix + item.name;
             const filename = path.join(folder, item.name);
             if (item.isDirectory()) {
                 if (item.isSymbolicLink() || (await fs.realpath(filename)).toUpperCase() !== filename.toUpperCase()) {
-                    throw new HostTreeRefused('host-tree-subdirectory');
+                    throw new PackageCheckRefused('host-tree-subdirectory');
                 }
                 await list(filename, relative + '/');
             } else if (relative !== manifestName) {
-                await regular(filename).catch(() => { throw new HostTreeRefused('host-tree-file-type'); });
+                await regular(filename).catch(() => { throw new PackageCheckRefused('host-tree-file-type'); });
                 if (!Object.hasOwn(files, relative) || !DIGEST.test(files[relative]) ||
-                    await digest(filename) !== files[relative]) throw new HostTreeRefused('host-tree-file-digest');
+                    await digest(filename) !== files[relative]) throw new PackageCheckRefused('host-tree-file-digest');
                 observed.add(relative);
             }
         }
     }
     await list(directory, '');
-    if (observed.size !== Object.keys(files).length) throw new HostTreeRefused('host-tree-inventory');
+    if (observed.size !== Object.keys(files).length) throw new PackageCheckRefused('host-tree-inventory');
 }
 
 function wslLease(worker, registration) {
     const process = spawn(wsl, ['--distribution', registration.name, '--exec', '/usr/bin/python3', '-I', '-B', '-c',
-        'import base64,sys;exec(base64.b64decode(sys.argv.pop(1)))', worker], {
+        'import base64,sys;exec(compile(base64.b64decode(sys.stdin.buffer.readline(65537).rstrip(b"\\n"),validate=True),"hcm-wsl-worker","exec"))'], {
         windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
     });
     process.stdin.on('error', () => {});
@@ -133,10 +133,16 @@ function wslLease(worker, registration) {
     const reader = createInterface({ input: process.stdout, crlfDelay: Infinity });
     const lines = reader[Symbol.asyncIterator]();
     const done = new Promise(resolve => process.once('close', resolve));
+    const write = (buffer) => new Promise((resolve, reject) => process.stdin.write(buffer,
+        error => error ? reject(error) : resolve()));
+    let initialized = false;
     return {
         async send(payload, archive) {
-            const write = (buffer) => new Promise((resolve, reject) => process.stdin.write(buffer, error => error ? reject(error) : resolve()));
             const exchange = async () => {
+                if (!initialized) {
+                    await write(worker + '\n');
+                    initialized = true;
+                }
                 await write(JSON.stringify(payload) + '\n');
                 if (archive) await write(archive);
                 return lines.next();
@@ -144,11 +150,19 @@ function wslLease(worker, registration) {
             let deadline;
             try {
                 const line = await Promise.race([exchange(), new Promise((_, reject) => {
-                    deadline = setTimeout(() => reject(new Error(REPAIR)), 25000);
+                    deadline = setTimeout(() => reject(new PackageCheckRefused('worker-timeout')), 25000);
                 })]);
-                if (line.done || line.value.length > 8192) throw new Error(REPAIR);
-                const result = JSON.parse(line.value);
-                if (result.status === 'refused') throw new Error(REPAIR);
+                if (line.done || line.value.length > 8192) throw new PackageCheckRefused('worker-no-response');
+                let result;
+                try {
+                    result = JSON.parse(line.value);
+                } catch {
+                    throw new PackageCheckRefused('worker-invalid-response');
+                }
+                if (result?.status === 'refused') {
+                    const reasons = ['worker-owner', 'worker-platform', 'worker-openssl', 'worker-busy', 'worker-validation'];
+                    throw new PackageCheckRefused(reasons.includes(result.reason) ? result.reason : 'worker-validation');
+                }
                 return result;
             } finally {
                 clearTimeout(deadline);
@@ -306,6 +320,7 @@ async function install() {
         throw new Error(REPAIR);
     }
     const worker = (await fs.readFile(path.join(stage, 'wsl-worker.py'))).toString('base64');
+    if (worker.length === 0 || worker.length >= 65536) throw new PackageCheckRefused('worker-source-length');
     const marker = { sid, operation, serial, host: packaged.host, linux: packaged.linux,
         previousHost: pending?.previousHost ?? prior?.host ?? null,
         previousLinux: pending?.previousLinux ?? prior?.linux ?? null,
@@ -377,7 +392,7 @@ app.whenReady().then(async () => {
         app.exit(0);
     } catch (error) {
         if (explicit) {
-            const reason = error instanceof HostTreeRefused ? error.phase : undefined;
+            const reason = error instanceof PackageCheckRefused ? error.phase : undefined;
             await writeRecord(outcomeFile, {status: 'refused', phase: checkpoint, reason}).catch(() => {});
         } else {
             dialog.showErrorBox(TITLE, error?.message?.includes('verified') || error?.message?.startsWith('Install a supported') ?

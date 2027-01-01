@@ -16,6 +16,12 @@ REMOVAL = "wsl-pair-removal.json"
 REPAIR = "Restore access to the owning Ubuntu WSL2 distribution and use the matching verified Windows installer."
 
 
+class WorkerRefused(GuardRefused):
+    def __init__(self, message, reason):
+        super().__init__(message)
+        self.reason = reason
+
+
 def respond(status, **fields):
     print(json.dumps({"status": status, **fields}), flush=True)
 
@@ -148,11 +154,13 @@ def receive_backend(destination, size, checksum, receipt):
 
 def worker():
     owner = os.getuid()
-    if not owner or "wsl2" not in os.uname().release.lower():
-        raise GuardRefused(REPAIR)
+    if not owner:
+        raise WorkerRefused(REPAIR, "worker-owner")
+    if "wsl2" not in os.uname().release.lower():
+        raise WorkerRefused(REPAIR, "worker-platform")
     system = dict(line.rstrip().split("=", 1) for line in Path("/etc/os-release").read_text().splitlines() if "=" in line)
     if system.get("ID") != "ubuntu" or system.get("VERSION_ID", "").strip('"') != "24.04":
-        raise GuardRefused("Choose a supported Ubuntu 24.04 WSL2 distribution.")
+        raise WorkerRefused("Choose a supported Ubuntu 24.04 WSL2 distribution.", "worker-platform")
     home = Path(pwd.getpwuid(owner).pw_dir)
     state = home / ".local/state"
     guard = state / "hcm-package"
@@ -162,7 +170,7 @@ def worker():
     command = request()
     operation, serial = command.get("operation"), command.get("serial")
     if operation != "remove" and not os.access("/usr/bin/openssl", os.X_OK):
-        raise GuardRefused("Install OpenSSL in the selected Ubuntu distribution before deploying HCM.")
+        raise WorkerRefused("Install OpenSSL in the selected Ubuntu distribution before deploying HCM.", "worker-openssl")
     intended = command.get("intended")
     if (operation not in {"install", "repair", "remove"} or not isinstance(serial, str)
             or not re.fullmatch(r"[a-f0-9]{32}", serial) or
@@ -291,6 +299,12 @@ def worker():
 if __name__ == "__main__":
     try:
         worker()
+    except WorkerRefused as error:
+        respond("refused", reason=error.reason)
+        sys.exit(1)
+    except GuardBusy:
+        respond("refused", reason="worker-busy")
+        sys.exit(1)
     except (GuardRefused, OSError, ValueError, TypeError, KeyError, tarfile.TarError):
-        respond("refused")
+        respond("refused", reason="worker-validation")
         sys.exit(1)

@@ -8,7 +8,11 @@ home=$(getent passwd "$owner" | cut -d: -f6)
 [[ -n $home && ! -e /var/lib/hermes-config-manager && -d $backend/hcm ]]
 apt-get update -qq
 apt-get install -y -qq apparmor bubblewrap docker.io nftables python3-yaml
-apparmor_parser --replace tests/apparmor/bwrap
+restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+if [[ -r $restriction && $(<"$restriction") == 1 ]]; then
+    apparmor_parser --replace tests/apparmor/bwrap
+fi
+runuser -u "$owner" -- /usr/bin/bwrap --unshare-all --cap-drop ALL --ro-bind / / /usr/bin/true
 systemctl start docker
 state="$home/.local/state/hermes-config-manager"
 runuser -u "$owner" -- mkdir -m 700 -p "$state"

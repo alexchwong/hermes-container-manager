@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -36,6 +37,17 @@ class NativeOutputTest(unittest.TestCase):
             publish(self.path, io.BytesIO(b"new"), 3, self.identity)
         self.assertEqual(self.path.read_bytes(), data)
         self.assertEqual(list(self.parent.iterdir()), [self.path])
+
+    def test_full_volume_refuses_before_consuming_or_creating_output(self):
+        data = io.BytesIO(b"fixture")
+        full = SimpleNamespace(f_bavail=0, f_frsize=4096)
+        with patch("hcm.native_output.os.fstatvfs", return_value=full):
+            with self.assertRaisesRegex(ValueError, "enough free space"):
+                publish(self.path, data, len(data.getvalue()), self.identity)
+            with self.assertRaisesRegex(ValueError, "private ZIP staging"):
+                PortableExport.stage("a" * 64, self.parent / "receipt", self.parent, 1)
+        self.assertEqual(data.tell(), 0)
+        self.assertEqual(list(self.parent.iterdir()), [])
 
     def test_refuses_unsafe_parent_mismatched_bytes_or_digest(self):
         link = self.root / "parent-link"

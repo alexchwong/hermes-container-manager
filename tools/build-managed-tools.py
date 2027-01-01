@@ -25,7 +25,7 @@ def build(directory, manifest):
         shutil.copyfile(source, destination)
         files[name] = hashlib.sha256(destination.read_bytes()).hexdigest()
     version = (directory / "VERSION").read_text().strip()
-    with manifest.open("x", encoding="utf-8") as output:
+    with manifest.open("x", encoding="utf-8", newline="\n") as output:
         json.dump({"files": files, "version": version}, output, sort_keys=True, separators=(",", ":"))
         output.write("\n")
 

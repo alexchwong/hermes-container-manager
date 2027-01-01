@@ -56,7 +56,7 @@ function Install-Pair([string]$Registration, [string]$Label) {
         if (Test-Path -LiteralPath $result) {
             $evidence = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json
             if ($evidence.phase -cmatch '^[a-z-]{1,32}$') { Write-Output "Windows installer stopped at $($evidence.phase)." }
-            if ($evidence.reason -cmatch '^host-tree-[a-z-]{1,20}$') { Write-Output "Package check refused at $($evidence.reason)." }
+            if ($evidence.reason -cmatch '^(host-tree|worker)-[a-z-]{1,20}$') { Write-Output "Package check refused at $($evidence.reason)." }
         }
         throw
     }
@@ -69,7 +69,11 @@ function Install-Pair([string]$Registration, [string]$Label) {
     }
 }
 
-Invoke-FixtureWsl -d $distro -u root --exec sh -ec 'useradd -m -s /bin/bash hcm-launch; printf "\n[user]\ndefault=hcm-launch\n" >> /etc/wsl.conf'
+Invoke-FixtureWsl -d $distro -u root --exec sh -ec "useradd -m -s /bin/bash hcm-launch; printf '\n[user]\ndefault=hcm-launch\n' >> /etc/wsl.conf"
+Invoke-FixtureWsl --terminate $distro
+$owner = (Invoke-FixtureWsl -d $distro --exec id -un | Out-String).Trim()
+if ($owner -cne 'hcm-launch') { throw 'The test registration did not start as the ordinary fixture owner.' }
+Invoke-FixtureWsl -d $distro --exec test -x /usr/bin/openssl
 Invoke-FixtureWsl --terminate $distro
 if (Test-Path -LiteralPath $root) { throw 'The native Windows installer check needs a fresh user installation.' }
 $registration = RegistrationId $distro

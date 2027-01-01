@@ -1,3 +1,5 @@
+import base64
+import fcntl
 import hashlib
 import io
 import json
@@ -41,7 +43,10 @@ scope["Path"] = fixture_path
 scope["__name__"] = "__main__"
 exec(%r, scope)
 """ % (guard + "\n" + body, 'if __name__ == "__main__":' + entry)
-        self.argv = [sys.executable, "-I", "-B", "-c", script, str(self.home), str(self.os_release)]
+        program = ('import base64,sys;exec(compile(base64.b64decode('
+                   'sys.stdin.buffer.readline(65537).rstrip(b"\\n"),validate=True),"hcm-wsl-worker","exec"))')
+        self.argv = [sys.executable, "-I", "-B", "-c", program, str(self.home), str(self.os_release)]
+        self.bootstrap = base64.b64encode(script.encode()) + b"\n"
         files = {"VERSION": b"1.2.3\n", "hcm/desktop_session.py": b"# native fixture\n"}
         for name in ("hcm-package-guard", "hcm-desktop-role", "hcm-managed-tools"):
             files[f"packaging/{name}"] = b"# guarded fixture\n"
@@ -57,7 +62,7 @@ exec(%r, scope)
                     archive.addfile(entry, io.BytesIO(raw))
             self.archive = buffer.getvalue()
 
-    def transaction(self, operation, serial, *, interrupt=False, previous=None, bad_archive=False):
+    def transaction(self, operation, serial, *, interrupt=False, previous=None, bad_archive=False, busy=False):
         archive = self.archive if operation != "remove" else b""
         if bad_archive:
             # Checksummed archive missing entries after the first valid member.
@@ -75,8 +80,12 @@ exec(%r, scope)
                 return json.loads(line)
 
             try:
+                child.stdin.write(self.bootstrap)
                 ready = frame({"operation": operation, "serial": serial,
                                "intended": None if operation == "remove" else self.intended})
+                if busy:
+                    self.assertEqual(ready, {"status": "refused", "reason": "worker-busy"})
+                    return
                 self.assertEqual(ready["status"], "ready")
                 self.assertEqual(ready["receipt"], previous)
                 self.assertEqual(frame({"phase": "arm"})["status"], "armed")
@@ -92,7 +101,7 @@ exec(%r, scope)
                     self.assertFalse((self.guard / "package-transaction.json").exists())
             finally:
                 child.stdin.close()
-                self.assertEqual(child.wait(timeout=5), 1 if interrupt or bad_archive else 0,
+                self.assertEqual(child.wait(timeout=5), 1 if interrupt or bad_archive or busy else 0,
                                  child.stderr.read().decode("utf-8", errors="replace"))
 
     def test_interrupted_pair_reuses_the_exact_marker_and_removal_retains_the_guard(self):
@@ -117,3 +126,20 @@ exec(%r, scope)
         self.assertFalse((self.backend.parent / f".incoming-{serial}").exists())
         self.transaction("install", serial)
         self.assertEqual((self.backend / "VERSION").read_text(), "1.2.3\n")
+
+    def test_registered_backend_refuses_maintenance_until_each_holder_releases(self):
+        self.transaction("install", "d" * 32)
+        legacy = self.guard.parent / "hermes-config-manager"
+        legacy.mkdir(mode=0o700)
+        version = self.backend / "VERSION"
+        identity = version.stat()
+        for name in ("session.lock", "desktop-local.lock", "desktop-cloud.lock"):
+            path = legacy / name
+            path.touch(mode=0o600)
+            with self.subTest(name=name), path.open("rb") as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.transaction("repair", "e" * 32, busy=True)
+                self.assertTrue(os.path.samestat(version.stat(), identity))
+                self.assertFalse((self.guard / "package-transaction.json").exists())
+        self.transaction("repair", "e" * 32, previous=self.intended)
+        self.assertEqual(version.read_text(), "1.2.3\n")

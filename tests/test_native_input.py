@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -14,7 +16,10 @@ from zipfile import ZipFile
 from hcm import backup_envelope
 from hcm.desktop_client import HERMES_ASSETS
 from hcm.desktop_session import session_tls
-from hcm.native_input import file_identity, input_length, local_input, reviewed_key, send_input, terminal_input, transfer_listener
+from hcm.native_input import (
+    file_identity, input_length, local_input, reviewed_key, send_input, streamed_input,
+    terminal_input, transfer_listener,
+)
 from hcm.server import LocalServer
 
 
@@ -46,6 +51,26 @@ class NativeInputTest(unittest.TestCase):
         linked.symlink_to(self.root, target_is_directory=True)
         with self.assertRaises(OSError):
             local_input("backup-key", key.name, "7", str(linked / key.name), file_identity(key.stat()))
+
+    def test_windows_stream_reserves_room_for_staging_and_scratch_before_reading(self):
+        data = b"exact bytes"
+        proof = hashlib.sha256(data).hexdigest().encode("ascii") + b"\n"
+        body = io.BytesIO(data + proof)
+        scratch = len(data) + 64 * 1024**2
+        space = SimpleNamespace(f_bavail=len(data) + scratch - 1, f_frsize=1)
+        with patch("hcm.native_input.os.fstatvfs", return_value=space):
+            with self.assertRaisesRegex(ValueError, "available space"):
+                streamed_input("portable-zip", "fixture.zip", str(len(data)), body, self.state,
+                               required_space=scratch)
+            self.assertEqual(body.tell(), 0)
+            self.assertEqual(list(self.state.iterdir()), [])
+            space.f_bavail += 1
+            selected = streamed_input("portable-zip", "fixture.zip", str(len(data)), body, self.state,
+                                      required_space=scratch)
+            self.addCleanup(selected.close)
+            with selected.open() as staged:
+                self.assertEqual(staged.read(), data)
+            self.assertEqual(list(self.state.iterdir()), [])
 
     def test_terminal_receives_a_read_only_descriptor_for_the_selected_zip(self):
         path = self.root / "external.zip"
