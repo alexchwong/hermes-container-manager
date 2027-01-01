@@ -10,7 +10,7 @@ Use Python 3.12 or later on supported Ubuntu. See the [test guide](tests/README.
 
 Every test that fails because a timeout expired must log the timeout on failure. Identify the operation that timed out, the configured limit and the elapsed time. Keep the log free of credentials, private data and raw command output.
 
-Build a local candidate with `python3 tools/build-zip.py /tmp/hermes-config-manager.zip`. The archive uses an explicit file list and excludes private inputs.
+Build the internal ZIP with `python3 tools/build-zip.py /tmp/hermes-config-manager.zip`. It uses an explicit list and excludes private inputs. Get the pinned Electron distribution with `tools/fetch-electron-package.py`, then build Ubuntu with `tools/build-deb.py` or Windows with `tools/build-windows-exe.py` on Windows. Both tools verify the distribution digest and keep its licences.
 
 ## Candidate and release
 
@@ -18,9 +18,9 @@ Linux Hermes Desktop discovery, CI staging and installation must use the officia
 
 Fresh Managed Hermes setup binds the verified Agent release receipt and host-platform manifest to the reviewed plan. Verify local evidence before pulling. Recheck the reviewed release before any fresh pull. The classic store can report the reviewed config digest as its ID. The containerd store can report the exact reviewed child manifest linked to that config. Check the repository, platform and layer evidence in both cases. Use the recorded target offline for reinstall and recovery. Require version 1.0.0 or later for the managed Agent and Desktop. Refuse an older owner or clean-restore record before using its installation or data. [ADP-C2, ADP-C3]
 
-A pull request from `devel` to `main` builds the installable candidate and uploads its SHA-256 with the ZIP. The job uses the short offline suite and checks the extracted launcher. Use disposable infrastructure for vendor installation tests. Record unavailable vendor paths separately from the fixtures that exercise their security properties.
+A pull request from `devel` to `main` builds native candidates for each architecture and checks the internal ZIP. It uploads the candidate packages and `NATIVE-SHA256SUMS`. Use disposable infrastructure for installation and vendor tests. Record platform gaps separately from synthetic test results.
 
-Before merging a release PR, record owner acceptance against the candidate digest and set the approved release version and licence. The merge workflow compares the resulting ZIP byte for byte with the tested PR artifact and publishes it with the Windows helper only when all release checks pass.
+Record owner acceptance against the exact PR head and SHA-256 of `NATIVE-SHA256SUMS`. Set the approved stable version and include the approved licence before qualifying those bytes. Requalify affected checks after any candidate change. The repository owner can dispatch **Candidate and release** from the accepted merge on `main` with its PR number, successful candidate run ID, head and checksums digest. The workflow compares the merged internal ZIP byte for byte and verifies the helper, managed tools evidence and the accepted native artifacts. GitHub Releases contains the DEBs, EXEs, existing provider helper and checksums. The ZIP stays internal.
 
 
 See the [isolation matrix](docs/owner-validation.md#isolated-cloud-and-local-hermes-v3) for owner validation.

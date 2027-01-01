@@ -72,8 +72,15 @@ def validate_payload():
     manifest = json.loads(path.read_bytes())
     for name, record in manifest.items():
         file = Path("/") / name
-        if payload_bytes(file, record["mode"]) != record["sha256"]:
-            raise GuardRefused(REPAIR)
+        if not (file.is_relative_to(ROOT) or file in (Path("/usr/bin/hermes-container-manager"),
+                                                      Path("/etc/apparmor.d/hcm-electron"))):
+            continue
+        try:
+            matches = payload_bytes(file, record["mode"]) == record["sha256"]
+        except (GuardRefused, OSError):
+            matches = False
+        if not matches:
+            raise GuardRefused(f"Could not verify the installed HCM file {file}. " + REPAIR)
 
 
 def begin(kind, prior, target, *, fallback=False):

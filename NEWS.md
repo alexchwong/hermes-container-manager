@@ -1,12 +1,15 @@
 # Development
 
+- HCM opens from a native Ubuntu DEB or a Windows EXE paired with Ubuntu WSL2. Closing the manager hides the session. Use Quit before package maintenance.
+- The File System and backup actions use native file selection and save dialogs. Xterm handles Ubuntu administrator approval separately.
+- The independent `hermes-managed-remove` command reviews keep-data removal and recovery when HCM is unavailable.
+
 - Restore now waits for the Cloud settings check instead of mistaking it for another container using your data.
 
 - After a portable restore, Cloud can finish two startup settings changes during supervision. It still stops if the settings keep changing or fail verification.
 
 - Interrupted service updates now direct owners to preserve recovery data when the temporary archive fails verification.
 
-- Restore and deletion use the foreground HCM terminal for sudo when available. Otherwise they open xterm.
 
 - Create backup reports successful saves on the main page. Service rollback recognises unchanged symbolic links in the update archive.
 

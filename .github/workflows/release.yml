@@ -3,72 +3,182 @@ name: Candidate and release
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize, closed]
+    types: [opened, reopened, synchronize]
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Merged devel pull request number
+        required: true
+        type: string
+      candidate_run:
+        description: Successful candidate workflow run ID
+        required: true
+        type: string
+      accepted_head:
+        description: Fully qualified candidate head commit
+        required: true
+        type: string
+      accepted_checksums:
+        description: SHA-256 of the qualified NATIVE-SHA256SUMS file
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  candidate:
-    if: github.event.action != 'closed' && github.event.pull_request.head.ref == 'devel' && github.event.pull_request.head.repo.full_name == github.repository
+  internal:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'devel' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     env:
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
       - run: ./tests/offline.sh
-      - name: Build and check the packaged app
+      - name: Check the internal ZIP and helper
         run: |
-          mkdir candidate
-          python3 tools/build-zip.py candidate/hermes-config-manager.zip
-          unzip -tq candidate/hermes-config-manager.zip
-          target="$RUNNER_TEMP/hcm-install"
-          unzip -q candidate/hermes-config-manager.zip -d "$target"
+          set -euo pipefail
+          mkdir internal
+          python3 tools/build-zip.py internal/hermes-config-manager.zip
+          unzip -tq internal/hermes-config-manager.zip
+          target="$RUNNER_TEMP/hcm-internal"
+          unzip -q internal/hermes-config-manager.zip -d "$target"
           "$target/hermes-config-manager" --help > /dev/null
-          printf '%s\n' "$PR_HEAD" "$PR_NUMBER" > candidate/pull-request.txt
-          (cd candidate && sha256sum hermes-config-manager.zip > SHA256SUMS)
+          cmp hermes-config-manager-windows.ps1 "$target/hermes-config-manager-windows.ps1"
+          printf '%s\n' "$PR_HEAD" "$PR_NUMBER" > internal/pull-request.txt
+          (cd internal && sha256sum hermes-config-manager.zip > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: hermes-config-manager-candidate
+          name: hermes-config-manager-internal
+          path: internal/
+          if-no-files-found: error
+
+  ubuntu:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'devel' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - architecture: amd64
+            electron: linux-x64
+          - architecture: arm64
+            electron: linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+          ELECTRON_PLATFORM: ${{ matrix.electron }}
+        run: |
+          set -euo pipefail
+          mkdir candidate
+          python3 tools/fetch-electron-package.py "$ELECTRON_PLATFORM" "$RUNNER_TEMP/electron.zip"
+          path="candidate/hermes-container-manager-ubuntu-${ARCHITECTURE}.deb"
+          python3 tools/build-deb.py --architecture "$ARCHITECTURE" --electron "$RUNNER_TEMP/electron.zip" "$path"
+          test "$(dpkg-deb --field "$path" Architecture)" = "$ARCHITECTURE"
+          if [ "$ARCHITECTURE" = amd64 ]; then
+            python3 tools/build-managed-tools.py "$RUNNER_TEMP/tools" candidate/managed-tools-sha256.json
+            cp hermes-config-manager-windows.ps1 candidate/
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hcm-native-ubuntu-${{ matrix.architecture }}
           path: candidate/
           if-no-files-found: error
 
+  windows:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'devel' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-2025
+    strategy:
+      matrix:
+        architecture: [x64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - shell: pwsh
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+        run: |
+          New-Item -ItemType Directory candidate | Out-Null
+          $runtime = Join-Path $env:RUNNER_TEMP 'electron.zip'
+          python tools/fetch-electron-package.py "win32-$env:ARCHITECTURE" $runtime
+          python tools/build-windows-exe.py --architecture $env:ARCHITECTURE --electron $runtime "candidate/hermes-container-manager-windows-$env:ARCHITECTURE.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hcm-native-windows-${{ matrix.architecture }}
+          path: candidate/
+          if-no-files-found: error
+
+  acceptance-manifest:
+    needs: [internal, ubuntu, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hcm-native-*
+          merge-multiple: true
+          path: native
+      - run: |
+          set -euo pipefail
+          cd native
+          sha256sum hermes-container-manager-ubuntu-amd64.deb hermes-container-manager-ubuntu-arm64.deb \
+            hermes-container-manager-windows-arm64.exe hermes-container-manager-windows-x64.exe \
+            hermes-config-manager-windows.ps1 managed-tools-sha256.json > NATIVE-SHA256SUMS
+          sha256sum NATIVE-SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hcm-native-checksums
+          path: native/NATIVE-SHA256SUMS
+          if-no-files-found: error
+
   publish:
-    if: github.event.action == 'closed' && github.event.pull_request.merged && github.event.pull_request.head.ref == 'devel' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
+      pull-requests: read
     env:
       GH_TOKEN: ${{ github.token }}
-      PR_HEAD: ${{ github.event.pull_request.head.sha }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-      MERGED_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+      PR_NUMBER: ${{ inputs.pull_request }}
+      RUN_ID: ${{ inputs.candidate_run }}
+      PR_HEAD: ${{ inputs.accepted_head }}
+      ACCEPTED_CHECKSUMS: ${{ inputs.accepted_checksums }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-      - name: Verify the merged release matches the candidate
+      - name: Verify the qualified candidate and publish native packages
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$MERGED_SHA"
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ && "$RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$PR_HEAD" =~ ^[a-f0-9]{40}$ && "$ACCEPTED_CHECKSUMS" =~ ^[a-f0-9]{64}$ ]]
           version=$(cat VERSION)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test -s LICENSE
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=pull_request&head_sha=$PR_HEAD&status=success" |
-            jq -er '.workflow_runs[0].id')
-          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name hermes-config-manager-candidate --dir candidate
-          printf '%s\n' "$PR_HEAD" "$PR_NUMBER" | cmp - candidate/pull-request.txt
-          (cd candidate && sha256sum -c SHA256SUMS)
-          python3 tools/build-zip.py hermes-config-manager.zip
-          cmp hermes-config-manager.zip candidate/hermes-config-manager.zip
-          unzip -tq hermes-config-manager.zip
-          target="$RUNNER_TEMP/hcm-release"
-          unzip -q hermes-config-manager.zip -d "$target"
-          "$target/hermes-config-manager" --help > /dev/null
-          cmp hermes-config-manager-windows.ps1 "$target/hermes-config-manager-windows.ps1"
+          merged=$(git rev-parse HEAD)
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+            jq -e --arg head "$PR_HEAD" --arg merge "$merged" --arg repo "$GITHUB_REPOSITORY" \
+              '.merged and .head.sha == $head and .merge_commit_sha == $merge and .head.ref == "devel" and .head.repo.full_name == $repo and .base.ref == "main"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" |
+            jq -e --arg head "$PR_HEAD" '.event == "pull_request" and .conclusion == "success" and .head_sha == $head and .path == ".github/workflows/release.yml"'
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name hermes-config-manager-internal --dir internal
+          printf '%s\n' "$PR_HEAD" "$PR_NUMBER" | cmp - internal/pull-request.txt
+          (cd internal && sha256sum -c SHA256SUMS)
+          python3 tools/build-zip.py "$RUNNER_TEMP/merged.zip"
+          cmp "$RUNNER_TEMP/merged.zip" internal/hermes-config-manager.zip
+          for artifact in hcm-native-ubuntu-amd64 hcm-native-ubuntu-arm64 hcm-native-windows-x64 hcm-native-windows-arm64 hcm-native-checksums; do
+            gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir native
+          done
+          printf '%s  %s\n' "$ACCEPTED_CHECKSUMS" native/NATIVE-SHA256SUMS | sha256sum -c
+          (cd native && sha256sum -c NATIVE-SHA256SUMS)
+          cmp hermes-config-manager-windows.ps1 native/hermes-config-manager-windows.ps1
+          python3 tools/build-managed-tools.py "$RUNNER_TEMP/merged-tools" "$RUNNER_TEMP/merged-tools-sha256.json"
+          cmp "$RUNNER_TEMP/merged-tools-sha256.json" native/managed-tools-sha256.json
           tag="v$version"
           if git ls-remote --exit-code --refs origin "refs/tags/$tag"; then
             echo "Release tag $tag already exists."
@@ -76,5 +186,6 @@ jobs:
           else
             test "$?" -eq 2
           fi
-          gh release create "$tag" hermes-config-manager.zip "$target/hermes-config-manager-windows.ps1" candidate/SHA256SUMS \
-            --target "$MERGED_SHA" --title "Hermes Container Manager $version" --generate-notes
+          gh release create "$tag" native/*.deb native/*.exe native/hermes-config-manager-windows.ps1 \
+            native/managed-tools-sha256.json native/NATIVE-SHA256SUMS --target "$merged" \
+            --title "Hermes Container Manager $version" --generate-notes

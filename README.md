@@ -20,33 +20,28 @@ This development build prepares the protected runtimes and the owner file explor
 | Linux | Ubuntu 24.04 or later |
 | Windows | Windows 11 22H2 or later with Ubuntu 24.04 or later in WSL2 and WSLg |
 | Python | Python 3.12 or later |
-| Browser | A browser on the same machine |
 | Privileged changes | An xterm popup and a supported, password-required sudo policy |
 
 Run the app as your regular Linux user. For terminal authentication and reading YAML profiles, install the Ubuntu packages with `sudo apt-get install xterm python3-yaml`. HCM offers to install `nftables` if it is missing.
 
 ## Launch the app
 
-Extract the candidate ZIP into `~/.local/share/hermes-config-manager/` in your Ubuntu home. From that directory or a development checkout, run:
+On Ubuntu, verify the release checksum and install the matching architecture DEB. On Windows, verify the matching EXE, run it as the ordinary Windows user and choose the Ubuntu WSL2 distribution to manage. The installer deploys the corresponding Linux backend to that distribution. Use the matching installer to deploy to another distribution before switching.
 
-```sh
-./hermes-config-manager
-```
+Open **Hermes Container Manager** from the application menu or Start menu. Closing the window hides HCM while its private session stays available. Open the same menu entry to bring the existing window back. The background session continues to use memory and preserves active work. Use **Quit** from the application menu when you are finished.
 
-The app prints a loopback URL and opens your browser where available. Keep the launching terminal open during the session and keep the URL private because it contains the session token. For a fresh URL, restart the app.
-
-After the first normal start from that directory, native Ubuntu shows **Hermes Container Manager** in the application menu. Development checkouts add no menu entry. On Windows, open **Hermes Container Manager (distro)** from the Start menu after running the [Windows helper](#windows-11-and-wsl2). Each entry opens a terminal window. Opening the entry again returns to the same session. Closing the first window ends the session and its URL.
+Before repairing, upgrading or uninstalling HCM, close both Hermes Desktop roles and use **Quit** in HCM. A hidden HCM window still holds the installation open. Windows may stop the old Ubuntu distribution when you Quit or switch, interrupting gateways and other processes in that distro. Save your work and review the downtime prompt.
 
 ## Use the app
 
-HCM opens on **Managed Hermes**. It refreshes status after actions and when you return. On opening, HCM asks GitHub about HCM releases, then checks the Nous stable feed at `hermes-assets.nousresearch.com` for the Linux Hermes Desktop used on Ubuntu and WSLg. The page waits up to ten seconds for each site. The server may briefly stay busy. A busy refusal keeps the current review open. If a review expires, open a fresh review. Unavailable information can mean there is no published release. Use **Check again** to retry. **Compare Agent** checks the upstream GitHub release on request and leaves the container pin unchanged.
+HCM opens on **Managed Hermes**. It refreshes status after actions and when you return. System status shows the installed HCM version and official release information. It also checks the Nous stable feed at `hermes-assets.nousresearch.com` for the Linux Desktop used on Ubuntu and WSLg. Use **Check again** if a site is unavailable. **Compare Agent** checks the upstream release on request and leaves the container pin unchanged.
 
 ### Managed Hermes
 
-1. For a first installation, read the setup panel before choosing **Install Managed Hermes**. One click approves the listed prerequisites, protected inspection, Cloud and Local installation and official Linux Desktop. Start HCM in a foreground Ubuntu terminal and keep it open for lifecycle password prompts. Without an interactive launcher, HCM uses xterm. Desktop needs no additional approval. HCM refreshes **System status** automatically without sudo and pauses for existing data, interrupted setup or unexpected steps. After a reload, review pending work explicitly. If interrupted, HCM checks visible setup markers and labeled Docker resources without sudo. These clues do not prove ownership or absence. Choose **Rescan installation** to refresh these results without a password. If protected verification is needed, use **Recovery options → Review recovery** from the original Ubuntu account. Use Alt+Tab to find **Hermes Container Manager** if needed. Review resumption separately. Check again after cancellation or expiry. If no installation remains, approve fresh setup separately. A missing socket alone cannot establish a clean installation. If the owner record is missing but setup files remain, preserve the files for administrator review. If Docker resources conflict, preserve them and ask your administrator to check ownership.
+1. For a first installation, review the setup panel before choosing **Install Managed Hermes**. HCM opens a separate Ubuntu xterm for administrator work, including in the selected WSLg distribution. Bring HCM to the foreground if it asks for attention and use the Ubuntu terminal for your Ubuntu password. HCM pauses for existing data, interrupted setup and unexpected steps. Use **Recovery options → Review recovery** from the original Ubuntu account before resuming an interrupted install. Close the prompt to cancel if no work has started and review the current state before trying again.
 2. Start Cloud or Local. You can open an eligible Cloud Desktop before choosing a provider. Chat needs a provider. Use **Providers** for status, optional sign-in or offline repair. Saved choices cannot prove sign-in. Select models in Desktop. For Local, start LM Studio yourself. Review which sessions and Kanban tasks will stop when you apply server changes. Relaunch manually afterwards.
 3. Only one gateway can run. Switching interrupts work. Check the worker count and, when switching to Local, the age of the published Library. Closing Desktop may leave the gateway running. Choose **Reopen Desktop** to reconnect. To stop the running gateway, choose **Stop Cloud Hermes** or **Stop Local Hermes**. Verified storage isolation does not establish LAN or VPN protection.
-4. **Update HCM** reviews the manager first. After restart use the new address, verify the running version and review remaining steps afresh. If no Windows tab opens, use the same distro’s Start menu entry. For a refused HCM review check the real paths, links, ownership and intended sharing of all three directories below. Only for your own personal directories without symbolic links where removing shared write access is safe, run `chmod go-w ~/.local ~/.local/share ~/.local/share/hermes-config-manager`. Otherwise ask the installation owner. Recheck deliberately. HCM never changes these permissions for you.
+4. Update HCM with its Ubuntu DEB or Windows EXE. Review a managed service update separately in **Managed Hermes**. Agent and Desktop updates have their own reviews.
 5. Open **Advanced** for managed service repair and Desktop maintenance. The Desktop row shows **Upgrade** when a verified newer package is available. **Repair** requires official metadata for the exact installed version. For installation, repair or upgrade, choose the Desktop action to use the official package or **Select AppImage** to supply a local copy. HCM verifies the official size and checksum for either source.
 6. **Advanced → Uninstall Managed Hermes** removes the managed runtimes, service and Desktop. Both homes, Library, Safe, assignments and backups stay. On the retained-data screen, choose **Reinstall Hermes**, **Create and export backup** or **Delete retained data**. After reinstalling, check Desktop and renew Local approval. For an interrupted reuse, choose **Review recovery** in **Storage & Backups**, then **Resume reinstallation**. Remove an older managed installation with the HCM version that made it, then set up again.
 
@@ -72,13 +67,13 @@ Browse Cloud Imports inside an agent folder, read Cloud Library or manage Local 
 
 Saved backup summaries are readable in **Storage & Backups** without a password. Choose **Check storage** to check contents and estimate managed storage. Manual exports are excluded. **Review recovery** checks protected retained state before cleanup.
 
-**Create backup** saves a protected encrypted ZIP. **Create and export backup** also writes a copy to a new absolute path you choose privately. On an installed system, review which sessions and Kanban tasks will stop. Enter your Ubuntu password to proceed. On the retained-data screen, HCM uses the kept-data review and keeps that data in place.
+**Create backup** saves a protected encrypted ZIP. **Create and export backup** also writes a copy to a new location you select with the native save dialog before approving the operation. On an installed system, review which sessions and Kanban tasks will stop. Enter your Ubuntu password in xterm to proceed.
 
-If a path or folder fails the destination check, the terminal explains why and asks for another path before stopping work. Press Enter to cancel. Choose a folder on a Linux filesystem that passes the check. If the backup or export result is uncertain, use **Review recovery** and **Check storage**, then check the export destination before trying again.
+Choose a new filename in a private folder with sufficient space. Use a supported Linux filesystem on Ubuntu or a private NTFS folder on Windows. If a save is uncertain, check the destination and use **Check storage** before exporting the protected copy again.
 
 **Create backup** saves the protected ZIP. **Export a copy** saves a full encrypted copy to a new path. Backups require Ubuntu's `gnupg` package. Keep a copy of `~/.config/hermes-config-manager/backup-key.json` separately from the ZIPs. Losing the key makes those backups unrecoverable.
 
-Select an external ZIP with the file chooser and review its summary before restoring. If the key is missing or belongs to another backup, provide the path to the original key file when the terminal asks. A restore replaces both homes and stores together and leaves both gateways stopped. Preserve independent copies first. Review Cloud sign-in, Local approval, publication, paused schedules and inactive controls afterwards. On a clean installation, the review shows the official Agent version HCM will use. Recovery of an interrupted external restore can require the same ZIP. Verification alone and restores to an installed system require the image locally.
+Select an external ZIP and review its summary before restoring. If requested, choose the original private backup key in the native file picker. Keep the Linux key owned by you with mode 0600 or give only your Windows account access to the Windows file. A restore replaces both homes and stores together and leaves both gateways stopped. Preserve independent copies first. Review Cloud sign-in, Local approval, publication, paused schedules and inactive controls afterwards. On a clean installation, the review shows the official Agent version HCM will use. Recovery of an interrupted external restore can require the same ZIP.
 
 If Docker cannot run a portable ZIP check, keep the backup. Check Docker and available disk space, then retry the same ZIP. **Activity and diagnostics** shows recovery guidance after a failed repair, reinstall or recovery.
 
@@ -100,7 +95,7 @@ Profile and saved-key removal are permanent. Before removing a profile, make an 
 
 After a Library transfer, open **File System → Cloud Library** and choose **Refresh** to check publication and the last verification time. Only a fresh result means the copy is up to date. A completed transfer can precede publication.
 
-**Transfers** runs one import, export or same-store move at a time. Choose **Back to files** to browse the same store or queue more work. Keep the tab open. Choose Replace or Skip for each existing file when it reaches the front. **Stop remaining** lets the current request finish and cancels unsent work. A large move continues in short groups while the writer is healthy. **Sent to browser** means the browser received the download. Check your downloads to confirm the save.
+**Transfers** runs one import, export or same-store move at a time. Choose **Back to files** to browse the same store or queue more work. Choose Replace or Skip for each existing upload target. **Stop remaining** lets the current request finish and cancels unsent work. **Saved** confirms publication at the chosen location. After an uncertain result, inspect the destination before retrying.
 
 If a transfer stops, check the destination and any source folder, recover a paused writer in Managed Hermes and refresh before continuing untouched work. After closing or reloading, the queue is gone. Check the files before submitting anything again because an in-flight change may have been saved.
 
@@ -183,6 +178,25 @@ In **File System → Cloud Imports**, select a Cloud agent and upload files. **C
 
 Choose **Managed Hermes → Advanced → Uninstall Managed Hermes** after closing managed Desktop. Uninstall keeps the homes, shared stores and backups. To remove them permanently, use **Storage & Backups → Check storage → Danger zone**. Deleting data does not revoke provider credentials or securely erase the disk.
 
+Removing the HCM application leaves Managed Hermes and its data. To remove Managed Hermes when HCM is unavailable, use **Quit**, close both Desktop roles, and run this as the original Ubuntu owner. On Windows, first open the owning Ubuntu WSL2 distribution as that user.
+
+```sh
+~/.local/bin/hermes-managed-remove
+```
+
+Review the running roles and affected work, and confirm in the command. Authenticate in the xterm that opens. This removes managed runtimes, protected service and Desktop entries while keeping all five volumes, assignments, archives and backups. Local approval and dispatch are reset. If interrupted, run the same command again to inspect protected recovery and review the remaining keep-data work.
+
+If the command was never installed, download the matching Ubuntu DEB and verify its published checksum. As the same Ubuntu owner, extract it into an empty private directory and use the included executable. This works in the owning WSL2 distribution as well.
+
+```sh
+umask 077
+tools_dir=$(mktemp -d)
+dpkg-deb -x /path/to/verified-matching.deb "$tools_dir"
+"$tools_dir/usr/lib/hermes-container-manager/backend/packaging/hcm-managed-remove"
+```
+
+Keep the verified tools available until a rerun confirms completion and both Desktop roles have exited. At that point you can remove the verified owner command and its private tools directory. Keep the retained data, service recovery evidence and the stable package guard.
+
 **Reinstall Hermes** reattaches retained data and uses the recorded Agent. Downloaded Desktop packages may be reused after verification. Dispatch starts off, and Local needs its server access approved again. If a Desktop receipt is unreadable, close both windows and choose **Recover Desktop receipt**.
 
 Review available Agent upgrades and verified rollback in **Managed Hermes**. Save a backup before switching. Both gateways stop during the change. An older Agent may be unable to open newer work. Use **Review recovery** if the switch is interrupted.
@@ -253,7 +267,7 @@ Limits:
 
 ## Windows 11 and WSL2
 
-Run the Linux app inside the Ubuntu distro you want to manage. WSL must use its default NAT networking. With any other mode HCM keeps Cloud and Windows model servers closed and explains how to return to NAT. Local Hermes with a server inside Ubuntu still works. The Windows helper registers startup and adds a Start menu entry for that distro. Run `-Setup` again after moving the helper or to add the entry to an existing setup. `-Uninstall` removes both. From Windows PowerShell in the checkout or extracted candidate, replace `Ubuntu` with the exact distro name shown by `wsl --list --quiet`.
+Use the Windows EXE to install HCM for the Ubuntu distribution you want to manage. WSL must use its default NAT networking for Cloud and Windows model servers. Local Hermes can use a server inside Ubuntu. The separate Windows helper manages the optional Windows login startup entries and model pairing. From Windows PowerShell, replace `Ubuntu` with the exact distro name shown by `wsl --list --quiet`.
 
 ```powershell
 .\hermes-config-manager-windows.ps1 -Setup -Distro Ubuntu -WhatIf
@@ -264,7 +278,7 @@ Setup creates a key if needed and copies only the public key to the clipboard. I
 
 Earlier development versions set mirrored networking. `-Setup` then asks you to run `-Uninstall` first. That restores your original `.wslconfig` if it has not changed since, and otherwise leaves it alone and explains how to check the mode. Save your work in all WSL distros before running `wsl --shutdown` to apply a change. That command stops them all.
 
-If WSLg is unavailable, start HCM with `./hermes-config-manager --no-open` and open the printed URL in a browser. Restore WSLg in the Ubuntu distribution running HCM before launching managed Desktop or opening a graphical terminal. HCM opens the official Linux package through WSLg. Launch of the Windows package requires separate confinement verification.
+Restore WSLg in the selected Ubuntu distribution before launching managed Desktop or opening a graphical terminal. The Windows HCM application opens the official Linux Hermes Desktop through WSLg.
 
 **Windows taskbar icons:** Launch managed Desktop from Managed Hermes first. If Windows shows a generic icon, check that `hcm-hermes-cloud.desktop` and `hcm-hermes-local.desktop` exist under `${XDG_DATA_HOME:-$HOME/.local/share}/applications` in Ubuntu. WSLg may not scan this directory by default. For Store WSL, add its absolute Linux path to `%UserProfile%\.wslgconfig` on Windows, replacing `YOUR_USER` below. Merge with any existing section and keep other configured paths separated by colons. This makes other launchers in that directory discoverable too.
 
@@ -317,7 +331,7 @@ Ubuntu package installs and the protected Hermes image download show their live 
 
 ## Development
 
-See [DEVEL.md](DEVEL.md) for local offline tests, CI qualification and the candidate ZIP.
+See [DEVEL.md](DEVEL.md) for local checks, native candidates and CI qualification.
 Check the [Docker storage guidance](tests/README.md#docker-storage-for-the-pinned-hermes-image) before staging Hermes.
 The development storage inspection reports logical bytes, including private folder ZIPs within their stores.
 A running workload can change these totals. Shared bytes and incomplete categories need separate review.
@@ -345,3 +359,7 @@ HCM installs Docker only after verifying clean absence. Docker uninstallation an
 If only Ubuntu package or Snap inspection fails, HCM names the check. You can still review managed Hermes installation when the local engine answers with Server API 1.44 or later. Saved `docker.io` configuration can coexist with a responding Docker CE engine. Protected setup verifies the engine again. A Docker command alone cannot establish that an engine is installed.
 
 For unfinished packages, run `dpkg --audit` to inspect the reported state. If `/run/docker.sock` is invalid, check the Docker service or Docker Desktop integration. Rescan after resolving the problem.
+
+For pending HCM configuration on Ubuntu, close both Desktop roles, use **Quit** in HCM, then run `sudo dpkg --configure hermes-container-manager`. If dpkg reports that the package requires reinstallation, reinstall the matching verified DEB. On Windows use the matching verified EXE with `/repair`. Restore access to every registered affected WSL distribution before retrying. If a previous distribution is confirmed absent, choose an explicit replacement when repairing or installing again. A refusal caused by an open window can be retried after it closes.
+
+For a legacy ZIP installation, close its launcher before installing the native package. Start the native HCM from its new menu entry as the same Ubuntu owner and rediscover the existing installation. Keep the old ZIP files and private state until you have verified the new entries and your data. The packaged installers leave unrelated homes and launch entries in place.
