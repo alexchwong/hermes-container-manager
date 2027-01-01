@@ -61,6 +61,22 @@ Start-Sleep -Seconds 3
 $user = (wsl.exe -d $distro --exec id -un).Trim()
 if ($user -cne 'hcm-launch') { throw 'WSL did not start as the fixture owner.' }
 
+@'
+const { spawnSync } = require('node:child_process');
+const { join } = require('node:path');
+const program = 'import os,stat,sys; print(int(stat.S_ISFIFO(os.fstat(0).st_mode)),int(stat.S_ISFIFO(os.fstat(1).st_mode)),sys.stdin.read() == "fixture\\n")';
+const child = spawnSync(join(process.env.SystemRoot, 'System32', 'wsl.exe'),
+    ['--distribution', 'Ubuntu-24.04', '--exec', '/usr/bin/python3', '-I', '-c',
+        'import base64,sys;exec(base64.b64decode(sys.argv.pop(1)))', Buffer.from(program).toString('base64')],
+    { windowsHide: true, input: 'fixture\n', encoding: 'utf8', timeout: 10000 });
+const status = child.stdout?.trim();
+if (child.status === 0 && /^[01] [01] (?:True|False)$/.test(status)) {
+    console.log('WSL pipe probe: ' + status);
+} else {
+    console.log('WSL pipe probe did not return the expected response (limit 10s).');
+}
+'@ | node -
+
 $registrations = @(Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss |
     Where-Object { (Get-ItemProperty -LiteralPath $_.PSPath).DistributionName -ceq $distro })
 if ($registrations.Count -ne 1) { throw 'Expected exactly one Ubuntu fixture registration.' }
@@ -111,8 +127,13 @@ public static class HcmWindowProbe {
 '@
 $trace = Join-Path $env:RUNNER_TEMP 'hcm-startup-checkpoints.txt'
 $env:HCM_STARTUP_DIAGNOSTICS = '1'
-$start = Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$id" -RedirectStandardError $trace -PassThru
-Remove-Item Env:HCM_STARTUP_DIAGNOSTICS
+$env:ELECTRON_RUN_AS_NODE = '1'
+$env:NODE_OPTIONS = '--invalid-hcm-launch-fixture-flag'
+try {
+    $start = Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$id" -RedirectStandardError $trace -PassThru
+} finally {
+    Remove-Item Env:HCM_STARTUP_DIAGNOSTICS,Env:ELECTRON_RUN_AS_NODE,Env:NODE_OPTIONS
+}
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $window = $null
 $observed = @()

@@ -85,9 +85,8 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus) {
             return { status: 403, payload: { error: 'This request is unavailable in the current HCM session.' } };
         }
         const current = getSession();
-        if (!current) {
-            return { status: 503, payload: { error: 'The private HCM backend is unavailable. Reopen HCM.' } };
-        }
+        const unavailable = { status: 503, payload: { error: 'The private HCM backend is unavailable. Reopen HCM.' } };
+        if (!current) return unavailable;
         if (refreshStatus && ['overview', 'discovery'].includes(route)) {
             try {
                 await refreshStatus(route);
@@ -95,7 +94,11 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus) {
                 return { status: 503, payload: { error: error.message } };
             }
         }
-        return sessionRequest(current, '/api/' + route);
+        if (getSession() !== current || window.isDestroyed() || frame !== window.webContents.mainFrame) {
+            return unavailable;
+        }
+        const result = await sessionRequest(current, '/api/' + route);
+        return getSession() === current ? result : unavailable;
     });
     window.once('closed', () => {
         ipcMain.removeHandler(CHANNEL);
@@ -104,6 +107,9 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus) {
     });
     try {
         await window.loadURL(ORIGIN + '/');
+        if (!await window.webContents.executeJavaScript("typeof globalThis.hcmDesktop?.read === 'function'")) {
+            throw new Error('The sandboxed HCM interface did not start. Repair the installed desktop package.');
+        }
         window.show();
         return window;
     } catch (error) {

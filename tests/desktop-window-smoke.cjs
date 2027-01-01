@@ -31,7 +31,11 @@ async function smoke() {
     });
     let window;
     try {
-        window = await createDesktopWindow(path.join(root, 'hcm'), backend.current);
+        let simulateReplacement = false;
+        let available = true;
+        window = await createDesktopWindow(path.join(root, 'hcm'),
+            () => available ? backend.current() : undefined,
+            () => { if (simulateReplacement) available = false; });
         const reported = await window.webContents.executeJavaScript(`(async () => ({
             isolated: typeof process === 'undefined' && typeof require === 'undefined',
             loaded: Boolean(document.querySelector('#hcm-studio')),
@@ -39,6 +43,12 @@ async function smoke() {
             refused: (await window.hcmDesktop.read('hcm-update/apply')).status,
         }))()`);
         assert.deepEqual(reported, { isolated: true, loaded: true, accepted: 200, refused: 403 });
+        simulateReplacement = true;
+        assert.equal(await window.webContents.executeJavaScript(
+            "window.hcmDesktop.read('discovery').then(result => result.status)"
+        ), 503);
+        simulateReplacement = false;
+        available = true;
         keepDesktopWindow(window, () => false);
         const original = backend.current();
         window.close();

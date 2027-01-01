@@ -22,6 +22,8 @@ const LINUX_ROOT = '/usr/lib/hermes-container-manager';
 const PYTHON_ENTRY = 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module("hcm.desktop_session",run_name="__main__")';
 const WSL_ENTRY = [
     'from pathlib import Path', 'import base64,os,stat,sys',
+    'diagnostic=sys.argv[2:]==["--startup-diagnostics"]',
+    'if diagnostic: print("HCM startup: WSL bootstrap",file=sys.stderr,flush=True)',
     'home=Path.home()',
     'guard=home/".local/state/hcm-package/hcm-package-guard"',
     'info=guard.lstat()',
@@ -29,7 +31,8 @@ const WSL_ENTRY = [
     '    sys.exit("Repair the private HCM package in this Ubuntu distribution.")',
     'backend=home/".local/share/hermes-container-manager/backend"',
     'entry=base64.b64decode(sys.argv[1]).decode("ascii")',
-    'os.execv(guard,[str(guard),"--private","--","/usr/bin/python3","-I","-c",entry,str(backend)])',
+    'if diagnostic: print("HCM startup: WSL guard entry",file=sys.stderr,flush=True)',
+    'os.execv(guard,[str(guard),"--private","--","/usr/bin/python3","-I","-c",entry,str(backend),*sys.argv[2:]])',
 ].join('\n');
 
 app.enableSandbox();
@@ -119,6 +122,8 @@ function startup() {
     let window;
     let backend;
     let activeSelection;
+    let queuedShortcut;
+    let starting = true;
     let ending = false;
     let quitPending = false;
     if (!app.requestSingleInstanceLock()) {
@@ -184,6 +189,7 @@ function startup() {
             }
         } finally {
             quitPending = false;
+            handleQueuedShortcut();
         }
     }
 
@@ -200,13 +206,24 @@ function startup() {
             dialog.showErrorBox(TITLE, error.message);
         } finally {
             quitPending = false;
+            handleQueuedShortcut();
         }
+    }
+
+    function handleQueuedShortcut() {
+        if (!queuedShortcut || !window || starting || ending || quitPending) return;
+        const request = queuedShortcut;
+        queuedShortcut = undefined;
+        void quit(request);
     }
 
     app.on('second-instance', (_event, args) => {
         reveal();
         const requests = args.filter((arg) => arg.startsWith('--wsl-registration='));
-        if (window && process.platform === 'win32' && requests.length) void quit(requests);
+        if (process.platform === 'win32' && requests.length) {
+            queuedShortcut = requests;
+            handleQueuedShortcut();
+        }
     });
     app.on('activate', reveal);
     app.on('window-all-closed', () => {});
@@ -221,6 +238,7 @@ function startup() {
     });
 
     async function launch(selection, reuseWindow = false) {
+        const diagnostic = process.env.HCM_STARTUP_DIAGNOSTICS === '1' ? startupCheckpoint : undefined;
         let command;
         let args;
         if (process.platform === 'linux') {
@@ -236,11 +254,13 @@ function startup() {
         } else {
             throw new Error('Install HCM on a supported Ubuntu desktop or Windows with WSL2.');
         }
+        if (diagnostic) args.push('--startup-diagnostics');
         startupCheckpoint('opening private backend');
         backend = await startBackend(command, args, {
             distribution: selection ? selection.chosen.name : null,
             direct: false,
             version: (await fs.readFile(path.join(__dirname, '..', 'VERSION'), 'utf8')).trim(),
+            diagnostic,
             invalidate: () => {
                 if (window && !ending && !quitPending) {
                     reveal();
@@ -302,6 +322,9 @@ function startup() {
     startupCheckpoint('waiting for Electron');
     app.whenReady().then(async () => {
         startupCheckpoint('Electron ready');
+        if (app.commandLine.hasSwitch('no-sandbox')) {
+            throw new Error('HCM requires the Chromium sandbox. Reopen from the installed desktop entry and repair the package if needed.');
+        }
         const submenu = [
             { label: 'Reconnect backend', click: () => void reconnect() },
             { label: 'Quit', accelerator: 'CommandOrControl+Q', click: () => void quit() },
@@ -318,7 +341,10 @@ function startup() {
         }
         Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: TITLE, submenu }]));
         await launch(selection);
+        starting = false;
+        handleQueuedShortcut();
     }).catch((error) => {
+        startupCheckpoint('host startup refused');
         dialog.showErrorBox(TITLE, error.message);
         void backend?.closeInput();
         app.exit(1);

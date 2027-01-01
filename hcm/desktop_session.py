@@ -41,7 +41,12 @@ def session_tls():
     return context, hashlib.sha256(der).hexdigest()
 
 
-def serve_desktop(home, state, label):
+def startup_checkpoint(enabled, stage):
+    if enabled:
+        print(f"HCM startup: {stage}", file=sys.stderr, flush=True)
+
+
+def serve_desktop(home, state, label, *, diagnostic=False):
     guard = os.open(state / "session.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(guard)
@@ -52,6 +57,7 @@ def serve_desktop(home, state, label):
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("HCM already owns this session. Reopen the existing window or close the legacy launcher before retrying.") from None
+        startup_checkpoint(diagnostic, "session lock acquired")
 
         def end(*_):
             raise KeyboardInterrupt
@@ -60,6 +66,7 @@ def serve_desktop(home, state, label):
             signal.signal(name, end)
 
         context, pin = session_tls()
+        startup_checkpoint(diagnostic, "session TLS ready")
         with LocalServer(home, state, label, desktop_tls=context) as server:
             print(json.dumps({
                 "schema": 1, "pid": os.getpid(), "port": server.server_port,
@@ -85,19 +92,24 @@ def private_pipe(fd):
 
 
 def main():
+    diagnostic = sys.argv[1:] == ["--startup-diagnostics"]
+    startup_checkpoint(diagnostic, "Python backend entry")
     try:
-        if len(sys.argv) != 1 or not all(private_pipe(fd) for fd in (0, 1)):
+        if (len(sys.argv) != 1 and not diagnostic) or not all(private_pipe(fd) for fd in (0, 1)):
             raise ValueError("Start HCM from its installed desktop entry to establish private session pipes.")
+        startup_checkpoint(diagnostic, "private pipes verified")
         # The graphical host is Windows when running in WSL. Operations
         # that need a Linux display validate it separately before dispatch.
         label = platform(require_display=False)
+        startup_checkpoint(diagnostic, "Ubuntu environment verified")
         home = Path.home()
         state = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "hermes-config-manager"
         private_directory(state)
-        serve_desktop(home, state, label)
+        serve_desktop(home, state, label, diagnostic=diagnostic)
     except KeyboardInterrupt:
         return 0
     except (OSError, ValueError) as error:
+        startup_checkpoint(diagnostic, "session startup refused")
         if isinstance(error, OSError):
             error = "The private HCM backend could not start. Check its installation and reopen HCM."
         print(error, file=sys.stderr)

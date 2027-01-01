@@ -35,6 +35,9 @@ namespace Hcm.Packaging
                         UseShellExecute = false,
                         CreateNoWindow = true,
                     };
+                    start.EnvironmentVariables.Remove("ELECTRON_RUN_AS_NODE");
+                    start.EnvironmentVariables.Remove("NODE_OPTIONS");
+                    start.EnvironmentVariables.Remove("NODE_PATH");
                     bool diagnostics = Environment.GetEnvironmentVariable("HCM_STARTUP_DIAGNOSTICS") == "1";
                     start.RedirectStandardError = diagnostics;
                     using (Process host = Process.Start(start))

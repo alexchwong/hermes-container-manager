@@ -39,7 +39,8 @@ sudo apparmor_parser -r packaging/hcm-electron.apparmor
 export XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state"
 export XDG_DATA_HOME="$tmp/data"
 mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME"
-xvfb-run -a "$root/hcm-desktop" >"$tmp/launcher.log" 2>&1 &
+ELECTRON_RUN_AS_NODE=1 NODE_OPTIONS=--invalid-hcm-launch-fixture-flag \
+    xvfb-run -a "$root/hcm-desktop" >"$tmp/launcher.log" 2>&1 &
 pid=$!
 # Locate the X display created by xvfb-run from its child environment.
 start=$SECONDS
