@@ -43,11 +43,18 @@ async function smoke() {
             refused: (await window.hcmDesktop.read('hcm-update/apply')).status,
             absentService: (await window.hcmDesktop.read('files/status?store=library&path=')).status,
             refusedPath: (await window.hcmDesktop.read('files/status?store=library&path=folder')).status,
+            refusedTraversal: (await window.hcmDesktop.readStore('preview', 'safe', 'folder/../canary.txt')).status,
+            scopedList: (await window.hcmDesktop.readStore('list', 'library', 'Research & notes')).status,
+            refusedDownload: (await window.hcmDesktop.readStore('download', 'imports', 'fixture.txt')).status,
+            refusedLibraryWrite: (await window.hcmDesktop.changeStore('move', 'library', 'folder', {items: []})).status,
+            scopedMove: (await window.hcmDesktop.changeStore('move', 'safe', 'folder', {items: []})).status,
             refusedUpgrade: (await window.hcmDesktop.change('workflow/plan', {operation: 'upgrade'})).status,
             unreviewedApply: (await window.hcmDesktop.change('docker/apply', {code: 'a'.repeat(64)})).status,
         }))()`);
         assert.deepEqual(reported, { isolated: true, loaded: true, accepted: 200, refused: 403,
-            absentService: 503, refusedPath: 403, refusedUpgrade: 403, unreviewedApply: 409 });
+            absentService: 503, refusedPath: 403, refusedTraversal: 403, scopedList: 503, refusedDownload: 403,
+            refusedLibraryWrite: 403, scopedMove: 503,
+            refusedUpgrade: 403, unreviewedApply: 409 });
         simulateReplacement = true;
         assert.equal(await window.webContents.executeJavaScript(
             "window.hcmDesktop.read('discovery').then(result => result.status)"

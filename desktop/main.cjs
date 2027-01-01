@@ -125,6 +125,7 @@ function startup() {
     let terminalNeedsOwner = false;
     let terminalRequests = 0;
     let attentionRevision = 0;
+    let fileActivities = 0;
     if (!app.requestSingleInstanceLock()) {
         app.exit(0);
         return;
@@ -147,6 +148,12 @@ function startup() {
             attentionRevision += 1;
             void watchTerminalAttention();
         };
+    }
+
+    function startFileActivity() {
+        if (quitPending || ending) return undefined;
+        fileActivities += 1;
+        return () => { fileActivities -= 1; };
     }
 
     async function watchTerminalAttention() {
@@ -231,6 +238,10 @@ function startup() {
 
     async function quit(switchArgs) {
         if (ending || quitPending) return;
+        if (fileActivities) {
+            dialog.showErrorBox(TITLE, 'Finish the active file operation or cancel the file dialog, then retry.');
+            return;
+        }
         quitPending = true;
         try {
             const switching = switchArgs !== undefined;
@@ -353,7 +364,7 @@ function startup() {
         }
         window = await createDesktopWindow(path.join(__dirname, '..', 'hcm'), () => backend?.current(),
             (route) => activeSelection ? refreshWindows(activeSelection, route === 'discovery') : undefined,
-            startTerminalRequest);
+            startTerminalRequest, startFileActivity);
         if (!backend.current()) {
             throw new Error('The private HCM backend closed during startup. Reopen HCM before continuing.');
         }

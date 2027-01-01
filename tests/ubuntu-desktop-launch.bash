@@ -47,6 +47,39 @@ done
 export XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state"
 export XDG_DATA_HOME="$tmp/data"
 mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME"
+node - "$tmp" <<'JS'
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { linuxOutput } = require('./desktop/native-output.cjs');
+
+(async () => {
+    const root = process.argv[2];
+    const parent = await fs.stat(root, { bigint: true });
+    const filename = path.join(root, 'verified-save.txt');
+    const source = Buffer.from('synthetic download');
+    const output = linuxOutput(filename, [String(parent.dev), String(parent.ino)], source.length);
+    try {
+        await output.write(source);
+        assert.deepEqual(await output.finish(), { status: 'saved' });
+        assert.deepEqual(await fs.readFile(filename), source);
+    } finally {
+        await output.abort();
+    }
+    const incomplete = path.join(root, 'incomplete-save.txt');
+    const aborted = linuxOutput(incomplete, [String(parent.dev), String(parent.ino)], source.length);
+    try {
+        await aborted.write(source);
+    } finally {
+        await aborted.abort();
+    }
+    await assert.rejects(fs.lstat(incomplete), { code: 'ENOENT' });
+    console.log('PASS: the guarded native publisher only saves complete output');
+})().catch(() => {
+    console.error('The guarded native publisher did not confirm the synthetic save.');
+    process.exitCode = 1;
+});
+JS
 ELECTRON_RUN_AS_NODE=1 NODE_OPTIONS=--invalid-hcm-launch-fixture-flag \
     xvfb-run -a "$root/hcm-desktop" >"$tmp/launcher.log" 2>&1 &
 pid=$!

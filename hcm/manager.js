@@ -2604,6 +2604,25 @@
     if (!mount || fileIdentity !== boundary?.reference || uncertain)
       throw Error("File access changed. Check Managed Hermes and refresh the destination.");
     if (options.body !== undefined && !filesCurrent()) throw Error(staleMessage);
+    if (nativeSession) {
+      const writing = ["move", "delete", "folder"].includes(action) && typeof options.body === "string";
+      if (!writing && (!["list", "preview"].includes(action) || options.body !== undefined)) {
+        throw Error("This file action is unavailable in the current HCM desktop build.");
+      }
+      const result = writing ? await nativeSession.changeStore(action, store, path, JSON.parse(options.body))
+        : await nativeSession.readStore(action, store, path);
+      if (mount !== explorer || fileIdentity !== boundary?.reference) {
+        throw Object.assign(Error("File access changed. Check Managed Hermes and refresh the destination."), { uncertain: writing });
+      }
+      if (options.signal?.aborted) throw options.signal.reason;
+      if (result.status !== 200 || !result.payload || typeof result.payload !== "object") {
+        throw Object.assign(Error(result.payload?.error || "The file service returned an incomplete result."), {
+          uncertain: result.payload?.uncertain === true,
+          recovery: result.payload?.environment === "recovery-required",
+        });
+      }
+      return result.payload;
+    }
     const target = new URLSearchParams({ store, path });
     const headers = {};
     if (options.approval) headers["X-HCM-Upload-Approval"] = options.approval;
@@ -2944,6 +2963,20 @@
 
   async function saveFile(op) {
     const row = op.items[0];
+    if (nativeSession && op.type === "download") {
+      try {
+        const result = await nativeSession.saveStoreFile(op.store, row.path, row.sourceRef);
+        if (result.status === "saved") op.savedName = result.name;
+        op.results.push([row.path, { saved: "Saved", cancelled: "Cancelled", uncertain: "Uncertain" }[result.status] || "Refused"]);
+        op.message = result.message;
+      } catch {
+        op.results.push([row.path, "Uncertain"]);
+        op.message = "The save could not be verified. Check the selected destination before retrying.";
+      }
+      op.index++;
+      op.stage = "done";
+      return;
+    }
     try {
       const contents =
         op.type === "archive"
@@ -3038,7 +3071,9 @@
       releaseTransfers();
       releaseTransfers = null;
       if (op.type === "download" && !fileOperation && !op.previous) {
-        fileNotice = op.message ? guide(op.message) : op.items[0].name + " · Sent to browser";
+        if (op.message) fileNotice = guide(op.message);
+        else if (nativeSession) fileNotice = op.savedName ? op.savedName + " · Saved" : "";
+        else fileNotice = op.items[0].name + " · Sent to browser";
       } else if (fileOperation?.stage === "review") finishedDuringReview = op;
       else fileOperation = explorer ? op : null;
       renderFileBrowser();

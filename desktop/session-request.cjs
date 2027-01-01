@@ -1,6 +1,7 @@
 'use strict';
 
 const { connectPinned } = require('./pinned-connection.cjs');
+const { downloadRoute, isStoreRoute } = require('./store-routes.cjs');
 
 const MAX_REQUEST_BYTES = 8192;
 const MAX_HEADER_BYTES = 16384;
@@ -8,7 +9,7 @@ const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const RESPONSE_TIMEOUT_MS = 30000;
 const ROOT_STATUS = /^\/api\/files\/status\?store=(?:library|safe)&path=$/;
 
-function parseHeaders(bytes) {
+function parseHeaders(bytes, limit) {
     const [statusLine, ...lines] = bytes.toString('latin1').split('\r\n');
     const status = /^HTTP\/1\.0 ([245][0-9]{2}) [\x20-\x7e]+$/.exec(statusLine);
     if (!status) {
@@ -27,18 +28,18 @@ function parseHeaders(bytes) {
         headers.set(name, parsed[2]);
     }
     const length = headers.get('content-length') ?? '';
-    if (!/^(0|[1-9][0-9]{0,7})$/.test(length) || Number(length) > MAX_RESPONSE_BYTES ||
-        headers.has('transfer-encoding') || headers.get('content-type') !== 'application/json') {
+    if (!/^(0|[1-9][0-9]{0,9})$/.test(length) || Number(length) > limit || headers.has('transfer-encoding')) {
         throw new Error('The private HCM backend sent an unsupported response.');
     }
-    return { status: Number(status[1]), length: Number(length) };
+    return { status: Number(status[1]), length: Number(length), headers };
 }
 
-async function readResponse(socket) {
+async function readResponse(socket, transfer) {
     let prefix = Buffer.alloc(0);
     let response;
     let observed = 0;
     const parts = [];
+    let output;
     for await (const bytes of socket) {
         let body = bytes;
         if (!response) {
@@ -51,7 +52,21 @@ async function readResponse(socket) {
             if (boundary < 0 || boundary > MAX_HEADER_BYTES) {
                 throw new Error('The private HCM backend response headers are too large.');
             }
-            response = parseHeaders(joined.subarray(0, boundary));
+            response = parseHeaders(joined.subarray(0, boundary), transfer ? 256 * 1024 * 1024 : MAX_RESPONSE_BYTES);
+            const contentType = response.headers.get('content-type');
+            if (transfer && response.status === 200) {
+                if (contentType !== 'application/octet-stream') {
+                    throw new Error('The private HCM backend did not provide the reviewed file.');
+                }
+                if (response.headers.get('x-hcm-source') !== transfer.source) {
+                    const changed = new Error('The reviewed source changed. Refresh File System and select it again.');
+                    changed.code = 'HCM_STORE_SOURCE_CHANGED';
+                    throw changed;
+                }
+                output = transfer.open(response.length);
+            } else if (contentType !== 'application/json' || response.length > MAX_RESPONSE_BYTES) {
+                throw new Error('The private HCM backend sent an unsupported response.');
+            }
             body = joined.subarray(boundary + 4);
             prefix = null;
         }
@@ -59,25 +74,37 @@ async function readResponse(socket) {
         if (observed > response.length) {
             throw new Error('The private HCM backend sent more bytes than declared.');
         }
-        parts.push(body);
+        if (output) await output.write(body);
+        else parts.push(body);
     }
     if (!response || observed !== response.length) {
         throw new Error('The private HCM backend response ended early.');
+    }
+    if (output) {
+        transfer.verify();
+        return { status: response.status, payload: await output.finish() };
     }
     return { status: response.status, payload: JSON.parse(Buffer.concat(parts).toString('utf8')) };
 }
 
 async function sessionRequest(session, route, payload, isCurrent) {
-    const validRoute = typeof route === 'string' && (/^\/api\/[a-z0-9][a-z0-9/_-]*$/.test(route) ||
-        (payload === undefined && ROOT_STATUS.test(route)));
+    const hasBody = payload !== undefined;
+    const storeRoute = typeof route === 'string' && isStoreRoute(route, hasBody);
+    const validRoute = typeof route === 'string' && (storeRoute || /^\/api\/[a-z0-9][a-z0-9/_-]*$/.test(route) ||
+        (!hasBody && ROOT_STATUS.test(route)));
     if (!validRoute ||
         typeof session.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(session.token)) {
         throw new Error('The private HCM request is invalid.');
     }
-    const body = payload === undefined ? null : Buffer.from(JSON.stringify(payload), 'utf8');
-    if (body && body.length > MAX_REQUEST_BYTES) {
+    const body = hasBody ? Buffer.from(JSON.stringify(payload), 'utf8') : null;
+    const limit = storeRoute ? (route.startsWith('/api/files/folder?') ? 2048 : 256 * 1024) : MAX_REQUEST_BYTES;
+    if (body && body.length > limit) {
         throw new Error('The private HCM request is too large.');
     }
+    return exchange(session, route, body, isCurrent);
+}
+
+async function exchange(session, route, body, isCurrent, transfer) {
     function verifyCurrent() {
         if (isCurrent && !isCurrent()) {
             const stale = new Error('The private HCM session changed. Review Activity before retrying.');
@@ -89,7 +116,7 @@ async function sessionRequest(session, route, payload, isCurrent) {
     const socket = await connectPinned(session.port, session.certificateSha256);
     const deadline = setTimeout(() => {
         socket.destroy(new Error('The private HCM request did not finish. Check Activity before retrying.'));
-    }, RESPONSE_TIMEOUT_MS);
+    }, transfer ? 30 * 60 * 1000 : RESPONSE_TIMEOUT_MS);
     try {
         verifyCurrent();
         const method = body ? 'POST' : 'GET';
@@ -106,11 +133,33 @@ async function sessionRequest(session, route, payload, isCurrent) {
         if (body) {
             socket.write(body);
         }
-        return await readResponse(socket);
+        return await readResponse(socket, transfer ? { ...transfer, verify: verifyCurrent } : undefined);
     } finally {
         clearTimeout(deadline);
         socket.destroy();
     }
 }
 
-module.exports = { sessionRequest };
+async function receiveStoreDownload(session, store, relative, source, createOutput, isCurrent) {
+    const route = downloadRoute(store, relative);
+    if (!route || typeof source !== 'string' || !/^[a-f0-9]{64}$/.test(source) ||
+        typeof session.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(session.token)) {
+        throw new Error('Review a verified store file before saving a copy.');
+    }
+    let output;
+    try {
+        return await exchange(session, route, null, isCurrent, { source, open: (length) => {
+            output = createOutput(length);
+            return output;
+        }});
+    } catch (error) {
+        if (output && (await output.abort()).status === 'occupied') {
+            return { status: 409, payload: { status: 'occupied' } };
+        }
+        throw error;
+    } finally {
+        await output?.abort();
+    }
+}
+
+module.exports = { receiveStoreDownload, sessionRequest };

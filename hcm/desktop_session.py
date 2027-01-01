@@ -5,13 +5,13 @@ import json
 import os
 from pathlib import Path
 import signal
-import socket
 import ssl
 import stat
 import subprocess
 import sys
 from tempfile import TemporaryFile
 
+from hcm.confinement import private_pipe
 from hcm.server import LocalServer, platform, stop_with_window
 from hcm.workspace import private_directory
 
@@ -78,17 +78,6 @@ def serve_desktop(home, state, label, *, diagnostic=False):
             server.serve_forever()
     finally:
         os.close(guard)
-
-
-def private_pipe(fd):
-    mode = os.fstat(fd).st_mode
-    if stat.S_ISFIFO(mode):
-        return True
-    if stat.S_ISSOCK(mode):
-        # Node can give its child a Unix socket pair for stdio.
-        with socket.socket(fileno=os.dup(fd)) as stream:
-            return stream.family == socket.AF_UNIX
-    return False
 
 
 def main():

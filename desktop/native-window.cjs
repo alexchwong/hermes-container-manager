@@ -1,13 +1,18 @@
 'use strict';
 
-const { BrowserWindow, ipcMain, protocol, session } = require('electron');
-const { readFile } = require('node:fs/promises');
+const { BrowserWindow, dialog, ipcMain, protocol, session } = require('electron');
+const { lstat, readFile } = require('node:fs/promises');
 const path = require('node:path');
-const { sessionRequest } = require('./session-request.cjs');
+const { receiveStoreDownload, sessionRequest } = require('./session-request.cjs');
+const { downloadRoute, storeRoute } = require('./store-routes.cjs');
+const { linuxOutput } = require('./native-output.cjs');
 
 const ORIGIN = 'hcm://desktop';
 const CHANNEL = 'hcm:read-session';
 const CHANGE = 'hcm:reviewed-change';
+const STORE_READ = 'hcm:read-store';
+const STORE_CHANGE = 'hcm:change-store';
+const STORE_SAVE = 'hcm:save-store-file';
 const ASSETS = new Map([
     ['/', ['manager.html', 'text/html; charset=utf-8']],
     ['/manager.js', ['manager.js', 'text/javascript; charset=utf-8']],
@@ -40,7 +45,7 @@ protocol.registerSchemesAsPrivileged([{
     privileges: { standard: true, secure: true },
 }]);
 
-async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startTerminalRequest) {
+async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startTerminalRequest, startFileActivity) {
     const isolated = session.fromPartition('hcm-desktop');
     isolated.setPermissionCheckHandler(() => false);
     isolated.setPermissionRequestHandler((_contents, _permission, accept) => accept(false));
@@ -94,10 +99,12 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         }
     });
     function trustedFrame(event) {
+        if (window.isDestroyed()) return false;
         const frame = event.senderFrame;
         return event.sender === window.webContents && frame === window.webContents.mainFrame &&
             frame?.url === ORIGIN + '/';
     }
+    for (const channel of [CHANNEL, CHANGE, STORE_READ, STORE_CHANGE, STORE_SAVE]) ipcMain.removeHandler(channel);
     ipcMain.handle(CHANNEL, async (event, route) => {
         const frame = event.senderFrame;
         if (!trustedFrame(event) || !STATUS_ROUTES.has(route)) {
@@ -138,9 +145,82 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             complete?.();
         }
     });
+    ipcMain.handle(STORE_READ, async (event, action, store, relative) => {
+        const route = storeRoute(action, store, relative);
+        if (!route || !trustedFrame(event)) {
+            return { status: 403, payload: { error: 'Choose a valid file or folder in the current HCM store.' } };
+        }
+        const current = getSession();
+        const isCurrent = () => current && getSession() === current && !window.isDestroyed() && trustedFrame(event);
+        const unavailable = { status: 503, payload: { error: 'The private file service is unavailable. Refresh File System or check Managed Hermes.' } };
+        if (!isCurrent()) return unavailable;
+        try {
+            const result = await sessionRequest(current, route, undefined, isCurrent);
+            return isCurrent() ? result : unavailable;
+        } catch {
+            return unavailable;
+        }
+    });
+    ipcMain.handle(STORE_CHANGE, async (event, action, store, relative, body) => {
+        const route = storeRoute(action, store, relative, true);
+        if (!route || !trustedFrame(event) || !body || typeof body !== 'object' || Array.isArray(body)) {
+            return { status: 403, payload: { error: 'Choose a supported change in the current HCM store.', outcome: 'refused' } };
+        }
+        const current = getSession();
+        if (!current) return { status: 503, payload: { error: 'The private file service is unavailable.', outcome: 'refused' } };
+        const complete = startFileActivity?.();
+        if (startFileActivity && !complete) {
+            return { status: 409, payload: { error: 'Finish the pending HCM session change before changing files.', outcome: 'refused' } };
+        }
+        try {
+            return await sessionRequest(current, route, body,
+                () => getSession() === current && trustedFrame(event));
+        } catch {
+            return { status: 502, payload: { error: 'The file change could not be verified. Refresh the store before retrying.', uncertain: true } };
+        } finally {
+            complete?.();
+        }
+    });
+    ipcMain.handle(STORE_SAVE, async (event, store, relative, source) => {
+        if (!trustedFrame(event) || !downloadRoute(store, relative) || typeof source !== 'string' || !/^[a-f0-9]{64}$/.test(source)) {
+            return { status: 'refused', message: 'Refresh File System and select a verified file before saving.' };
+        }
+        if (process.platform !== 'linux') {
+            return { status: 'refused', message: 'The native Windows save helper is unavailable in this build.' };
+        }
+        const current = getSession();
+        const isCurrent = () => current && getSession() === current && trustedFrame(event);
+        if (!isCurrent()) return { status: 'refused', message: 'Reopen HCM and review the file before saving.' };
+        let complete;
+        try {
+            complete = startFileActivity?.();
+            if (startFileActivity && !complete) return { status: 'refused', message: 'Finish the pending HCM session change before saving.' };
+            const selected = await dialog.showSaveDialog(window, { defaultPath: relative.split('/').at(-1) });
+            if (selected.canceled) return { status: 'cancelled' };
+            if (!isCurrent() || !selected.filePath || !path.isAbsolute(selected.filePath)) {
+                return { status: 'refused', message: 'The session or destination changed. Review the file and choose a destination again.' };
+            }
+            const directory = await lstat(path.dirname(selected.filePath), { bigint: true });
+            if (!directory.isDirectory()) return { status: 'refused', message: 'Choose a normal local destination folder.' };
+            const parent = [String(directory.dev), String(directory.ino)];
+            const result = await receiveStoreDownload(current, store, relative, source,
+                (length) => linuxOutput(selected.filePath, parent, length), isCurrent);
+            if (result.status === 200 && result.payload.status === 'saved') {
+                return { status: 'saved', name: path.basename(selected.filePath) };
+            }
+            if (result.payload.status === 'occupied') return { status: 'refused', message: 'Choose a new name. The existing file was preserved.' };
+            if (result.payload.status === 'uncertain') return { status: 'uncertain', message: 'Inspect the selected folder before retrying the save.' };
+            return { status: 'refused', message: result.payload.error || 'Choose a supported destination and review the file again.' };
+        } catch (error) {
+            if (error.code === 'HCM_STORE_SOURCE_CHANGED') {
+                return { status: 'refused', message: 'The reviewed source changed. Refresh File System and select it again.' };
+            }
+            return { status: 'uncertain', message: 'The save could not be verified. Inspect the selected folder before retrying.' };
+        } finally {
+            complete?.();
+        }
+    });
     window.once('closed', () => {
-        ipcMain.removeHandler(CHANNEL);
-        ipcMain.removeHandler(CHANGE);
         isolated.protocol.unhandle('hcm');
         isolated.webRequest.onBeforeRequest(null);
     });

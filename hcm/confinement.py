@@ -1,7 +1,8 @@
-"""Shared filesystem checks for owner and protected records."""
+"""Shared checks for owner and protected resources."""
 import os
 from pathlib import Path
 import re
+import socket
 import stat
 
 
@@ -10,6 +11,17 @@ PROFILE_NAME = re.compile(r"[a-z][a-z0-9]+(?:-[a-z0-9]{2,})?")
 
 def valid_name(name):
     return isinstance(name, str) and len(name) <= 32 and PROFILE_NAME.fullmatch(name) is not None
+
+
+def private_pipe(descriptor):
+    mode = os.fstat(descriptor).st_mode
+    if stat.S_ISFIFO(mode):
+        return True
+    if stat.S_ISSOCK(mode):
+        # Node may give its child a Unix socket pair for stdio.
+        with socket.socket(fileno=os.dup(descriptor)) as stream:
+            return stream.family == socket.AF_UNIX
+    return False
 
 
 def mount_paths():
