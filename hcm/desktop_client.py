@@ -105,6 +105,14 @@ def verified_role_entry(entry, home, role):
     return content if len(actual) == 1 and actual[0] in candidates else b""
 
 
+def folder_advice(folder, label):
+    info = folder.lstat()
+    if (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and
+            info.st_mode & 0o022 and folder.resolve(strict=True) == folder):
+        return (f"Check ownership and sharing of {label}. If it is yours and should be private, "
+                f"run chmod go-w {label}, then quit and reopen HCM.")
+
+
 def register_entries(home, launcher, entries, *, tools=None):
     if any(char in str(launcher) for char in "\n\r\t"):
         return
@@ -118,7 +126,11 @@ def register_entries(home, launcher, entries, *, tools=None):
                 info = ancestor.lstat()
                 if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022 or
                         ancestor.resolve(strict=True) != ancestor):
-                    continue
+                    if ancestor == home / ".local/share/applications":
+                        advice = folder_advice(ancestor, "~/.local/share/applications")
+                        if advice:
+                            return advice
+                    return "Check the owner and permissions of the applications folder, then quit and reopen HCM."
             folder.mkdir(mode=0o755, parents=True, exist_ok=True)
             entry = folder / name
             content = menu_entry(launcher, role, tools=tools).encode("utf-8")
@@ -148,7 +160,7 @@ def register_desktop_entries():
 
 def register_managed_entries(home, tools):
     guard = (home / ".local/state/hcm-package" if "wsl2" in os.uname().release.lower() else Path("/var/lib/hcm-package"))
-    register_entries(home, guard / "hcm-desktop-role", ROLE_ENTRIES, tools=tools)
+    return register_entries(home, guard / "hcm-desktop-role", ROLE_ENTRIES, tools=tools)
 
 
 def remove_desktop_entries():

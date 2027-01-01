@@ -8,6 +8,8 @@ The short package guard checks run shared and exclusive opens, interrupted marke
 
 Run `PYTHONPATH=tests:. python3 -m unittest test_managed_tools` for retained inventory, desktop adoption and independent removal checks. The short offline job covers terminal cancellation via a pseudo-terminal, staged commands, private launch refusals and the isolated runner before import.
 
+Publication tests use masks 0002, 0022 and 0077, check folder guidance and retry, and interrupt independent removal before and during dispatch. Run `PYTHONPATH=tests:. python3 -m unittest test_wsl_package_transaction` for Windows-order nested deployment and repair. Both desktop-shell platforms repeat installed publication under 0002 in an isolated home. Both desktop-terminal jobs interrupt the waiting review twice before cancelling in xterm.
+
 Run `PYTHONPATH=tests:. python3 -m unittest test_desktop_session test_server` on Ubuntu for the private desktop backend and existing API regressions. The desktop cases use OpenSSL and Node to check the inherited readiness pipe, pinned TLS, request framing, browser refusal, session contention and refusal of a previous backend's token and approval over loopback. Run `node tests/desktop-readiness.cjs` for the main process's readiness frame validation.
 
 With the verified Electron version from `desktop/electron-release.json`, run `electron --ozone-platform=headless tests/desktop-window-smoke.cjs` on Linux. The smoke test opens the sandboxed manager and verifies that one scoped backend reply completes while the window is hidden.

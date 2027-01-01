@@ -188,7 +188,11 @@ Removing the HCM application leaves Managed Hermes and its data. To remove Manag
 ~/.local/bin/hermes-managed-remove
 ```
 
-Review the running roles and affected work, and confirm in the command. Authenticate in the xterm that opens. This removes managed runtimes, protected service and Desktop entries while keeping all five volumes, assignments, archives and backups. Local approval and dispatch are reset. If interrupted, run the same command again to inspect protected recovery and review the remaining keep-data work.
+Review the running roles and affected work, and confirm in the command. Use the xterm window to authenticate or cancel. Ctrl-C in the original terminal leaves it waiting for the result.
+
+Confirmation and authentication remove managed runtimes, protected service and Desktop entries while keeping all five volumes, assignments, archives and backups. Local approval and dispatch are reset. If interrupted, run the same command again to inspect protected recovery and review the remaining keep-data work.
+
+If System status flags a writable folder, check who owns it and whether other users need write access. Follow the displayed permission step only for your own unshared folder. Quit and reopen HCM to retry setup.
 
 If the command was never installed, download the matching Ubuntu DEB and verify its published checksum. As the same Ubuntu owner, extract it into an empty private directory and use the included executable. This works in the owning WSL2 distribution as well.
 

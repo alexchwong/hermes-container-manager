@@ -176,10 +176,12 @@ def stage_release(source, source_owner, home, owner, expected, destination, *, r
             with tempfile.TemporaryDirectory(prefix=".managed-tools-", dir=releases) as temporary:
                 stage = Path(temporary) / "payload"
                 stage.mkdir(mode=0o700)
+                (stage / "hcm").mkdir(mode=0o700)
+                (stage / "hcm/icons").mkdir(mode=0o700)
                 for name, digest in expected.items():
                     target = stage / name
-                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    with read_member(source, name, source_owner) as incoming, target.open("xb") as output:
+                    with read_member(source, name, source_owner) as incoming, open(
+                            target, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
                         shutil.copyfileobj(incoming, output, 65536)
                         output.flush()
                         os.fsync(output.fileno())
@@ -305,4 +307,10 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        if sys.argv[1:2] != ["remove"]:
+            raise
+        print("Run the command again to review recovery.", file=sys.stderr)
+        sys.exit(1)

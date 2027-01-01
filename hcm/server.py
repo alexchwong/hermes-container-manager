@@ -164,7 +164,7 @@ def lifecycle_command(server, state, code, terminal):
 
 def adopt_managed_tools(server, *, repair=False, maintenance=False):
     """Publish before changing owner launch entries. The native backend owns the session lock."""
-    from hcm.desktop_client import DesktopBusy, locked_packages, register_managed_entries
+    from hcm.desktop_client import DesktopBusy, folder_advice, locked_packages, register_managed_entries
 
     package = Path(__file__).resolve().parent.parent
     entry = package / "packaging/hcm-managed-tools"
@@ -178,7 +178,10 @@ def adopt_managed_tools(server, *, repair=False, maintenance=False):
     source = package / "packaging/hcm-managed-remove"
     contents = source.read_bytes()
 
+    menu_warning = None
+
     def activate(tools):
+        nonlocal menu_warning
         with backend["directory"](target.parent.parent, os.getuid()) as parent:
             try:
                 os.mkdir(target.parent.name, mode=0o755, dir_fd=parent)
@@ -197,9 +200,17 @@ def adopt_managed_tools(server, *, repair=False, maintenance=False):
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.fsync(directory)
-        register_managed_entries(home, tools)
+        menu_warning = register_managed_entries(home, tools)
 
     pointer = home / ".local/share/hermes-managed-tools/current"
+    for name in (".local", ".local/share", ".local/bin"):
+        try:
+            advice = folder_advice(home / name, "~/" + name)
+        except FileNotFoundError:
+            continue
+        if advice:
+            server.tools_status = advice
+            raise ToolsFolderError(advice)
     if not maintenance and not repair and os.path.lexists(pointer):
         active = backend["active_tree"](home, os.getuid())
         # Preserve a different, already adopted version until reviewed maintenance.
@@ -220,7 +231,11 @@ def adopt_managed_tools(server, *, repair=False, maintenance=False):
         # An open role uses these files. Intact tools need no publication now,
         # and the next start with both roles closed completes their entries.
         backend["verified_tree"](backend["active_tree"](home, os.getuid()), os.getuid())
-    server.tools_status = "ready"
+    server.tools_status = menu_warning or "ready"
+
+
+class ToolsFolderError(ValueError):
+    """Safe, folder-specific advice already published in System status."""
 
 
 def sudo_terminal(*, fixed=False):
@@ -727,7 +742,8 @@ class LocalServer(ThreadingHTTPServer):
                 if inventory.managed_installation() == "Installed":
                     self.tools_status = "checking"
                     adopt_managed_tools(self)
-                    self.tools_status = "ready"
+            except ToolsFolderError:
+                pass
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                 self.tools_status = "unavailable"
 
@@ -1431,7 +1447,10 @@ class Handler(BaseHTTPRequestHandler):
                 "x11IsolationRequired": desktop_display == "x11-needs-xephyr",
                 "managedServiceInstalled": managed_installation == "Installed",
                 "managedInstallation": managed_installation,
-                "toolsStatus": self.server.tools_status,
+                "toolsStatus": ("Close both Desktop windows, then quit and reopen HCM to finish first setup."
+                                if self.server.tools_status == "unavailable" and not os.path.lexists(
+                                    self.server.workspace.home / ".local/share/hermes-managed-tools/current")
+                                else self.server.tools_status),
                 "setupMode": mode,
                 "setupEvidence": evidence,
                 "verifyPurgeOnInstall": verify_on_install,
@@ -1873,6 +1892,8 @@ class Handler(BaseHTTPRequestHandler):
                             else:
                                 checks = runpy.run_path(str(directory / "hcm-managed-tools"))
                                 checks["verified_tree"](checks["active_tree"](self.server.workspace.home, os.getuid()), os.getuid())
+                        except ToolsFolderError:
+                            raise
                         except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
                             self.server.tools_status = "unavailable"
                             raise ValueError("Close both Desktop windows, retry, or review managed tools repair in System status.") from None

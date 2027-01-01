@@ -4,7 +4,8 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import runpy
 import selectors
 import shutil
 import subprocess
@@ -52,14 +53,17 @@ exec(%r, scope)
         self.intended, self.archive = self.package()
 
     @staticmethod
-    def package(build="first"):
+    def package(build="first", backend=None):
         files = {"packaging/managed-tools-sha256.json": b"fixture", "VERSION": b"1.2.3\n",
                  "hcm/desktop_session.py": f"# {build} native fixture\n".encode()}
         for name in ("hcm-package-guard", "hcm-desktop-role", "hcm-managed-tools"):
             files[f"packaging/{name}"] = b"# guarded fixture\n"
+        if backend:
+            files = {path.relative_to(backend).as_posix(): path.read_bytes()
+                     for path in sorted(backend.rglob("*"), key=PureWindowsPath) if path.is_file()}
         manifest = json.dumps({name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}).encode()
         files["backend-files.json"] = manifest
-        intended = {"version": "1.2.3", "manifest": hashlib.sha256(manifest).hexdigest()}
+        intended = {"version": files["VERSION"].decode().strip(), "manifest": hashlib.sha256(manifest).hexdigest()}
         with io.BytesIO() as buffer:
             with tarfile.open(fileobj=buffer, mode="w") as archive:
                 for name, raw in files.items():
@@ -69,12 +73,12 @@ exec(%r, scope)
                     archive.addfile(entry, io.BytesIO(raw))
             return intended, buffer.getvalue()
 
-    def transaction(self, operation, serial, *, interrupt=False, previous=None, bad_archive=False, busy=False):
+    def transaction(self, operation, serial, *, interrupt=False, previous=None, bad_archive=False, busy=False, umask=-1):
         archive = self.archive if operation != "remove" else b""
         if bad_archive:
             # Checksummed archive missing entries after the first valid member.
             archive = archive[:1024] + bytes(1024)
-        with subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        with subprocess.Popen(self.argv, umask=umask, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
             def frame(value, extra=b""):
                 child.stdin.write(json.dumps(value).encode() + b"\n" + extra)
                 child.stdin.flush()
@@ -202,6 +206,15 @@ Module._load = function (name, ...rest) {
         messages = b"".join(json.dumps(value).encode() + b"\n" for value in (command, *phases))
         result = subprocess.run(self.argv, input=self.bootstrap + messages, capture_output=True, timeout=10)
         return [json.loads(line)["status"] for line in result.stdout.splitlines()]
+
+    def test_windows_order_nested_backend_with_group_write_umask(self):
+        stage = self.home / "stage"
+        runpy.run_path(str(ROOT / "tools/build-deb.py"))["stage_backend"](stage)
+        self.intended, self.archive = self.package(backend=stage / "backend")
+        self.transaction("install", "a"*32, umask=0o002)
+        self.transaction("repair", "b"*32, previous=self.intended, umask=0o002)
+        for member in self.backend.rglob("*"):
+            self.assertFalse(member.stat().st_mode & 0o022)
 
     def test_applied_first_install_requires_verified_pair_before_finalization_and_switch(self):
         serial = "1"*32

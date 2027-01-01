@@ -140,7 +140,7 @@ def receive_backend(destination, size, checksum, receipt):
             if (path.is_absolute() or ".." in path.parts or not entry.isfile() or entry.mode not in (0o644, 0o755)):
                 raise GuardRefused(REPAIR)
             target = destination / path
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            create_parents(destination, target.parent)
             with bundle.extractfile(entry) as source, target.open("xb") as output:
                 shutil.copyfileobj(source, output)
                 output.flush()

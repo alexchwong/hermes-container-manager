@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import stat
 import subprocess
 
@@ -94,17 +95,32 @@ def execute(state, tools, bootstrap, plan, *, legacy_extraction):
     if not os.environ.get("DISPLAY") or ("wsl2" in os.uname().release.lower() and not Path("/mnt/wslg").is_dir()):
         raise ValueError("Restore the graphical Ubuntu display or WSLg and review removal again.")
     terminal = sudo_terminal(fixed=True)
+
+    def waiting(signum, frame):
+        # The caller's terminal cannot establish whether a claim has run.
+        try:
+            os.write(2, b"\nWaiting for xterm. Use xterm to cancel.\n")
+        except OSError:
+            pass
+
     privilege.write_record(path, {"status": "pending", "plan": plan}, durable=True)
-    subprocess.run([terminal, "-T", "Hermes Container Manager", "-e", "/usr/bin/python3", "-I", "-c",
-                    RUNNER, str(bootstrap), str(tools), str(state), code,
-                    "1" if legacy_extraction else "0"], check=False)
-    result, _ = read_private_record(path, 512 * 1024)
-    if result.get("status") == "pending":
-        raise ValueError("The terminal closed before the result could be verified. Run the command again to review recovery.")
-    return result
+    previous = signal.signal(signal.SIGINT, waiting)
+    try:
+        subprocess.run([terminal, "-T", "Hermes Container Manager", "-e", "/usr/bin/python3", "-I", "-c",
+                        RUNNER, str(bootstrap), str(tools), str(state), code,
+                        "1" if legacy_extraction else "0"], check=False, start_new_session=True)
+        result, _ = read_private_record(path, 512 * 1024)
+        if result.get("status") == "pending":
+            raise ValueError
+        return result
+    except (KeyboardInterrupt, OSError, ValueError):
+        raise ValueError("The result could not be verified. Run the command again to review recovery.") from None
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def remove(state, tools, bootstrap, *, legacy_extraction=False):
+    removing = False
     try:
         with locked_packages(state):
             pass
@@ -150,9 +166,16 @@ def remove(state, tools, bootstrap, *, legacy_extraction=False):
             return 0
         if reviewed is not None and service_review(state)[0] != reviewed:
             raise ValueError("The installation or active work changed. Run the command again to review it.")
+        removing = True
         result = execute(state, tools, bootstrap, plan, legacy_extraction=legacy_extraction)
         print(result.get("message", "Check the protected removal result before retrying."))
         return 0 if result["status"] == "verified" else 1
+    except KeyboardInterrupt:
+        if removing:
+            print("Run the command again to review recovery.")
+            return 1
+        print("Cancelled.")
+        return 0
     except (OSError, ValueError) as error:
         print(str(error) if isinstance(error, ValueError) else "Check the owning Ubuntu session and the matching release, then retry.")
         return 1

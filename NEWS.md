@@ -1,5 +1,8 @@
 # Development
 
+- Managed tools install privately even when your session normally allows group writes.
+- During removal, cancel in xterm. The original terminal waits for the result.
+
 - Interrupted removal reviews cancel cleanly. Invalid managed tools now show repair guidance.
 
 - If a ZIP save loses confirmation, check the destination and rescan before quitting. An older cleanup request now leaves your latest package review open.

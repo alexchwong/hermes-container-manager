@@ -25,6 +25,32 @@ state="$home/.local/state/hermes-config-manager"
 runuser -u "$owner" -- mkdir -m 700 -p "$state"
 SUDO_UID=$(id -u "$owner") /usr/bin/python3 -I -B "$backend/hcm/managed_service.py" install "$state"
 systemctl is-active --quiet hermes-config-manager.service
+# Exercise the installed payload in a separate home before the real account's first launch.
+runuser -u "$owner" -- /usr/bin/python3 -I -B - "$backend" <<'PY'
+import os, sys, tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, sys.argv[1])
+from hcm.server import adopt_managed_tools
+
+os.environ.pop("XDG_DATA_HOME", None)
+version = (Path(sys.argv[1]) / "VERSION").read_text().strip()
+with tempfile.TemporaryDirectory(dir=Path.home()) as folder:
+    home = Path(folder)
+    state = home / "state"
+    state.mkdir(mode=0o700)
+    app = SimpleNamespace(workspace=SimpleNamespace(home=home, state=state), desktop_tls=True,
+                          app_version=version, platform=os.uname().release)
+    inherited = os.umask(0o002)
+    print(f"Installed publication umask {inherited:04o} inherited, exercising 0002")
+    for repair in (False, False, True):
+        adopt_managed_tools(app, repair=repair)
+        assert app.tools_status == "ready"
+        assert os.access(home / ".local/bin/hermes-managed-remove", os.X_OK)
+        for role in ("local", "cloud"):
+            assert (home / f".local/share/applications/hcm-hermes-{role}.desktop").is_file()
+PY
 runuser -u "$owner" -- /usr/bin/python3 -I -B - "$backend" "$state" "$mode" <<'PY'
 import json
 from pathlib import Path

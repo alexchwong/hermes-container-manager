@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import selectors
+import signal
 import ssl
 import subprocess
+import tempfile
 import time
 
 
@@ -42,6 +44,48 @@ class NativeSession:
 
 def xdotool(*args, input=None):
     return subprocess.run(["xdotool", *args], input=input, capture_output=True, text=True, timeout=10)
+
+
+def interrupt_inspection(backend, observe):
+    # Exercise only the independent read-only review. Cancel in the real sudo prompt.
+    script = """
+import os, runpy, secrets, sys
+from contextlib import nullcontext
+from pathlib import Path
+backend, state = map(Path, sys.argv[1:])
+tools = backend / "managed-tools"
+bootstrap = backend / "packaging/hcm-managed-tools"
+checks = runpy.run_path(str(bootstrap))
+tools = checks["publish"](tools, state, os.getuid(), nullcontext, lambda _: None)
+sys.path.insert(0, str(tools))
+from hcm import managed_tools_cli as cli
+plan = cli.privilege.managed_plan(state, secrets.token_hex(16), "inspect-recovery")
+result = cli.execute(state, tools, bootstrap, plan, legacy_extraction=False)
+assert result["status"] in ("interrupted", "failed", "refused", "cancelled") and result["message"] and not result["completed"]
+"""
+    with tempfile.TemporaryDirectory(dir=Path.home()) as directory:
+        state = Path(directory)
+        with subprocess.Popen(["/usr/bin/python3", "-I", "-B", "-c", script, str(backend), directory],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as parent:
+            try:
+                window = wait_for("Independent inspection xterm", 25, observe)
+                wait_for("Independent inspection claim", 15, lambda: next(state.glob("claim-*"), None))
+                time.sleep(2)
+                for _ in range(2):
+                    parent.send_signal(signal.SIGINT)
+                    time.sleep(0.3)
+                    assert parent.poll() is None and observe() == window
+                assert xdotool("windowfocus", window).returncode == 0
+                assert xdotool("key", "ctrl+c").returncode == 0
+                wait_for("Independent cancellation", 25, parent.poll)
+                output, error = parent.communicate()
+                assert parent.returncode == 0 and error.count(b"Waiting for xterm") == 2
+                assert b"Traceback" not in output + error and directory.encode() not in output + error
+                assert len(list(state.glob("claim-*"))) == 1
+                assert subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0
+            finally:
+                if parent.poll() is None:
+                    parent.terminate()
 
 
 def main():
@@ -137,6 +181,7 @@ def main():
             process.stdin.close()
             process.wait(timeout=20)
 
+    interrupt_inspection(backend, observe)
     from terminal_matrix import exercise
     exercise(backend, password, wait_for, xdotool)
 

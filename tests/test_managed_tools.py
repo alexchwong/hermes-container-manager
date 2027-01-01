@@ -306,7 +306,8 @@ class ManagedToolsTest(unittest.TestCase):
         refuse(run(wrapper))
         module.write_bytes(original + b"print('Rejected module loaded')\n")
 
-        def terminal(arguments, *, check):
+        def terminal(arguments, *, check, start_new_session):
+            self.assertTrue(start_new_session)
             self.assertFalse(check)
             refuse(self.run_command("Launched terminal runner", [sys.executable, *arguments[5:]]))
 
@@ -440,6 +441,104 @@ class ManagedToolsTest(unittest.TestCase):
                     else:
                         with self.assertRaises(ValueError):
                             compare(archive, expected)
+
+    def test_private_adoption_and_folder_guidance(self):
+        backend = self.staged_backend()
+        version = (backend / "VERSION").read_text().strip()
+        app = SimpleNamespace(desktop_tls=True, app_version=version, platform="Native Ubuntu",
+                              lock=nullcontext(), native_stopping=False, vendor_job=None, popup=None)
+        with (patch.object(server, "__file__", str(backend / "hcm/server.py")),
+              patch.dict(os.environ, XDG_DATA_HOME=""),
+              patch.object(server.inventory, "managed_installation", return_value="Installed"),
+              patch.object(managed_tools_cli, "verify_installed_service")):
+            for mask, folder in ((0o002, ""), (0o022, ""), (0o077, ""), (0o002, "bin"),
+                                 (0o002, "share"), (0o002, "share/applications")):
+                home = self.root / f"account-{mask}-{folder.replace('/', '-')}"
+                home.mkdir(mode=0o700)
+                app.workspace = SimpleNamespace(home=home, state=self.state)
+                entries = home / ".local/share/applications"
+                command = home / ".local/bin/hermes-managed-remove"
+                if folder:
+                    unsafe = home / ".local" / folder
+                    unsafe.mkdir(parents=True)
+                    unsafe.chmod(0o775)
+                    server.LocalServer.initial_adoption(app)
+                    self.assertIn("chmod go-w ~/.local/" + folder, app.tools_status)
+                    self.assertNotIn(str(home), app.tools_status)
+                    self.assertEqual(unsafe.stat().st_mode & 0o777, 0o775)
+                    self.assertFalse(list(entries.glob("*.desktop")))
+                    unsafe.chmod(0o755)
+                previous = os.umask(mask)
+                try:
+                    for repair in (False, False, True):
+                        server.adopt_managed_tools(app, repair=repair)
+                        self.assertEqual(app.tools_status, "ready")
+                        self.assertTrue(os.access(command, os.X_OK))
+                        self.assertEqual(len(list(entries.glob("*.desktop"))), 2)
+                        release = home / ".local/share/hermes-managed-tools/releases" / version
+                        for member in release.rglob("*"):
+                            self.assertEqual(member.stat().st_mode & 0o077, 0)
+                finally:
+                    os.umask(previous)
+
+    def test_interrupt_before_dispatch_and_between_steps(self):
+        review = ({"reference": "a" * 64, "running": []}, None)
+        for phase in ("status", "recheck", "between"):
+            calls = {"status": [KeyboardInterrupt], "recheck": [review, KeyboardInterrupt],
+                     "between": [FileNotFoundError]}[phase]
+            plans = ["inspect", KeyboardInterrupt] if phase == "between" else ["remove"]
+            inspection = {"status": "verified", "recovery": {"state": "removing", "mode": "keep"}}
+            with (patch.object(managed_tools_cli, "service_review", side_effect=calls),
+                  patch.object(managed_tools_cli, "confirmed", return_value=True),
+                  patch.object(managed_tools_cli.privilege, "managed_plan", side_effect=plans),
+                  patch.object(managed_tools_cli, "execute", return_value=inspection) as dispatch,
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(managed_tools_cli.remove(self.state, self.source, self.root), 0)
+                self.assertEqual(output.getvalue(), "Cancelled.\n")
+                self.assertEqual(dispatch.call_count, int(phase == "between"))
+
+    def test_parent_interrupt_waits_for_one_terminal_and_keeps_evidence(self):
+        terminal = self.root / "terminal"
+        terminal.write_text("""#!/usr/bin/python3
+import json, os, signal, sys, time
+from pathlib import Path
+state, code = Path(sys.argv[-3]), sys.argv[-2]
+record = state / f"privilege-{code}.json"
+(state / "started").touch(exist_ok=False)
+os.kill(os.getppid(), signal.SIGINT)
+time.sleep(0.1)
+(state / f"claim-{code}").touch()
+os.kill(os.getppid(), signal.SIGINT)
+if json.loads(record.read_text())["plan"]["complete"]:
+    record.write_text(json.dumps({"status": "verified"}))
+""")
+        terminal.chmod(0o700)
+        script = """import sys, os
+from pathlib import Path
+from hcm import managed_tools_cli as cli
+cli.sudo_terminal = lambda **kwargs: sys.argv[1]
+os.environ['DISPLAY'] = ':fixture'
+try:
+    result = cli.execute(Path(sys.argv[2]), '', '', {'complete': sys.argv[3] == 'yes'}, legacy_extraction=False)
+except ValueError as error:
+    print(error)
+    sys.exit(1)
+print(result['status'])
+"""
+        for complete in ("yes", "no"):
+            state = self.state / complete
+            state.mkdir(mode=0o700)
+            result = self.run_command("Interrupt during removal", [sys.executable, "-c", script,
+                                                                    str(terminal), str(state), complete])
+            self.assertEqual(result.returncode, int(complete == "no"))
+            self.assertIn("verified" if complete == "yes" else "review recovery", result.stdout)
+            self.assertEqual(result.stderr.count("Waiting for xterm"), 2)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertNotIn(str(state), result.stderr)
+            self.assertEqual(len(list(state.glob("claim-*"))), 1)
+            if complete == "no":
+                record, = state.glob("privilege-*")
+                self.assertEqual(json.loads(record.read_text()), {"status": "pending", "plan": {"complete": False}})
 
     def test_open_role_keeps_intact_tools_ready(self):
         stage = runpy.run_path(str(ROOT / "tools/build-deb.py"))["stage_backend"]
