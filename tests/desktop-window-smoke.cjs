@@ -1,14 +1,12 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
-const { once } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { app } = require('electron');
 const { createDesktopWindow } = require('../desktop/native-window.cjs');
-const { readSessionReadiness } = require('../desktop/session-readiness.cjs');
+const { startBackend } = require('../desktop/backend-process.cjs');
 const release = require('../desktop/electron-release.json');
 
 app.enableSandbox();
@@ -21,24 +19,18 @@ async function smoke() {
     const root = path.resolve(__dirname, '..');
     const state = path.join(home, 'state');
     fs.mkdirSync(state, { mode: 0o700 });
-    const child = spawn('python3', ['-c',
+    const backend = await startBackend('python3', ['-c',
         'from pathlib import Path; from sys import argv; ' +
         'from hcm.desktop_session import serve_desktop; ' +
         'serve_desktop(Path(argv[1]), Path(argv[2]), "Native Ubuntu")',
         home, state], {
-        cwd: root,
-        stdio: ['pipe', 'pipe', 'ignore'],
+        cwd: root, distribution: null, direct: true, invalidate: () => {},
         env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, 'config'),
             XDG_DATA_HOME: path.join(home, 'data'), XDG_STATE_HOME: state },
     });
-    const exited = once(child, 'exit');
-    let ready;
     let window;
     try {
-        ready = await readSessionReadiness(child.stdout, {
-            distribution: null, pid: child.pid, invalidate: () => { ready = undefined; },
-        });
-        window = await createDesktopWindow(path.join(root, 'hcm'), () => ready);
+        window = await createDesktopWindow(path.join(root, 'hcm'), backend.current);
         const reported = await window.webContents.executeJavaScript(`(async () => ({
             isolated: typeof process === 'undefined' && typeof require === 'undefined',
             loaded: Boolean(document.querySelector('#hcm-studio')),
@@ -48,14 +40,17 @@ async function smoke() {
         assert.deepEqual(reported, { isolated: true, loaded: true, accepted: 200, refused: 403 });
     } finally {
         window?.destroy();
-        child.stdin.end();
         const started = Date.now();
-        const timeout = setTimeout(() => {
-            console.error('Electron smoke backend shutdown timed out after %dms (limit 5000ms)', Date.now() - started);
-            child.kill('SIGKILL');
-        }, 5000);
+        let timeout;
         try {
-            const [code] = await exited;
+            const code = await Promise.race([
+                backend.closeInput(),
+                new Promise((_resolve, reject) => {
+                    timeout = setTimeout(() => reject(new Error(
+                        'Electron smoke backend shutdown timed out after ' + (Date.now() - started) + 'ms (limit 5000ms)',
+                    )), 5000);
+                }),
+            ]);
             assert.equal(code, 0);
         } finally {
             clearTimeout(timeout);

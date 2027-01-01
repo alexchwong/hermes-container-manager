@@ -44,6 +44,8 @@ jobs:
         if: ${{ !cancelled() }}
       - run: node tests/desktop-readiness.cjs
         if: ${{ !cancelled() }}
+      - run: node tests/wsl-registration.cjs
+        if: ${{ !cancelled() }}
       - name: Shell syntax
         if: ${{ !cancelled() }}
         run: |
@@ -102,6 +104,9 @@ jobs:
         if: ${{ !cancelled() }}
         shell: powershell
         run: python tests/windows_model_route.py
+      - name: Native WSL registration discovery
+        if: ${{ !cancelled() }}
+        run: node tests/wsl-registration.cjs
 
 
   # Only the prior SHA can be displaced, including by a short-only push.
