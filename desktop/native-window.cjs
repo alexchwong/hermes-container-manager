@@ -73,6 +73,11 @@ async function createDesktopWindow(assetsRoot, getSession) {
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event) => event.preventDefault());
     window.webContents.on('will-attach-webview', (event) => event.preventDefault());
+    window.webContents.on('before-input-event', (event, input) => {
+        if (input.key === 'F5' || ((input.control || input.meta) && input.key.toLowerCase() === 'r')) {
+            event.preventDefault();
+        }
+    });
     ipcMain.handle(CHANNEL, async (event, route) => {
         const frame = event.senderFrame;
         if (event.sender !== window.webContents || frame !== window.webContents.mainFrame ||

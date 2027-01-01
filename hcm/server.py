@@ -1,6 +1,6 @@
 """Local browser entry point and confirmed workspace operations."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
 import hmac
 import json
@@ -556,6 +556,10 @@ class LocalServer(ThreadingHTTPServer):
         self.vendor_job = None
         self.desktop = desktop
         self.desktop_tls = desktop_tls
+        self.native_admission = threading.Lock()
+        self.native_connections = 0
+        self.native_stopping = False
+        self.native_exit_locks = ExitStack()
         self.desktop_processes = {}
         self.file_client = managed_files.FileClient(state)
         self.restart_required = False
@@ -586,7 +590,15 @@ class LocalServer(ThreadingHTTPServer):
         self.authority = f"127.0.0.1:{self.server_port}"
 
     def process_request_thread(self, request, address):
-        if self.desktop_tls is not None:
+        if self.desktop_tls is None:
+            super().process_request_thread(request, address)
+            return
+        with self.native_admission:
+            if self.native_stopping:
+                request.close()
+                return
+            self.native_connections += 1
+        try:
             # A peer that never completes TLS must not block the accept loop.
             request.settimeout(10)
             try:
@@ -594,7 +606,32 @@ class LocalServer(ThreadingHTTPServer):
             except OSError:
                 request.close()
                 return
-        super().process_request_thread(request, address)
+            super().process_request_thread(request, address)
+        finally:
+            with self.native_admission:
+                self.native_connections -= 1
+
+    def prepare_native_quit(self):
+        """Called by the authenticated host while holding the mutation lock."""
+        from hcm.desktop_client import locked_packages
+        state = self.workspace.state
+        with self.native_admission:
+            if self.native_connections != 1 or self.native_stopping:
+                raise ValueError("Another HCM request is active. Wait for it to finish before quitting.")
+            for role, process in self.desktop_processes.items():
+                if process.poll() is None:
+                    raise ValueError(f"Close {role.title()} Hermes Desktop before quitting HCM.")
+            current = self.workflow
+            if isinstance(current, Path):
+                try:
+                    current = json.loads(current.read_text())
+                except (OSError, ValueError):
+                    current = None
+            if (self.plans or pending_operations(state) or
+                    not isinstance(current, dict) or current.get("status") in {"pending", "interrupted", "uncertain"}):
+                raise ValueError("A review or unverified operation is still open. Check Activity and resolve it before quitting.")
+            self.native_exit_locks.enter_context(locked_packages(state))
+            self.native_stopping = True
 
     def open_recovery_details(self, record, code=None):
         if self.recovery_details:
@@ -637,8 +674,11 @@ class LocalServer(ThreadingHTTPServer):
         return recovery
 
     def server_close(self):
-        self.open_recovery_details(None)
-        super().server_close()
+        try:
+            self.open_recovery_details(None)
+            super().server_close()
+        finally:
+            self.native_exit_locks.close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1081,7 +1121,15 @@ class Handler(BaseHTTPRequestHandler):
             request = json.loads(body)
             if not isinstance(request, dict):
                 raise ValueError("Expected a JSON object. Reload HCM and submit the form again.")
-            if self.path == "/api/workflow/plan":
+            if self.path == "/api/native/quit" and self.server.desktop_tls is not None:
+                if request:
+                    raise ValueError("Quit does not accept operation parameters.")
+                self.server.prepare_native_quit()
+                try:
+                    self.reply(200, {"status": "stopping"})
+                finally:
+                    self.server.shutdown()
+            elif self.path == "/api/workflow/plan":
                 if set(request) != {"operation"} or request["operation"] not in ("setup", "upgrade"):
                     raise ValueError("Choose setup or upgrade.")
                 self.server.workflow = review_workflow(self.server, request["operation"])
@@ -1812,13 +1860,26 @@ def open_browser(url, label):
 
 
 def stop_with_window(server):
-    """End the session with the Windows console that owns this process's standard input."""
+    """On parent EOF, stop admission and let already-started native work settle."""
     def wait():
         try:
             while os.read(0, 4096):
                 pass
         except OSError:
             pass
+        if server.desktop_tls is not None:
+            with server.native_admission:
+                server.native_stopping = True
+            while True:
+                with server.native_admission:
+                    active = server.native_connections
+                with server.lock:
+                    worker = server.vendor_job
+                    popup = server.popup
+                    busy = (worker and worker[0].is_alive()) or (popup and popup[0].poll() is None)
+                if not active and not busy:
+                    break
+                time.sleep(0.1)
         server.shutdown()
 
     threading.Thread(target=wait, daemon=True).start()

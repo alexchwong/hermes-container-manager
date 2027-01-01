@@ -1,0 +1,103 @@
+# Short fixed-entry check for the disposable WSL runner.
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$root = Join-Path $env:LOCALAPPDATA 'Programs\Hermes Container Manager'
+$state = Join-Path $env:LOCALAPPDATA 'hermes-container-manager'
+$guard = Join-Path $state 'package-state'
+if (Test-Path $root) { throw 'The native smoke requires an empty application location.' }
+if (Test-Path $state) { throw 'The native smoke requires a fresh Windows user profile.' }
+
+$release = Get-Content desktop/electron-release.json -Raw | ConvertFrom-Json -AsHashtable
+$asset = "electron-v$($release.version)-win32-x64.zip"
+$zip = Join-Path $env:RUNNER_TEMP $asset
+$url = ($release.source -replace '/[^/]+$','') + '/' + $asset
+Invoke-WebRequest -Uri $url -OutFile $zip -TimeoutSec 90
+if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $release.sha256[$asset]) {
+    throw 'The Electron distribution digest does not match the pinned value.'
+}
+New-Item -ItemType Directory -Path $root,$guard | Out-Null
+tar.exe -xf $zip -C $root
+Copy-Item desktop,hcm -Destination $root -Recurse
+Copy-Item VERSION -Destination $root
+$lock = Join-Path $guard 'package.lock'
+[IO.File]::WriteAllBytes($lock, [byte[]]@())
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    foreach ($path in $guard,$lock) {
+        $acl = Get-Acl -LiteralPath $path
+        $acl.SetOwner($identity.User)
+        Set-Acl -LiteralPath $path -AclObject $acl
+    }
+} finally { $identity.Dispose() }
+$launcher = Join-Path $root 'hcm-desktop.exe'
+# Windows PowerShell 5 supports compiling the windowed entry executable.
+& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command '
+    $ErrorActionPreference = "Stop"
+    Add-Type -Path @("packaging/WindowsPackageGuard.cs","packaging/WindowsDesktopEntry.cs") -OutputAssembly (Join-Path $env:LOCALAPPDATA "Programs\Hermes Container Manager\hcm-desktop.exe") -OutputType WindowsApplication
+'
+
+$distro = 'Ubuntu-24.04'
+$archive = Join-Path $env:RUNNER_TEMP 'hcm-desktop-backend.tar'
+git archive -o $archive HEAD hcm VERSION hermes-config-manager-windows.ps1 packaging/hcm-package-guard
+$linuxArchive = (wsl.exe -d $distro -u root --exec wslpath -a $archive).Trim()
+$prepare = @'
+set -eu
+/usr/sbin/useradd -m -s /bin/bash hcm-launch
+home=/home/hcm-launch
+backend=$home/.local/share/hermes-container-manager/backend
+guard=$home/.local/state/hcm-package
+install -d "$backend"
+tar -xf "$1" -C "$backend"
+install -d "$home/.local/state"
+chown -R hcm-launch:hcm-launch "$home/.local"
+/usr/sbin/runuser -u hcm-launch -- python3 "$backend/packaging/hcm-package-guard" --private --provision
+install -m 700 -o hcm-launch -g hcm-launch "$backend/packaging/hcm-package-guard" "$guard/hcm-package-guard"
+printf "\n[user]\ndefault=hcm-launch\n" >> /etc/wsl.conf
+'@
+wsl.exe -d $distro -u root --exec bash -ec ($prepare.Replace("`r", '')) bash $linuxArchive
+wsl.exe --terminate $distro
+Start-Sleep -Seconds 3
+$user = (wsl.exe -d $distro --exec id -un).Trim()
+if ($user -cne 'hcm-launch') { throw 'WSL did not start as the fixture owner.' }
+
+$registrations = @(Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss |
+    Where-Object { (Get-ItemProperty -LiteralPath $_.PSPath).DistributionName -ceq $distro })
+if ($registrations.Count -ne 1) { throw 'Expected exactly one Ubuntu fixture registration.' }
+$id = ([guid]$registrations[0].PSChildName).ToString('D')
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class HcmWindowProbe {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(IntPtr handle, out Rect rect);
+    public static bool IsManager(IntPtr handle) {
+        Rect r;
+        return handle != IntPtr.Zero && GetClientRect(handle, out r)
+            && r.Right - r.Left >= 1000 && r.Bottom - r.Top >= 650;
+    }
+}
+'@
+$start = Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$id" -PassThru
+$watch = [Diagnostics.Stopwatch]::StartNew()
+$window = $null
+try {
+    while ($watch.Elapsed.TotalSeconds -lt 30 -and !$start.HasExited) {
+        $window = Get-Process -Name electron -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq (Join-Path $root 'electron.exe') -and
+                           $_.MainWindowTitle -ceq 'Hermes Container Manager' -and
+                           [HcmWindowProbe]::IsManager($_.MainWindowHandle) } |
+            Select-Object -First 1
+        if ($window) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if (!$window) {
+        throw "Native paired launcher did not display HCM (limit 30s, elapsed $($watch.Elapsed.TotalSeconds)s)."
+    }
+    wsl.exe -d $distro --exec sh -ec 'p="$HOME/.local/state/hermes-config-manager/session.lock"; test -f "$p"; if flock -n "$p" true; then exit 1; else test "$?" = 1; fi'
+    Write-Output 'PASS: guarded Windows launcher displayed HCM with the ordinary WSL backend holding the session lock'
+} finally {
+    if ($window -and !$window.HasExited) { Stop-Process -Id $window.Id -ErrorAction SilentlyContinue }
+    if (!$start.HasExited) { Stop-Process -Id $start.Id -ErrorAction SilentlyContinue }
+}

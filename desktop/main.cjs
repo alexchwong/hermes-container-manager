@@ -8,6 +8,7 @@ const { randomUUID } = require('node:crypto');
 const { promisify } = require('node:util');
 const { startBackend } = require('./backend-process.cjs');
 const { createDesktopWindow } = require('./native-window.cjs');
+const { sessionRequest } = require('./session-request.cjs');
 const { discoverRegistrations, eligibleRegistration, findRegistration, shortcutRegistration } = require('./wsl-registration.cjs');
 
 const execFileAsync = promisify(execFile);
@@ -41,7 +42,7 @@ async function privateJson(filename) {
     }
 }
 
-async function chooseWindowsDistribution() {
+async function chooseWindowsDistribution({ choose = false, args = [] } = {}) {
     if (!process.env.SystemRoot || !process.env.LOCALAPPDATA) {
         throw new Error('Windows did not provide the current account paths. Reopen HCM under your ordinary Windows account.');
     }
@@ -64,8 +65,8 @@ async function chooseWindowsDistribution() {
 
     const selectionFile = path.join(app.getPath('userData'), 'wsl-selection.json');
     const remembered = await privateJson(selectionFile);
-    let chosen = shortcutRegistration(process.argv.slice(app.isPackaged ? 1 : 2), registrations);
-    if (!chosen && remembered?.sid === sid) {
+    let chosen = shortcutRegistration(args, registrations);
+    if (!choose && !chosen && remembered?.sid === sid) {
         try {
             const prior = findRegistration(registrations, remembered.name, remembered.id);
             if (candidates.includes(prior)) chosen = prior;
@@ -73,7 +74,7 @@ async function chooseWindowsDistribution() {
             // An identity change requires an explicit replacement choice.
         }
     }
-    if (!chosen && !remembered) {
+    if (!choose && !chosen && !remembered) {
         const legacy = [];
         for (const candidate of candidates) {
             const record = await privateJson(path.join(process.env.LOCALAPPDATA, 'hermes-config-manager', 'wsl-' + candidate.name + '.json'));
@@ -112,6 +113,7 @@ function startup() {
     let window;
     let backend;
     let ending = false;
+    let quitPending = false;
     if (!app.requestSingleInstanceLock()) {
         app.exit(0);
         return;
@@ -119,34 +121,90 @@ function startup() {
 
     function reveal() {
         if (window) {
+            if (window.webContents.isCrashed()) window.webContents.reload();
             if (window.isMinimized()) window.restore();
             window.show();
             window.focus();
         }
     }
 
-    app.on('second-instance', reveal);
+    async function stopSession(switching) {
+        const current = backend?.current();
+        if (!current) {
+            throw new Error('The private backend is unavailable. Check that HCM and its operations have stopped before reopening.');
+        }
+        if (process.platform === 'win32') {
+            const verb = switching ? 'Switch' : 'Quit';
+            const { response } = await dialog.showMessageBox(window, {
+                type: 'warning', title: TITLE,
+                message: switching ? 'Switch the Ubuntu distribution?' : 'Quit Hermes Container Manager?',
+                detail: 'This releases the current WSL session. Windows may stop the distribution and interrupt running gateways.',
+                buttons: ['Cancel', verb], cancelId: 0, defaultId: 0, noLink: true,
+            });
+            if (response !== 1) return false;
+        }
+        const result = await sessionRequest(current, '/api/native/quit', {});
+        if (result.status !== 200 || result.payload.status !== 'stopping') {
+            throw new Error(result.payload.error || 'HCM could not verify that it is safe to stop the session.');
+        }
+        await backend.closeInput();
+        return true;
+    }
+
+    async function quit(switchArgs) {
+        if (ending || quitPending) return;
+        quitPending = true;
+        try {
+            const switching = switchArgs !== undefined;
+            const selection = switching ? await chooseWindowsDistribution({ choose: true, args: switchArgs }) : null;
+            if (switching && (!selection || selection.chosen.name === backend?.current()?.distribution)) return;
+            if (selection) await verifySelection(selection);
+            if (!await stopSession(switching)) return;
+            if (selection) {
+                const previousWindow = window;
+                window = undefined;
+                previousWindow.destroy();
+                await launch(selection);
+            } else {
+                ending = true;
+                app.quit();
+            }
+        } catch (error) {
+            dialog.showErrorBox(TITLE, error.message);
+            if (!window) {
+                void backend?.closeInput();
+                app.exit(1);
+            }
+        } finally {
+            quitPending = false;
+        }
+    }
+
+    app.on('second-instance', (_event, args) => {
+        reveal();
+        const requests = args.filter((arg) => arg.startsWith('--wsl-registration='));
+        if (window && process.platform === 'win32' && requests.length) void quit(requests);
+    });
     app.on('activate', reveal);
     app.on('window-all-closed', () => {});
-    app.on('before-quit', () => {
+    app.on('before-quit', (event) => {
+        if (!ending && window) {
+            event.preventDefault();
+            void quit();
+            return;
+        }
         ending = true;
         void backend?.closeInput();
     });
 
-    app.whenReady().then(async () => {
-        Menu.setApplicationMenu(null);
-        let selection;
+    async function launch(selection) {
         let command;
         let args;
         if (process.platform === 'linux') {
             command = '/var/lib/hcm-package/hcm-package-guard';
             args = ['--', '/usr/bin/python3', '-I', '-c', PYTHON_ENTRY, path.join(LINUX_ROOT, 'backend')];
         } else if (process.platform === 'win32') {
-            selection = await chooseWindowsDistribution();
-            if (!selection) {
-                app.exit(0);
-                return;
-            }
+            await verifySelection(selection);
             command = selection.executable;
             args = ['--distribution', selection.chosen.name, '--exec',
                 '/usr/bin/python3', '-I', '-c', WSL_ENTRY, PYTHON_ENTRY];
@@ -157,9 +215,17 @@ function startup() {
             distribution: selection ? selection.chosen.name : null,
             direct: false,
             version: (await fs.readFile(path.join(__dirname, '..', 'VERSION'), 'utf8')).trim(),
-            invalidate: () => {},
+            invalidate: () => {
+                if (window && !ending && !quitPending) {
+                    reveal();
+                    dialog.showErrorBox(TITLE, 'The private backend disconnected. Review Activity before retrying any work.');
+                }
+            },
         });
         window = await createDesktopWindow(path.join(__dirname, '..', 'hcm'), backend.current);
+        if (!backend.current()) {
+            throw new Error('The private HCM backend closed during startup. Reopen HCM before continuing.');
+        }
         if (selection) await saveWindowsDistribution(selection);
         window.on('query-session-end', () => { ending = true; });
         window.on('close', (event) => {
@@ -168,6 +234,29 @@ function startup() {
                 window.hide();
             }
         });
+    }
+
+    async function verifySelection(selection) {
+        const { sid, chosen } = selection;
+        const current = findRegistration(await discoverRegistrations(sid), chosen.name, chosen.id);
+        if (!current || !eligibleRegistration(current)) {
+            throw new Error('The selected Ubuntu registration changed. Reopen HCM and choose the intended distribution.');
+        }
+    }
+
+    app.whenReady().then(async () => {
+        const submenu = [{ label: 'Quit', accelerator: 'CommandOrControl+Q', click: () => void quit() }];
+        let selection;
+        if (process.platform === 'win32') {
+            submenu.unshift({ label: 'Switch Ubuntu…', click: () => void quit([]) });
+            selection = await chooseWindowsDistribution({ args: process.argv.slice(app.isPackaged ? 1 : 2) });
+            if (!selection) {
+                app.exit(0);
+                return;
+            }
+        }
+        Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: TITLE, submenu }]));
+        await launch(selection);
     }).catch((error) => {
         dialog.showErrorBox(TITLE, error.message);
         void backend?.closeInput();

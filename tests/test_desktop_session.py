@@ -1,4 +1,5 @@
 """Exercise native backend handoff and the actual protected API listener."""
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -86,6 +87,24 @@ class DesktopSessionTest(unittest.TestCase):
         self.assertEqual(competing.returncode, 1)
         self.assertEqual(competing.stdout, b"")
         self.assertIn(b"HCM already owns this session", competing.stderr)
+
+    def test_quit_refuses_an_independent_role_then_stops_after_release(self):
+        request = (f"POST /api/native/quit HTTP/1.0\r\nHost: {self.authority}\r\n"
+                   f"Origin: hcm://desktop\r\nX-HCM-Token: {self.ready['token']}\r\n"
+                   "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+        for role in ("local", "cloud"):
+            lock = self.state / f"desktop-{role}.lock"
+            lock.touch(mode=0o600, exist_ok=True)
+            with lock.open("rb") as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX)
+                self.assertEqual(self.request(request), 409)
+                self.assertIsNone(self.backend.poll())
+        self.assertEqual(self.request(request), 200)
+        started = time.monotonic()
+        try:
+            self.assertEqual(self.backend.wait(timeout=5), 0)
+        except subprocess.TimeoutExpired:
+            self.fail(f"Native quit timed out after {time.monotonic() - started:.2f}s (limit 5s)")
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for the desktop host connection")
     def test_node_checks_the_pipe_pin_before_sending_the_request(self):
