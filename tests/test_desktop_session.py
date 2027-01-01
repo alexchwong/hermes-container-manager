@@ -122,6 +122,13 @@ class DesktopSessionTest(unittest.TestCase):
                    "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
         self.assertEqual(self.request(request), 409)
         self.assertEqual(json.loads(record.read_text())["status"], "pending")
+        record.write_text('{"status":"wrong"}')
+        self.assertEqual(self.request(request), 409)
+        record.write_text('{"status":"verified"}')
+        record.chmod(0o644)
+        self.assertEqual(self.request(request), 409)
+        record.chmod(0o600)
+        self.assertEqual(self.request(request), 200)
 
     def test_parent_eof_waits_for_an_admitted_connection(self):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -145,14 +152,18 @@ const ready = JSON.parse(fs.readFileSync(0, 'utf8'));
 async function check() {
     const get = await sessionRequest(ready, '/api/workflow/result');
     const refused = await sessionRequest(ready, '/api/workflow/plan', {});
-    process.stdout.write(JSON.stringify([get.status, refused.status]));
+    let checks = 0;
+    const stale = await sessionRequest(ready, '/api/native/quit', {}, () => ++checks === 1)
+        .then((response) => response.status, (error) => error.code);
+    process.stdout.write(JSON.stringify([get.status, refused.status, stale, checks]));
 }
 check().catch((error) => { process.stderr.write(error.code || 'unknown'); process.exitCode = 1; });
 """
         correct = subprocess.run(["node", "-e", probe], input=json.dumps(self.ready),
                                  capture_output=True, text=True, timeout=15)
         self.assertEqual(correct.returncode, 0, correct.stderr)
-        self.assertEqual(json.loads(correct.stdout), [200, 409])
+        self.assertEqual(json.loads(correct.stdout), [200, 409, "HCM_SESSION_CHANGED", 2])
+        self.assertIsNone(self.backend.poll())
         wrong = subprocess.run(["node", "-e", probe],
                                input=json.dumps({**self.ready, "certificateSha256": "0" * 64}),
                                capture_output=True, text=True, timeout=15)

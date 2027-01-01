@@ -94,11 +94,15 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus) {
                 return { status: 503, payload: { error: error.message } };
             }
         }
-        if (getSession() !== current || window.isDestroyed() || frame !== window.webContents.mainFrame) {
-            return unavailable;
+        const isCurrent = () => getSession() === current && !window.isDestroyed() && frame === window.webContents.mainFrame;
+        if (!isCurrent()) return unavailable;
+        try {
+            const result = await sessionRequest(current, '/api/' + route, undefined, isCurrent);
+            return isCurrent() ? result : unavailable;
+        } catch (error) {
+            if (error.code === 'HCM_SESSION_CHANGED') return unavailable;
+            throw error;
         }
-        const result = await sessionRequest(current, '/api/' + route);
-        return getSession() === current ? result : unavailable;
     });
     window.once('closed', () => {
         ipcMain.removeHandler(CHANNEL);

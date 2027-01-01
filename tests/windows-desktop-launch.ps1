@@ -39,7 +39,7 @@ $launcher = Join-Path $root 'hcm-desktop.exe'
 
 $distro = 'Ubuntu-24.04'
 $archive = Join-Path $env:RUNNER_TEMP 'hcm-desktop-backend.tar'
-git archive -o $archive HEAD hcm VERSION hermes-config-manager-windows.ps1 packaging/hcm-package-guard
+git archive -o $archive HEAD hcm VERSION hermes-config-manager-windows.ps1 packaging/hcm-package-guard packaging/hcm-desktop-role
 $linuxArchive = (wsl.exe -d $distro -u root --exec wslpath -a $archive).Trim()
 $prepare = @'
 set -eu
@@ -53,6 +53,7 @@ install -d "$home/.local/state"
 chown -R hcm-launch:hcm-launch "$home/.local"
 /usr/sbin/runuser -u hcm-launch -- python3 "$backend/packaging/hcm-package-guard" --private --provision
 install -m 700 -o hcm-launch -g hcm-launch "$backend/packaging/hcm-package-guard" "$guard/hcm-package-guard"
+install -m 700 -o hcm-launch -g hcm-launch "$backend/packaging/hcm-desktop-role" "$guard/hcm-desktop-role"
 printf "\n[user]\ndefault=hcm-launch\n" >> /etc/wsl.conf
 '@
 wsl.exe -d $distro -u root --exec bash -ec ($prepare.Replace("`r", '')) bash $linuxArchive
@@ -61,6 +62,9 @@ Start-Sleep -Seconds 3
 $user = (wsl.exe -d $distro --exec id -un).Trim()
 if ($user -cne 'hcm-launch') { throw 'WSL did not start as the fixture owner.' }
 wsl.exe -d $distro --exec /home/hcm-launch/.local/state/hcm-package/hcm-package-guard --help | Out-Null
+foreach ($role in 'local','cloud') {
+    wsl.exe -d $distro --exec sh -ec 'guard="$HOME/.local/state/hcm-package"; if output=$(flock -x "$guard/package.lock" "$guard/hcm-desktop-role" "$1" 2>&1); then exit 1; fi; case "$output" in "HCM or Hermes Desktop is in use,"*) ;; *) exit 1;; esac' sh $role
+}
 
 @'
 const { spawnSync } = require('node:child_process');
@@ -91,10 +95,12 @@ public static class HcmWindowProbe {
     [DllImport("user32.dll")] private static extern bool EnumWindows(Visitor visitor, IntPtr state);
     [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr window, Visitor visitor, IntPtr state);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", ExactSpelling = true)] private static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int limit);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int limit);
-    public static string Classify(int id) {
+    public static string Classify(int id) { return Classify(id, false); }
+    public static string Classify(int id, bool close) {
         string result = "no-visible-window";
         EnumWindows((window, state) => {
             uint pid;
@@ -107,6 +113,7 @@ public static class HcmWindowProbe {
             GetClassName(window, text, text.Capacity);
             if (text.ToString().StartsWith("Chrome_WidgetWin_")) {
                 result = "manager";
+                if (close) result = PostMessageW(window, 0x0010, IntPtr.Zero, IntPtr.Zero) ? "close-requested" : "close-failed";
                 return false;
             }
             result = "startup-dialog";
@@ -138,6 +145,10 @@ try {
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $window = $null
 $observed = @()
+$activation = $null
+function Assert-BackendLock {
+    wsl.exe -d $distro --exec sh -ec 'p="$HOME/.local/state/hermes-config-manager/session.lock"; test -f "$p"; if flock -n "$p" true; then exit 1; else test "$?" = 1; fi'
+}
 try {
     while ($watch.Elapsed.TotalSeconds -lt 30 -and !$start.HasExited) {
         $owned = @(Get-Process -Name electron -ErrorAction SilentlyContinue |
@@ -152,11 +163,34 @@ try {
         $lockState = (wsl.exe -d $distro --exec sh -c 'p="$HOME/.local/state/hermes-config-manager/session.lock"; if [ ! -f "$p" ]; then echo absent; elif flock -n "$p" true; then echo released; else echo held; fi').Trim()
         throw "Native paired launcher did not display HCM (limit 30s, elapsed $($watch.Elapsed.TotalSeconds)s, windows $($observed -join ','), backend lock $lockState)."
     }
-    wsl.exe -d $distro --exec sh -ec 'p="$HOME/.local/state/hermes-config-manager/session.lock"; test -f "$p"; if flock -n "$p" true; then exit 1; else test "$?" = 1; fi'
+    Assert-BackendLock
     Write-Output 'PASS: guarded Windows launcher displayed HCM with the ordinary WSL backend holding the session lock'
+    if ([HcmWindowProbe]::Classify($window.Id, $true) -cne 'close-requested') {
+        throw 'Could not close the native HCM manager to verify its resident session.'
+    }
+    $watch.Restart()
+    while ([HcmWindowProbe]::Classify($window.Id) -ceq 'manager' -and $watch.Elapsed.TotalSeconds -lt 5) {
+        Start-Sleep -Milliseconds 100
+    }
+    if ([HcmWindowProbe]::Classify($window.Id) -ceq 'manager') {
+        throw "Closing the HCM manager did not hide it (limit 5s, elapsed $($watch.Elapsed.TotalSeconds)s)."
+    }
+    if ($start.HasExited -or $window.HasExited) { throw 'Closing the manager ended its guarded Windows process.' }
+    Assert-BackendLock
+    $activation = Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$id" -PassThru
+    $watch.Restart()
+    while ([HcmWindowProbe]::Classify($window.Id) -cne 'manager' -and $watch.Elapsed.TotalSeconds -lt 10) {
+        Start-Sleep -Milliseconds 100
+    }
+    if ([HcmWindowProbe]::Classify($window.Id) -cne 'manager' -or $start.HasExited -or $window.HasExited) {
+        throw "The second activation did not reveal the existing manager (limit 10s, elapsed $($watch.Elapsed.TotalSeconds)s)."
+    }
+    Assert-BackendLock
+    Write-Output 'PASS: closing and reopening HCM preserved the Windows manager and its WSL session lock'
 } finally {
     Get-Process -Name electron -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -eq (Join-Path $root 'electron.exe') } |
         Stop-Process -ErrorAction SilentlyContinue
     if (!$start.HasExited) { Stop-Process -Id $start.Id -ErrorAction SilentlyContinue }
+    if ($activation -and !$activation.HasExited) { Stop-Process -Id $activation.Id -ErrorAction SilentlyContinue }
 }

@@ -34,8 +34,16 @@ sudo install -m 644 VERSION "$root/backend/VERSION"
 sudo chmod -R a+rX "$root"
 sudo python3 -I packaging/hcm-package-guard --provision
 sudo install -m 755 packaging/hcm-package-guard "$guard/hcm-package-guard"
+sudo install -m 755 packaging/hcm-desktop-role "$guard/hcm-desktop-role"
 sudo install -m 755 packaging/hcm-desktop "$root/hcm-desktop"
 sudo apparmor_parser -r packaging/hcm-electron.apparmor
+for role in local cloud; do
+    if output=$(sudo flock -x "$guard/package.lock" runuser -u "$(id -un)" -- "$guard/hcm-desktop-role" "$role" 2>&1) ||
+        [[ $output != 'HCM or Hermes Desktop is in use,'* ]]; then
+        echo "The $role role entry did not refuse an active package lock." >&2
+        exit 1
+    fi
+done
 export XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state"
 export XDG_DATA_HOME="$tmp/data"
 mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME"

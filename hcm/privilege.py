@@ -52,12 +52,25 @@ class PasswordlessPolicy(ValueError):
     """A sudo invocation succeeded immediately after clearing the ticket."""
 
 
-def write_record(path, value):
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
-        json.dump(value, output, sort_keys=True)
-        output.flush()
-        os.fsync(output.fileno())
-    os.replace(output.name, path)
+def write_record(path, value, *, durable=False):
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
+            staged = Path(output.name)
+            json.dump(value, output, sort_keys=True)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(staged, path)
+        staged = None
+        if durable:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def progress(record, message, done=None, total=None):
@@ -1505,7 +1518,7 @@ def run(state, code):
             backup_key_selection.unlink(missing_ok=True)
         if plan.get("operation") in PROVIDER_OPERATIONS:
             result["providerFinished"] = True
-        write_record(record, result)
+        write_record(record, result, durable=True)
     print(result["message"], flush=True)
     success = result["status"] in ("verified", "restart required")
     if cleared and (not success or plan.get("operation") in PROVIDER_OPERATIONS):

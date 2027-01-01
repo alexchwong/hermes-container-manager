@@ -1,0 +1,21 @@
+#!/bin/sh
+# Fixed role entry. The independent guard is held across reads and teardown.
+set -eu
+case "${1-}" in
+    local|cloud) ;;
+    *) echo 'Choose Local or Cloud Hermes Desktop from the installed application menu.' >&2; exit 2 ;;
+esac
+
+entry='import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module("hcm.desktop_client",run_name="__main__",alter_sys=True)'
+state=${XDG_STATE_HOME:-$HOME/.local/state}/hermes-config-manager
+case "$(/usr/bin/uname -r)" in
+    *[Ww][Ss][Ll]2*)
+        guard=$HOME/.local/state/hcm-package/hcm-package-guard
+        set -- --private -- /usr/bin/python3 -I -c "$entry" "$HOME/.local/share/hermes-container-manager/backend" "$state" "$@"
+        ;;
+    *)
+        guard=/var/lib/hcm-package/hcm-package-guard
+        set -- -- /usr/bin/python3 -I -c "$entry" /usr/lib/hermes-container-manager/backend "$state" "$@"
+        ;;
+esac
+exec "$guard" "$@"

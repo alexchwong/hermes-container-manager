@@ -131,17 +131,47 @@ def operation_records(state):
                 continue
     for _, path, match in sorted(candidates, key=lambda item: (item[0], item[1].name), reverse=True)[:512]:
         try:
-            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(descriptor, encoding="utf-8") as stream:
-                info = os.fstat(stream.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                        or info.st_mode & 0o077 or info.st_size > 131072):
-                    continue
-                entry = json.loads(stream.read(131073))
-            if isinstance(entry, dict):
-                yield match[1], match[2][:12], entry, info.st_mtime
+            entry, modified = read_operation_record(path)
+            yield match[1], match[2][:12], entry, modified
         except (OSError, ValueError):
             continue
+
+
+def read_operation_record(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or info.st_mode & 0o077 or info.st_size > 131072):
+            raise ValueError("Unsupported operation record.")
+        data = stream.read(131073)
+    entry = json.loads(data)
+    if not isinstance(entry, dict) or len(data) > 131072:
+        raise ValueError("Unsupported operation record.")
+    return entry, info.st_mtime
+
+
+def verify_idle_operations(state):
+    """Check private records without the presentation limit or omission of unreadable entries."""
+    settled = {"cancelled", "failed", "installed with findings", "interrupted", "paused", "refused",
+               "restart required", "restored", "review required", "unchanged", "verified"}
+    try:
+        for path in state.iterdir():
+            if not (OPERATION_RECORD.fullmatch(path.name) or
+                    re.fullmatch(r"workflow-(?:[a-f0-9]{64}|step-[a-f0-9]{32})\.json", path.name)):
+                continue
+            entry, _ = read_operation_record(path)
+            status = entry.get("status")
+            if not isinstance(status, str) or status not in settled:
+                return False
+        directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def pending_operations(state):

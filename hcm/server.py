@@ -22,7 +22,7 @@ from hcm import backup_envelope, inventory, versions
 from hcm import managed_files
 from hcm import maintenance, models, services
 from hcm.cloud_boundary import NFT
-from hcm.discovery import asset, diagnostic_report, discover, pending_operations, windows_status, wsl_hardening
+from hcm.discovery import asset, diagnostic_report, discover, pending_operations, verify_idle_operations, windows_status, wsl_hardening
 from hcm.privilege import COMBINED_BACKUP, DOCKER_REMOVAL_RETIRED, code_for, current_plan, docker_plan, managed_plan, plan_change, prerequisite_plan, recovery_details_address, write_record
 from hcm.workspace import Workspace, private_directory
 
@@ -523,7 +523,7 @@ def execute_workflow(server, plan, record):
                               "completed": done, "next": next_plan})
     except (ValueError, RuntimeError, OSError, HTTPException, KeyError, TypeError, subprocess.SubprocessError) as error:
         write_record(record, {"status": "interrupted", "operation": plan["operation"],
-                              "current": name, "completed": done, "message": operation_error(error)})
+                              "current": name, "completed": done, "message": operation_error(error)}, durable=True)
 
 
 def public_providers(rows):
@@ -615,10 +615,14 @@ class LocalServer(ThreadingHTTPServer):
                     current = json.loads(current.read_text())
                 except (OSError, ValueError):
                     current = None
-            if (self.plans or pending_operations(state) or
+            if (self.plans or
                     not isinstance(current, dict) or current.get("status") in {"pending", "interrupted", "uncertain"}):
                 raise ValueError("A review or unverified operation is still open. Check Activity and resolve it before quitting.")
-            self.native_exit_locks.enter_context(locked_packages(state))
+            with ExitStack() as held:
+                held.enter_context(locked_packages(state))
+                if not verify_idle_operations(state):
+                    raise ValueError("Saved operation evidence could not verify idle state. Check Activity and resolve pending operations before quitting.")
+                self.native_exit_locks.enter_context(held.pop_all())
             self.native_stopping = True
 
     def open_recovery_details(self, record, code=None):
@@ -1204,11 +1208,7 @@ class Handler(BaseHTTPRequestHandler):
                     private = "WSL2" in self.server.platform
                     directory = (self.server.workspace.home / ".local/state/hcm-package" if private
                                  else Path("/var/lib/hcm-package"))
-                    guard = [str(directory / "hcm-package-guard"), *(["--private"] if private else []), "--"]
-                    entry = ("import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
-                             "runpy.run_module('hcm.desktop_client',run_name='__main__',alter_sys=True)")
-                    args = [*guard, sys.executable, "-I", "-c", entry,
-                            str(Path(__file__).resolve().parent.parent), *args[3:]]
+                    args = [str(directory / "hcm-desktop-role"), role]
                 if self.server.desktop is not None:
                     args.append(str(self.server.desktop))
                 for key, flag in (("actionReference", "--action-reference"), ("switchReference", "--switch-reference")):

@@ -150,7 +150,7 @@ function startup() {
             });
             if (response !== 1) return false;
         }
-        const result = await sessionRequest(current, '/api/native/quit', {});
+        const result = await sessionRequest(current, '/api/native/quit', {}, () => backend?.current() === current);
         if (result.status !== 200 || result.payload.status !== 'stopping') {
             throw new Error(result.payload.error || 'HCM could not verify that it is safe to stop the session.');
         }
@@ -292,7 +292,8 @@ function startup() {
         const started = performance.now();
         while (session && candidate.current() === session) {
             try {
-                const response = await sessionRequest(session, '/api/workflow/result');
+                const response = await sessionRequest(session, '/api/workflow/result', undefined,
+                    () => candidate.current() === session);
                 if (response.status === 200 && candidate.current() === session) return;
                 startupCheckpoint('private session response refused');
                 break;

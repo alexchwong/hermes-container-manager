@@ -33,6 +33,7 @@ async function startBackend(command, args, { distribution, direct, version, cwd,
         if (!lost) {
             lost = true;
             session = undefined;
+            closeInput();
             invalidate(error);
         }
     };
@@ -46,7 +47,7 @@ async function startBackend(command, args, { distribution, direct, version, cwd,
     child.stdin.on('error', loseSession);
 
     function closeInput() {
-        child.stdin.end();
+        if (!child.stdin.writableEnded && !child.stdin.destroyed) child.stdin.end();
         return stopped;
     }
 

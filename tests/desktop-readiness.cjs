@@ -1,8 +1,12 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
 const { PassThrough } = require('node:stream');
 const test = require('node:test');
+const { startBackend } = require('../desktop/backend-process.cjs');
 const { readSessionReadiness } = require('../desktop/session-readiness.cjs');
 
 const frame = {
@@ -39,4 +43,40 @@ test('rejects a wrong child, wrong distro, oversized frame and trailing data', a
         stream.end(value);
         await assert.rejects(ready, /invalid startup message/);
     }
+});
+
+test('duplicate readiness closes input so the original backend can settle', { timeout: 5000 }, async (t) => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'hcm-duplicate-ready-'));
+    t.after(() => fs.rm(directory, { recursive: true, force: true }));
+    const trigger = path.join(directory, 'send-second-frame');
+    const childScript = `
+        const [value, trigger] = process.argv.slice(1);
+        const frame = { ...JSON.parse(value), pid: process.pid };
+        const text = JSON.stringify(frame) + '\\n';
+        process.stdin.resume();
+        process.stdin.on('end', () => process.exit(0));
+        process.stdout.write(text);
+        const timer = setInterval(() => {
+            if (!require('node:fs').existsSync(trigger)) return;
+            clearInterval(timer);
+            process.stdout.write(text);
+        }, 10);
+        setTimeout(() => process.exit(1), 3000).unref();
+    `;
+    let reportLoss;
+    const loss = new Promise((resolve) => { reportLoss = resolve; });
+    const backend = await startBackend(process.execPath, ['-e', childScript, JSON.stringify(frame), trigger], {
+        direct: true, distribution: null, version: frame.version, invalidate: reportLoss,
+    });
+    t.after(() => backend.closeInput());
+    assert.equal(backend.current().port, frame.port);
+    await fs.writeFile(trigger, '');
+    assert.match((await loss).message, /invalid startup message/);
+    assert.equal(backend.current(), undefined);
+    const start = Date.now();
+    while (!backend.isStopped() && Date.now() - start < 1500) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(backend.isStopped(), `Backend pipe shutdown exceeded 1500ms (elapsed ${Date.now() - start}ms)`);
+    assert.equal(await backend.closeInput(), 0);
 });
