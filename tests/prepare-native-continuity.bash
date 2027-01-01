@@ -5,12 +5,12 @@ set -euo pipefail
 owner=$2
 backend=$3
 mode=${4:-desktop}
-[[ $mode == desktop || $mode == retained-tools ]]
+[[ $mode == desktop || $mode == desktop-package ]]
 home=$(getent passwd "$owner" | cut -d: -f6)
 [[ -n $home && ! -e /var/lib/hermes-config-manager && -d $backend/hcm ]]
 apt-get update -qq
 apt-get install -y -qq apparmor bubblewrap nftables python3-yaml \
-    libatomic1 libglib2.0-bin libgtk-3-0t64 libnss3 xauth xserver-xephyr
+    libatomic1 libglib2.0-bin libgtk-3-0t64 libnss3 xauth xserver-xephyr xvfb
 if ! command -v dockerd >/dev/null; then
     apt-get install -y -qq docker.io
 fi
@@ -37,8 +37,7 @@ fi
 runuser -u "$owner" -- mkdir -m 700 -p "$state"
 SUDO_UID=$(id -u "$owner") /usr/bin/python3 -I -B "$backend/hcm/managed_service.py" install "$state"
 systemctl is-active --quiet hermes-config-manager.service
-if [[ $mode == retained-tools ]]; then exit 0; fi
-runuser -u "$owner" -- /usr/bin/python3 -I -B - "$backend" "$state" <<'PY'
+runuser -u "$owner" -- /usr/bin/python3 -I -B - "$backend" "$state" "$mode" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -52,6 +51,8 @@ record = state / "native-continuity-desktop.json"
 desktop_client.install_package(state, {"release": desktop_client.linux_desktop_release()}, record)
 if json.loads(record.read_text()).get("status") != "verified":
     raise RuntimeError("Could not install the verified official Desktop package for the continuity fixture.")
+if sys.argv[3] == "desktop-package":
+    raise SystemExit(0)
 
 token = owner_token(state)
 with FileClient(state).request("GET", "/status?store=safe&path=", token) as response:
@@ -62,4 +63,6 @@ connection, result = desktop_client.open_gateway("cloud", "open", token, action=
 connection.close()
 PY
 systemctl is-active --quiet hermes-config-manager.service
-docker inspect --format '{{.State.Running}}' hcm-cloud-hermes | grep -qx true
+if [[ $mode == desktop ]]; then
+    docker inspect --format '{{.State.Running}}' hcm-cloud-hermes | grep -qx true
+fi

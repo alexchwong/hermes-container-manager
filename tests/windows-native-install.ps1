@@ -301,7 +301,7 @@ const { windowsOutputParent } = require('./desktop/native-output.cjs');
 # independently of the earlier case where the first registration is absent.
 $source = (Invoke-FixtureWsl -d $replacement --exec wslpath -a (Get-Location).Path | Out-String).Trim()
 $backend = '/home/hcm-launch/.local/share/hermes-container-manager/backend'
-Invoke-FixtureWsl -d $replacement -u root --cd $source --exec bash tests/prepare-native-continuity.bash --disposable hcm-launch $backend retained-tools
+Invoke-FixtureWsl -d $replacement -u root --cd $source --exec bash tests/prepare-native-continuity.bash --disposable hcm-launch $backend desktop-package
 $manager = Open-InstalledManager
 Wait-DesktopCondition 'Publication of independent WSL removal and role entries' 30 {
     $published = Invoke-FixtureWsl -d $replacement --exec sh -c 'if test -x ~/.local/bin/hermes-managed-remove && test -f ~/.local/share/applications/hcm-hermes-local.desktop && test -f ~/.local/share/applications/hcm-hermes-cloud.desktop; then printf ready; fi'
@@ -326,5 +326,8 @@ Wait-DesktopCondition 'Protected service restarted in retained Ubuntu' 60 {
 } | Out-Null
 $afterReview = (Invoke-FixtureWsl -d $replacement --cd $source --exec bash tests/wsl-retained-tools.bash --disposable review | Out-String).Trim()
 if ($afterReview -cne $retained) { throw 'Reboot or cancelled removal review changed the independent files.' }
+Invoke-FixtureWsl -d $replacement -u root --cd $source --exec python3 tests/native-continuity-snapshot.py hcm-launch $backend --after-wsl-reboot $bootAfter
+$afterRoles = (Invoke-FixtureWsl -d $replacement --cd $source --exec bash tests/wsl-retained-tools.bash --disposable removed | Out-String).Trim()
+if ($afterRoles -cne $retained) { throw 'Launching the two roles changed the retained entry and tools inventory.' }
 Install-Pair $replacementId 'Reinstall after retained WSL tools survived a reboot'
 Write-Output 'PASS: normal Windows uninstall retained the registered WSL tools across reboot and accepted an idle reinstall'
