@@ -91,21 +91,19 @@ class DesktopSessionTest(unittest.TestCase):
     def test_node_checks_the_pipe_pin_before_sending_the_request(self):
         probe = r"""
 const fs = require('node:fs');
-const { connectPinned } = require('./desktop/pinned-connection.cjs');
+const { sessionRequest } = require('./desktop/session-request.cjs');
 const ready = JSON.parse(fs.readFileSync(0, 'utf8'));
 async function check() {
-    const socket = await connectPinned(ready.port, ready.certificateSha256);
-    socket.on('error', () => { process.exitCode = 2; });
-    socket.on('data', (data) => process.stdout.write(data));
-    socket.write('GET /api/workflow/result HTTP/1.0\r\nHost: 127.0.0.1:' + ready.port
-        + '\r\nOrigin: hcm://desktop\r\nX-HCM-Token: ' + ready.token + '\r\n\r\n');
+    const get = await sessionRequest(ready, '/api/workflow/result');
+    const refused = await sessionRequest(ready, '/api/workflow/plan', {});
+    process.stdout.write(JSON.stringify([get.status, refused.status]));
 }
 check().catch(() => { process.exitCode = 1; });
 """
         correct = subprocess.run(["node", "-e", probe], input=json.dumps(self.ready),
                                  capture_output=True, text=True, timeout=15)
         self.assertEqual(correct.returncode, 0, correct.stderr)
-        self.assertTrue(correct.stdout.startswith("HTTP/1.0 200 "))
+        self.assertEqual(json.loads(correct.stdout), [200, 409])
         wrong = subprocess.run(["node", "-e", probe],
                                input=json.dumps({**self.ready, "certificateSha256": "0" * 64}),
                                capture_output=True, text=True, timeout=15)

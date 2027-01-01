@@ -90,15 +90,19 @@
       report("Selected · Use Copy on your device");
     }
   }
-  const tabKey = "hcm-session";
-  let token = location.hash.slice(1);
-  try {
-    if (token) sessionStorage.setItem(tabKey, token);
-    else token = sessionStorage.getItem(tabKey) || "";
-  } catch {
-    /* Private browser storage may be unavailable. */
+  const nativeSession = window.hcmDesktop;
+  let token = "";
+  if (!nativeSession) {
+    const tabKey = "hcm-session";
+    token = location.hash.slice(1);
+    try {
+      if (token) sessionStorage.setItem(tabKey, token);
+      else token = sessionStorage.getItem(tabKey) || "";
+    } catch {
+      /* Private browser storage may be unavailable. */
+    }
+    history.replaceState(null, "", location.pathname);
   }
-  history.replaceState(null, "", location.pathname);
 
   async function api(path, body) {
     const headers = { "X-HCM-Token": token };
@@ -108,17 +112,30 @@
       request.method = "POST";
       request.body = JSON.stringify(body);
     }
-    let response;
+    let response, payload;
     try {
-      response = await fetch("/api/" + path, request);
+      if (nativeSession) {
+        if (body !== undefined) {
+          response = { status: 409, ok: false };
+          payload = { error: "This action is unavailable in the current HCM desktop build." };
+        } else {
+          const result = await nativeSession.read(path);
+          response = { status: result.status, ok: result.status >= 200 && result.status < 300 };
+          payload = result.payload;
+        }
+      } else {
+        response = await fetch("/api/" + path, request);
+      }
     } catch {
       throw Error(
-        "HCM is unreachable. Check the terminal and reopen the launch URL. Check Activity before retrying a change.",
+        nativeSession ? "HCM is unreachable. Reopen the desktop application and check Activity before retrying a change."
+          : "HCM is unreachable. Check the terminal and reopen the launch URL. Check Activity before retrying a change.",
       );
     }
     if (response.status === 403)
-      throw Error("Session disconnected. Open the private launch URL from the running HCM terminal.");
-    const payload = await response.json();
+      throw Error(nativeSession ? "This request is unavailable in the current HCM desktop session."
+        : "Session disconnected. Open the private launch URL from the running HCM terminal.");
+    if (!nativeSession) payload = await response.json();
     if (!response.ok) {
       const error = Error(
         payload?.error || "Request refused. Reopen the current launch URL and check Activity before retrying.",
