@@ -92,6 +92,57 @@ class LocalSessionTest(unittest.TestCase):
         response = connection.getresponse()
         return response.status, json.loads(response.read())
 
+    def test_native_review_revocation_and_expiry(self):
+        app = self.server
+        app.native_connections = 1
+        for family in ("managed", "docker", "prerequisite", "maintenance", "workflow",
+                       "desktop", "desktop-cleanup", "service"):
+            with self.subTest(family=family):
+                app.managed_deadline = app.startup_deadline = time.monotonic() + 60
+                app.plans[family] = ("fresh", {"steps": []}, app.managed_deadline)
+                self.assertFalse(app.cancel_plan(family, "old"))
+                with self.assertRaises(ValueError):
+                    app.prepare_native_quit(commit=False)
+                self.assertTrue(app.cancel_plan(family, "fresh"))
+                app.prepare_native_quit(commit=False)
+                app.managed_deadline = app.startup_deadline = 0
+                app.plans[family] = ("expired", {"steps": []}, 0)
+                app.prepare_native_quit(commit=False)
+                self.assertFalse(app.plans)
+
+    def test_rescan_excludes_writers_and_seals_delayed_review(self):
+        app = self.server
+        app.native_connections = 1
+        state = app.workspace.state
+        plan = {"kind": "docker", "nonce": "unused"}
+        code = priv.code_for(plan)
+        path = state / f"privilege-{code}.json"
+        priv.write_record(path, {"status": "pending", "plan": plan})
+        with priv.writer_gate(state), self.assertRaises(BlockingIOError):
+            app.reconcile_interruptions()
+        with self.assertRaises(ValueError):
+            app.prepare_native_quit(commit=False)
+        with patch("hcm.server.write_record", side_effect=OSError("sync failed")), self.assertRaises(OSError):
+            app.reconcile_interruptions()
+        with self.assertRaises(ValueError):
+            app.prepare_native_quit(commit=False)
+        with self.assertRaises(ValueError):
+            app.reconcile_interruptions()
+        with patch.object(Path, "read_text", return_value="a"*36):
+            app.reconcile_interruptions()
+        self.assertTrue((state / ("claim-" + code)).exists())
+        self.assertEqual(json.loads(path.read_text())["status"], "interrupted")
+        app.prepare_native_quit(commit=False)
+        app.workflow = state / ("workflow-" + "a"*64 + ".json")
+        priv.write_record(app.workflow, {"status": "pending", "operation": "setup"})
+        with self.assertRaisesRegex(ValueError, "reboot"):
+            app.reconcile_interruptions()
+        with self.assertRaises(ValueError):
+            app.prepare_native_quit(commit=False)
+        with patch.object(Path, "read_text", return_value="a"*36):
+            app.reconcile_interruptions()
+        app.prepare_native_quit(commit=False)
+
     def auth(self, **extra):
         return {"X-HCM-Token": self.server.token, **extra}
 
@@ -129,7 +180,7 @@ class LocalSessionTest(unittest.TestCase):
         self.server.app_version = "0.1.0"
         request = lambda action, data: self.request("/api/workflow/" + action, "POST", data, **self.auth())
         package = {"version": "0.1.0"}
-        self.enterContext(patch("hcm.application_update.release", return_value=package))
+        self.enterContext(patch("hcm.application_update.stable_release_metadata", side_effect=AssertionError("HCM is separate")))
         self.enterContext(patch("hcm.inventory.managed_installation", return_value="Installed"))
         version = self.enterContext(patch("hcm.managed_service.service_version", return_value="different"))
         desktop = self.enterContext(patch.object(desk, "installed_package_evidence",
@@ -310,19 +361,16 @@ class LocalSessionTest(unittest.TestCase):
                 self.server.app_version = installed
                 self.server.plans["held"] = ("code", {})
                 package = dict(version="1.1.0", url="https://example.org/package", sha256="a"*64)
-                with patch.object(application_update, "release", return_value=package):
+                with patch.object(application_update, "stable_release_metadata", return_value=({}, "v1.1.0")):
                     code, result = check(app="hcm")
                     self.assertEqual(code, 200)
-                    self.assertEqual(result["status"] == "Update available", allowed)
-                    self.assertEqual(result["url"], package["url"])
+                    self.assertEqual(result["status"] == "Newer version available", allowed)
+                    self.assertTrue(result["url"].endswith("/releases/tag/v1.1.0"))
                     self.assertIn("held", self.server.plans)
-                    self.assertIn("standard owner", plan()[1]["error"])
-                    with patch.object(application_update, "target", return_value=self.home), patch.object(application_update, "identity", return_value={}):
-                        self.assertEqual(plan()[0] == 200, allowed)
-            self.server.plans["held"] = ("code", {})
-            with patch.object(application_update, "release", side_effect=ValueError):
+                    self.assertEqual(plan()[0], 404)
+            with patch.object(application_update, "stable_release_metadata", side_effect=ValueError):
                 self.assertIsNone(check(app="hcm")[1]["latest"])
-                self.assertEqual(plan()[0], 409)
+                self.assertEqual(plan()[0], 404)
             with patch("hcm.versions.linux_desktop_release", return_value=dict(package, architecture="x86_64")):
                 self.assertEqual(check(app="desktop-linux")[1]["url"], package["url"])
             with patch("hcm.versions.linux_desktop_release", side_effect=ValueError):
@@ -493,21 +541,11 @@ class LocalSessionTest(unittest.TestCase):
             self.assertIn("changed after review", result["error"])
             install.assert_not_called()
 
-    def test_local_appimage_chooser(self):
-        route = "/api/desktop/choose"
-        package = self.home / "Hermes Desktop.AppImage"
-        package.touch()
+    def test_retired_choosers_and_updater_do_not_spawn(self):
         with patch("hcm.server.subprocess.run") as run:
-            self.assertEqual(self.request(route, "POST", {})[0], 403)
+            for route in ("desktop/choose", "backup/choose", "hcm-update/plan", "hcm-update/apply"):
+                self.assertEqual(self.request("/api/" + route, "POST", {}, **self.auth())[0], 404)
             run.assert_not_called()
-            run.return_value.returncode = 1
-            self.assertEqual(self.request(route, "POST", {}, **self.auth()), (200, {"source": None}))
-            run.return_value.returncode = 0
-            run.return_value.stdout = os.fsencode(package) + b"\n"
-            self.assertEqual(self.request(route, "POST", {}, **self.auth()), (200, {"source": str(package)}))
-            self.assertIn("--file-selection", run.call_args.args[0])
-            run.side_effect = FileNotFoundError
-            self.assertEqual(self.request(route, "POST", {}, **self.auth())[0], 409)
         self.assertFalse(self.server.plans)
 
     def test_desktop_reset_requires_confirmation_and_closed_role(self):
@@ -1355,11 +1393,11 @@ class LocalSessionTest(unittest.TestCase):
         self.server.popup = SimpleNamespace(poll=lambda: None), pending
         self.server.vendor_job = threading.current_thread(), pending
         for operation in ("wsl", "wsl-restore", "ssh", "ssh-remove", "agent-sandbox",
-                          "legacy-model-migrate", "legacy-gateway-migrate", "hermes", "hermes-upgrade", "agents", "studio-upgrade"):
+                          "legacy-model-migrate", "legacy-gateway-migrate", "hermes", "hermes-upgrade", "agents", "studio-upgrade", "hcm-update"):
             with self.subTest(operation=operation):
                 self.assertEqual(self.request(f"/api/{operation}/result", **self.auth())[0], 404)
         for operation in ("managed", "docker", "prerequisite", "service", "models",
-                          "maintenance", "desktop", "hcm-update"):
+                          "maintenance", "desktop"):
             with self.subTest(operation=operation):
                 status, result = self.request(f"/api/{operation}/result", **self.auth())
                 self.assertEqual(status, 200, result)

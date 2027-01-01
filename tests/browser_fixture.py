@@ -110,7 +110,7 @@ def live_session(state):
 
 
 def serve(home, state, label):
-    from hcm import application_update, server
+    from hcm import server
 
     def end(*_):
         raise KeyboardInterrupt
@@ -118,17 +118,10 @@ def serve(home, state, label):
     for name in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(name, end)
     with browser_server(home, state, label) as app:
-        try:
-            if application_update.resume_upgrade(home, state, app.app_version):
-                app.workflow = server.review_workflow(app, "upgrade")
-        except (ValueError, OSError, RuntimeError, HTTPException, KeyError):
-            app.workflow = {"stage": "inspect", "reason": "Inspect HCM and rescan after the package update."}
         url = f"http://{app.authority}/#{app.token}"
         with session_handoff(state, url):
             print(url, flush=True)
             app.serve_forever()
-        if app.relaunch:
-            return True
     return False
 
 
@@ -153,6 +146,63 @@ def goto_browser(page, address):
             return original(input, { ...options, headers });
         };
         window.fetch.hcmFixture = true;
+        const request = async (path, options) => {
+            const response = await fetch('/api/' + path, options);
+            return {status:response.status, payload:await response.json()};
+        };
+        const post = body => ({method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+        const route = (action, store, path) => 'files/' + action + '?' + new URLSearchParams({store,path});
+        const files = new Map();
+        let chosen = [];
+        window.addEventListener('drop', e => {chosen = [...e.dataTransfer.files]}, true);
+        new MutationObserver(() => {
+            const button = document.querySelector('[data-fs="pick-upload"]');
+            if (!button || button.querySelector('input')) return;
+            const input = document.createElement('input');
+            Object.assign(input, {name:'hcmFile', type:'file', multiple:true, hidden:true});
+            input.onchange = () => {chosen = [...input.files]; input.value = ''; button.click()};
+            button.append(input);
+        }).observe(document, {subtree:true, childList:true});
+        async function save(path, name, options, source) {
+            const response = await fetch('/api/' + path, options);
+            if (!response.ok || (source && source !== response.headers.get('X-HCM-Source')))
+                return {status:'refused', message:'The selected file changed. Refresh and choose it again.'};
+            const link = document.createElement('a');
+            link.href = URL.createObjectURL(await response.blob());
+            link.download = name;
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(link.href), 2000);
+            return {status:'saved', name};
+        }
+        const selected = async () => ({status:'selected', id:crypto.randomUUID()});
+        const discard = async () => {};
+        window.hcmDesktop = {
+            read:path => request(path),
+            change:(path,body) => path === 'native/rescan' ? {status:200,payload:{}} : request(path,post(body)),
+            pickAppImage:async () => {
+                const {payload} = await request('desktop/choose',post({}));
+                return payload.source ? {status:'selected',id:payload.source} : {status:'cancelled'};
+            },
+            pickBackupOutput:async () => ({status:'selected',id:'f'.repeat(48)}), pickBackupKey:selected,
+            pickPortableZip:async () => {
+                const {payload} = await request('backup/choose',post({}));
+                return payload.source ? {status:'selected',id:payload.source} : {status:'cancelled'};
+            },
+            discardPathInput:discard, discardBackupReview:discard, discardBackupOutput:discard,
+            readStore:(...args) => request(route(...args)),
+            changeStore:(a,s,p,b) => request(route(a,s,p),post(b)),
+            pickStoreFiles:async () => ({status:'selected', files:chosen.splice(0).map(file => {
+                const id = crypto.randomUUID();
+                files.set(id,file);
+                return {id,name:file.name,size:file.size};
+            })}),
+            discardStoreFiles:async ids => ids.forEach(id => files.delete(id)),
+            reviewStoreUpload:(id,s,p) => request(route('review',s,p), {method:'POST',body:''}),
+            uploadStoreFile:(id,s,p,approval) => request(route('upload',s,p), {
+                method:'POST',body:files.get(id),headers:approval ? {'X-HCM-Upload-Approval':approval} : {}}),
+            saveStoreFile:(s,p,source) => save(route('download',s,p),p.split('/').pop(),undefined,source),
+            saveStoreArchive:(s,name,id,b) => save(route(id ? 'folder-zip':'archive',s,id || ''),name,id ? undefined : post(b))
+        };
     })()""")
     return page.goto(address)
 

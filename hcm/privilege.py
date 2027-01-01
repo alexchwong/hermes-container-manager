@@ -1,5 +1,6 @@
 """Closed privileged action list and terminal-only execution."""
 import argparse
+import fcntl
 from contextlib import ExitStack, contextmanager
 import hashlib
 import hmac
@@ -1257,7 +1258,24 @@ def read_privilege_review(record):
     return info, saved
 
 
+@contextmanager
+def writer_gate(state, *, reconcile=False):
+    # Covers the gap between reading a review and claiming it, including a
+    # runner delayed until after the terminal has disappeared.
+    fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_EX if reconcile else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
 def run(state, code, *, verify_source=None):
+    with writer_gate(state):
+        return run_claimed(state, code, verify_source=verify_source)
+
+
+def run_claimed(state, code, *, verify_source=None):
     if os.getuid() == 0 or not sys.stdin.isatty() or not sys.stdout.isatty():
         return 1
     private_directory(state)
@@ -1282,6 +1300,7 @@ def run(state, code, *, verify_source=None):
     except FileExistsError:
         return 1
     try:
+        os.write(descriptor, Path("/proc/sys/kernel/random/boot_id").read_bytes())
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
@@ -1319,7 +1338,7 @@ def run(state, code, *, verify_source=None):
         return 1
     result = {"status": "failed", "completed": [], "remaining": list(plan["actions"]),
               "commands": plan["diagnostics"] + plan["argv"],
-              "message": "Batch interrupted or refused. Check terminal output and rescan before repeating any step."}
+              "message": "Administrator operation interrupted. Review Activity and rescan the affected component before repeating any step."}
     if plan.get("kind") == "managed" and plan.get("operation", "install") in ("install", "inspect-recovery"):
         result["operation"] = plan.get("operation", "install")
     if plan.get("operation") == "assign-servers":

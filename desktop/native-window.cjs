@@ -81,6 +81,12 @@ function allowedChange(route, body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
     const keys = Object.keys(body);
     const isReference = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+    if (route === 'managed/tools/repair') return keys.length === 1 && typeof body.version === 'string' &&
+        /^[0-9]+\.[0-9]+\.[0-9]+(?:-dev)?$/.test(body.version);
+    if (route === 'native/rescan') return !keys.length;
+    if (route === 'review/cancel') return keys.length === 2 &&
+        ['managed', 'docker', 'prerequisite', 'service', 'desktop', 'desktop-cleanup', 'maintenance', 'workflow'].includes(body.family) &&
+        typeof body.code === 'string' && /^[A-Za-z0-9_-]{32,64}$/.test(body.code);
     const role = ['local', 'cloud'].includes(body.environment);
     if (['docker/plan', 'backup/restore-agent', 'backup/restore-review', 'backup/key-reminded',
         'desktop/older-data-noted', 'windows-helper/open'].includes(route)) return keys.length === 0;
@@ -136,18 +142,19 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
     let backupOutput;
     let backupReview;
     let choosingPathInput = false;
-    const isolated = session.fromPartition('hcm-desktop');
-    isolated.setPermissionCheckHandler(() => false);
-    isolated.setPermissionRequestHandler((_contents, _permission, accept) => accept(false));
-    isolated.on('will-download', (event) => event.preventDefault());
-    isolated.webRequest.onBeforeRequest((details, done) => {
-        done({ cancel: !details.url.startsWith(ORIGIN + '/') });
-    });
-
     const assets = new Map();
     for (const [url, [filename, type]] of ASSETS) {
         assets.set(url, { body: await readFile(path.join(assetsRoot, filename)), type });
     }
+    const isolated = session.fromPartition('hcm-desktop');
+    isolated.setPermissionCheckHandler(() => false);
+    isolated.setPermissionRequestHandler((_contents, _permission, accept) => accept(false));
+    const denyDownload = event => event.preventDefault();
+    isolated.on('will-download', denyDownload);
+    isolated.webRequest.onBeforeRequest((details, done) => {
+        done({ cancel: !details.url.startsWith(ORIGIN + '/') });
+    });
+
     isolated.protocol.handle('hcm', (request) => {
         const url = new URL(request.url);
         const asset = request.method === 'GET' && url.host === 'desktop' && !url.search && !url.hash
@@ -165,41 +172,64 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         });
     });
 
-    const window = new BrowserWindow({
-        show: false,
-        width: 1200,
-        height: 820,
-        webPreferences: {
-            session: isolated,
-            preload: path.join(__dirname, 'preload.cjs'),
-            sandbox: true,
-            contextIsolation: true,
-            nodeIntegration: false,
-            webSecurity: true,
-            spellcheck: false,
-            devTools: false,
-        },
-    });
-    window.hasPendingFileSelection = () => selections.hasPending(getSession()) ||
-        (pathInput?.session === getSession() && pathInput?.expires > Date.now()) ||
-        (backupOutput?.session === getSession() && (backupOutput.started || backupOutput.expires > Date.now()));
-    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    window.webContents.on('will-navigate', (event) => event.preventDefault());
-    window.webContents.on('will-attach-webview', (event) => event.preventDefault());
-    window.webContents.on('before-input-event', (event, input) => {
-        if (input.key === 'F5' || ((input.control || input.meta) && input.key.toLowerCase() === 'r')) {
-            event.preventDefault();
-        }
-    });
+    const channels = [];
+    const dispose = () => {
+        for (const channel of channels.splice(0)) ipcMain.removeHandler(channel);
+        selections.prune(undefined);
+        isolated.protocol.unhandle('hcm');
+        isolated.webRequest.onBeforeRequest(null);
+        isolated.removeListener('will-download', denyDownload);
+    };
+    let window;
+    try {
+        window = new BrowserWindow({
+            show: false,
+            width: 1200,
+            height: 820,
+            webPreferences: {
+                session: isolated,
+                preload: path.join(__dirname, 'preload.cjs'),
+                sandbox: true,
+                contextIsolation: true,
+                nodeIntegration: false,
+                webSecurity: true,
+                spellcheck: false,
+                devTools: false,
+            },
+        });
+        window.once('closed', dispose);
+        window.hasPendingFileSelection = () => selections.hasPending(getSession()) ||
+            (pathInput?.session === getSession() && pathInput?.expires > Date.now()) ||
+            (backupOutput?.session === getSession() && (backupOutput.started || backupOutput.expires > Date.now()));
+        window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+        window.webContents.on('will-navigate', (event) => event.preventDefault());
+        window.webContents.on('will-attach-webview', (event) => event.preventDefault());
+        window.webContents.on('before-input-event', (event, input) => {
+            if (input.key === 'F5' || ((input.control || input.meta) && input.key.toLowerCase() === 'r')) {
+                event.preventDefault();
+            }
+        });
+    } catch (error) {
+        if (window) window.destroy();
+        else dispose();
+        throw error;
+    }
     function trustedFrame(event) {
         if (window.isDestroyed()) return false;
         const frame = event.senderFrame;
         return event.sender === window.webContents && frame === window.webContents.mainFrame &&
             frame?.url === ORIGIN + '/';
     }
-    for (const channel of [CHANNEL, CHANGE, STORE_READ, STORE_CHANGE, STORE_SAVE, STORE_ARCHIVE, STORE_PICK,
-        STORE_REVIEW_UPLOAD, STORE_UPLOAD, STORE_DISCARD]) ipcMain.removeHandler(channel);
-    ipcMain.handle(CHANNEL, async (event, route) => {
+    function handle(channel, listener) {
+        try {
+            ipcMain.handle(channel, listener);
+            channels.push(channel);
+        } catch (error) {
+            window.destroy();
+            throw error;
+        }
+    }
+    handle(CHANNEL, async (event, route) => {
         const frame = event.senderFrame;
         if (!trustedFrame(event) || !STATUS_ROUTES.has(route)) {
             return { status: 403, payload: { error: 'This request is unavailable in the current HCM session.' } };
@@ -223,7 +253,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             return unavailable;
         }
     });
-    ipcMain.handle(CHANGE, async (event, route, body) => {
+    handle(CHANGE, async (event, route, body) => {
         if (!trustedFrame(event) || !allowedChange(route, body)) {
             return { status: 403, payload: { error: 'This change is unavailable in the current HCM desktop session.' } };
         }
@@ -323,7 +353,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         const parent = [String(directory.dev), String(directory.ino)];
         return (length, digest) => linuxOutput(filename, parent, length, digest);
     }
-    ipcMain.handle(OUTPUT_PICK, async (event, operation) => {
+    handle(OUTPUT_PICK, async (event, operation) => {
         const current = getSession();
         if (!current || !trustedFrame(event) || !ZIP_EXPORTS.includes(operation) || backupOutput?.started) return { status: 'refused' };
         const complete = startFileActivity?.();
@@ -346,7 +376,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             complete?.();
         }
     });
-    ipcMain.handle(OUTPUT_DISCARD, async (event, id) => {
+    handle(OUTPUT_DISCARD, async (event, id) => {
         const entry = backupOutput;
         if (!trustedFrame(event) || entry?.id !== id || entry.started) return;
         backupOutput = undefined;
@@ -378,7 +408,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             }
         }
     }
-    ipcMain.handle(INPUT_PICK, async (event, consumer, operation, review) => {
+    handle(INPUT_PICK, async (event, consumer, operation, review) => {
         const current = getSession();
         const isCurrent = () => current && getSession() === current && trustedFrame(event);
         const appimage = consumer === 'appimage';
@@ -446,7 +476,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             complete?.();
         }
     });
-    ipcMain.handle(INPUT_DISCARD, async (event, id) => {
+    handle(INPUT_DISCARD, async (event, id) => {
         const current = getSession();
         if (!trustedFrame(event) || !pathInput || id !== pathInput.id || current !== pathInput.session) return;
         const entry = pathInput;
@@ -458,7 +488,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             // The transfer expires and is released with its private backend session.
         }
     });
-    ipcMain.handle(EXTERNAL_OPEN, async (event, value) => {
+    handle(EXTERNAL_OPEN, async (event, value) => {
         const target = officialLink(value);
         if (!trustedFrame(event) || !window.isFocused() || !target) return false;
         try {
@@ -468,7 +498,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             return false;
         }
     });
-    ipcMain.handle(BACKUP_REVIEW_DISCARD, async (event, code) => {
+    handle(BACKUP_REVIEW_DISCARD, async (event, code) => {
         const current = getSession();
         if (!trustedFrame(event) || backupReview?.session !== current || backupReview?.code !== code) return;
         backupReview = undefined;
@@ -479,7 +509,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             // The owner can start a fresh review in the same session.
         }
     });
-    ipcMain.handle(STORE_READ, async (event, action, store, relative) => {
+    handle(STORE_READ, async (event, action, store, relative) => {
         const route = storeRoute(action, store, relative);
         if (!route || !trustedFrame(event)) {
             return { status: 403, payload: { error: 'Choose a valid file or folder in the current HCM store.' } };
@@ -495,7 +525,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             return unavailable;
         }
     });
-    ipcMain.handle(STORE_CHANGE, async (event, action, store, relative, body) => {
+    handle(STORE_CHANGE, async (event, action, store, relative, body) => {
         const route = storeRoute(action, store, relative, true);
         if (!route || !trustedFrame(event) || !body || typeof body !== 'object' || Array.isArray(body)) {
             return { status: 403, payload: { error: 'Choose a supported change in the current HCM store.', outcome: 'refused' } };
@@ -545,14 +575,14 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             complete?.();
         }
     }
-    ipcMain.handle(STORE_SAVE, (event, store, relative, source) => {
+    handle(STORE_SAVE, (event, store, relative, source) => {
         if (!trustedFrame(event) || !downloadRoute(store, relative) || typeof source !== 'string' || !/^[a-f0-9]{64}$/.test(source)) {
             return { status: 'refused', message: 'Refresh File System and select a verified file before saving.' };
         }
         return saveOutput(event, relative.split('/').at(-1), (current, output, isCurrent) =>
             receiveStoreDownload(current, store, relative, source, output, isCurrent));
     });
-    ipcMain.handle(STORE_ARCHIVE, (event, store, name, archive, selection) => {
+    handle(STORE_ARCHIVE, (event, store, name, archive, selection) => {
         if (!trustedFrame(event) || !archiveRoute(store, archive) || typeof name !== 'string' ||
             !/^.+\.zip$/i.test(name) || /[<>"|?*/\\:\p{C}]/u.test(name) || Buffer.byteLength(name) > 255) {
             return { status: 'refused', message: 'Review the store archive and choose a valid ZIP name.' };
@@ -560,7 +590,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         return saveOutput(event, name, (current, output, isCurrent) =>
             receiveStoreArchive(current, store, archive, selection, output, isCurrent));
     });
-    ipcMain.handle(STORE_PICK, async (event, store, destination, droppedPaths) => {
+    handle(STORE_PICK, async (event, store, destination, droppedPaths) => {
         if (!trustedFrame(event) || !['imports', 'safe'].includes(store) || typeof destination !== 'string' ||
             (store === 'imports' && !destination)) return { status: 'refused', message: 'Choose a writable store folder.' };
         const current = getSession();
@@ -588,7 +618,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             complete?.();
         }
     });
-    ipcMain.handle(STORE_REVIEW_UPLOAD, async (event, id, store, relative) => {
+    handle(STORE_REVIEW_UPLOAD, async (event, id, store, relative) => {
         const current = getSession();
         const isCurrent = () => current && getSession() === current && trustedFrame(event);
         try {
@@ -605,7 +635,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             return { status: 409, payload: { outcome: 'refused', error: 'The file selection changed. Choose the files and destination again.' } };
         }
     });
-    ipcMain.handle(STORE_UPLOAD, async (event, id, store, relative, approval) => {
+    handle(STORE_UPLOAD, async (event, id, store, relative, approval) => {
         const current = getSession();
         const isCurrent = () => current && getSession() === current && trustedFrame(event);
         if (!isCurrent()) return { status: 403, payload: { outcome: 'refused', error: 'Reopen HCM and select the files again.' } };
@@ -625,13 +655,8 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             complete?.();
         }
     });
-    ipcMain.handle(STORE_DISCARD, (event, ids) => {
+    handle(STORE_DISCARD, (event, ids) => {
         if (trustedFrame(event) && Array.isArray(ids) && ids.length <= 64) selections.discard(ids);
-    });
-    window.once('closed', () => {
-        selections.prune(undefined);
-        isolated.protocol.unhandle('hcm');
-        isolated.webRequest.onBeforeRequest(null);
     });
     try {
         await window.loadURL(ORIGIN + '/');

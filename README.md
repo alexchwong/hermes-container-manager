@@ -26,11 +26,15 @@ Run the app as your regular Linux user. For terminal authentication and reading 
 
 ## Launch the app
 
-On Ubuntu, verify the release checksum and install the matching architecture DEB. On Windows, verify the matching EXE, run it as the ordinary Windows user and choose the Ubuntu WSL2 distribution to manage. The installer deploys the corresponding Linux backend to that distribution. Use the matching installer to deploy to another distribution before switching.
+On Ubuntu, verify the release checksum and install the matching architecture DEB. On Windows, verify the matching EXE, run it as the ordinary Windows user and choose the Ubuntu WSL2 distribution to manage. The installer deploys the corresponding Linux backend to that distribution. To manage another distribution, rerun the matching installer and choose **Add distribution**. Switching checks the installed pair before ending the current session. Use the verified external EXE for repair and Windows Installed apps for removal.
 
 Open **Hermes Container Manager** from the application menu or Start menu. Closing the window hides HCM while its private session stays available. Open the same menu entry to bring the existing window back. The background session continues to use memory and preserves active work. Use **Quit** from the application menu when you are finished.
 
 Before repairing, upgrading or uninstalling HCM, close both Hermes Desktop roles and use **Quit** in HCM. A hidden HCM window still holds the installation open. Windows may stop the old Ubuntu distribution when you Quit or switch, interrupting gateways and other processes in that distro. Save your work and review the downtime prompt.
+
+If Quit or Switch reports unfinished work, close both Desktop roles and cancel any open review. Inspect **Activity**, your backup destination and any recovery notices, then choose **Check again** in System status. If HCM cannot verify that earlier work stopped, save your work before restarting Ubuntu and checking again. An interrupted result leaves the outcome unknown. Review affected files before a fresh attempt.
+
+The independent launchers verify their files against signed evidence offline. If initial setup was busy, close both roles and retry launch. For damaged files, use **Review tools repair** in System status with the same verified release. A repair preserves the previous directory. If verification still fails, use the matching verified native package or the extracted removal command below.
 
 ## Use the app
 
@@ -138,7 +142,7 @@ On Ubuntu, disable LM Link in LM Studio first. HCM records the checksum of `~/.l
 
 Cloud and Local save separate Desktop preferences when their windows close. These include theme, zoom, window layout and supported onboarding dismissals. HCM restores reviewed UI settings into a fresh session, not browser storage, drafts, credentials, connection choices or tool approvals. Older Desktop builds without the shared UI store may remember fewer settings.
 
-After installing the intended HCM ZIP, go to **Managed Hermes → Update Managed Hermes**. A verified update restores both homes automatically. A service update does not upgrade the Agent. If System status reports an incompatible service, use the matching HCM build. You can still launch an eligible environment. A pending restart fingerprint does not block the current session.
+After installing the intended native HCM package, go to **Managed Hermes → Update Managed Hermes**. A verified update restores both homes automatically. A service update does not upgrade the Agent. If System status reports an incompatible service, use the matching HCM build. You can still launch an eligible environment. A pending restart fingerprint does not block the current session.
 
 After restarting LM Studio, check the server in Local Hermes. Changes to the executable, launch or authentication require review.
 

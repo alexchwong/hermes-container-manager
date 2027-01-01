@@ -6,22 +6,14 @@ case "${1-}" in
     *) echo 'Choose Local or Cloud Hermes Desktop from the installed application menu.' >&2; exit 2 ;;
 esac
 
-entry='import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module("hcm.desktop_client",run_name="__main__",alter_sys=True)'
-state=${XDG_STATE_HOME:-$HOME/.local/state}/hermes-config-manager
 case "$(/usr/bin/uname -r)" in
     *[Ww][Ss][Ll]2*)
-        guard=$HOME/.local/state/hcm-package/hcm-package-guard
-        if [ -f "$HOME/.local/state/hcm-package/hcm-managed-tools" ]; then
-            exec "$guard" --private -- /usr/bin/python3 -I "$HOME/.local/state/hcm-package/hcm-managed-tools" role "$@"
-        fi
-        set -- --private -- /usr/bin/python3 -I -c "$entry" "$HOME/.local/share/hermes-container-manager/backend" "$state" "$@"
+        base=$HOME/.local/state/hcm-package
+        set -- --private -- /usr/bin/python3 -I "$base/hcm-managed-tools" role "$@"
         ;;
     *)
-        guard=/var/lib/hcm-package/hcm-package-guard
-        if [ -f /var/lib/hcm-package/hcm-managed-tools ]; then
-            exec "$guard" -- /usr/bin/python3 -I /var/lib/hcm-package/hcm-managed-tools role "$@"
-        fi
-        set -- -- /usr/bin/python3 -I -c "$entry" /usr/lib/hermes-container-manager/backend "$state" "$@"
+        base=/var/lib/hcm-package
+        set -- -- /usr/bin/python3 -I "$base/hcm-managed-tools" role "$@"
         ;;
 esac
-exec "$guard" "$@"
+exec "$base/hcm-package-guard" "$@"

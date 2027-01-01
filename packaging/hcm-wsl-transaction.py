@@ -159,23 +159,40 @@ def worker():
     if "wsl2" not in os.uname().release.lower():
         raise WorkerRefused(REPAIR, "worker-platform")
     system = dict(line.rstrip().split("=", 1) for line in Path("/etc/os-release").read_text().splitlines() if "=" in line)
-    if system.get("ID") != "ubuntu" or system.get("VERSION_ID", "").strip('"') != "24.04":
-        raise WorkerRefused("Choose a supported Ubuntu 24.04 WSL2 distribution.", "worker-platform")
+    command = request()
+    operation, serial = command.get("operation"), command.get("serial")
+    if operation not in {"install", "repair", "remove", "inspect"}:
+        raise GuardRefused(REPAIR)
+    version = system.get("VERSION_ID", "").strip('"')
+    if (system.get("ID", "").strip('"') != "ubuntu" or
+            operation != "remove" and (not re.fullmatch(r"[0-9]{2}\.[0-9]{2}", version)
+                                       or tuple(map(int, version.split("."))) < (24, 4))):
+        raise WorkerRefused("Choose Ubuntu 24.04 or later on WSL2.", "worker-platform")
     home = Path(pwd.getpwuid(owner).pw_dir)
     state = home / ".local/state"
     guard = state / "hcm-package"
     legacy = state / "hermes-config-manager"
     parent = home / ".local/share/hermes-container-manager"
     backend = parent / "backend"
-    command = request()
-    operation, serial = command.get("operation"), command.get("serial")
     if operation != "remove" and not os.access("/usr/bin/openssl", os.X_OK):
         raise WorkerRefused("Install OpenSSL in the selected Ubuntu distribution before deploying HCM.", "worker-openssl")
     intended = command.get("intended")
-    if (operation not in {"install", "repair", "remove"} or not isinstance(serial, str)
-            or not re.fullmatch(r"[a-f0-9]{32}", serial) or
-            (operation != "remove" and (not isinstance(intended, dict) or
-             set(intended) != {"version", "manifest"} or not re.fullmatch(r"[a-f0-9]{64}", intended["manifest"])))):
+    if operation != "remove" and (not isinstance(intended, dict) or set(intended) != {"version", "manifest"}
+            or not re.fullmatch(r"[a-f0-9]{64}", intended["manifest"])
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-dev)?", intended["version"])):
+        raise GuardRefused(REPAIR)
+    if operation == "inspect":
+        with package_guard(guard, owner, maintenance=False):
+            if (owner != command.get("owner") or not intended or read_private(guard, RECEIPT) != intended
+                    or os.path.lexists(guard / MARKER)):
+                raise GuardRefused(REPAIR)
+            verify_backend(backend, intended)
+            for name in ("hcm-package-guard", "hcm-desktop-role", "hcm-managed-tools"):
+                if (guard / name).read_bytes() != (backend / "packaging" / name).read_bytes():
+                    raise GuardRefused(REPAIR)
+            respond("verified")
+        return
+    if not isinstance(serial, str) or not re.fullmatch(r"[a-f0-9]{32}", serial):
         raise GuardRefused(REPAIR)
     transition = {"operation": operation, "serial": serial, "intended": intended}
     with ExitStack() as locks:
@@ -217,6 +234,24 @@ def worker():
             if not pending:
                 raise GuardRefused(REPAIR)
             verify_backend(backend, intended)
+        if command.get("finalizeOnly"):
+            # The old first install had deployed everything before the host
+            # registration failed. Never stage or execute its payload again.
+            if (operation != "install" or not known or read_private(guard, RECEIPT) != intended
+                    or (pending and (not applied or previous is not None))
+                    or os.path.lexists(prior) or os.path.lexists(staged)):
+                raise GuardRefused(REPAIR)
+            verify_backend(backend, intended)
+            respond("deployed", owner=owner, receipt=intended)
+            if request() != {"phase": "release"}:
+                return
+            if pending:
+                with directory_handle(guard, owner) as directory:
+                    os.unlink(MARKER, dir_fd=directory)
+                    os.fsync(directory)
+            respond("complete")
+            sys.stdin.buffer.read(1)
+            return
         respond("ready", owner=owner, receipt=previous)
         if request() != {"phase": "arm"}:
             return
@@ -253,11 +288,13 @@ def worker():
             if not os.path.lexists(backend):
                 os.rename(staged, backend)
             verify_backend(backend, intended)
-            for name in ("hcm-package-guard", "hcm-desktop-role", "hcm-managed-tools"):
+            fixed = {name: name for name in ("hcm-package-guard", "hcm-desktop-role", "hcm-managed-tools")}
+            fixed[f"managed-tools-v{intended['version']}.json"] = "managed-tools-sha256.json"
+            for name, source in fixed.items():
                 with tempfile.NamedTemporaryFile(dir=guard, prefix=".tool-", delete=False) as output:
                     private = Path(output.name)
-                    os.fchmod(output.fileno(), 0o700)
-                    output.write((backend / "packaging" / name).read_bytes())
+                    os.fchmod(output.fileno(), 0o600 if name.endswith(".json") else 0o700)
+                    output.write((backend / "packaging" / source).read_bytes())
                     output.flush()
                     os.fsync(output.fileno())
                 os.replace(private, guard / name)

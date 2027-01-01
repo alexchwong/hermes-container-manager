@@ -97,7 +97,7 @@ class DesktopSessionTest(unittest.TestCase):
         credentials = (f"Host: {self.authority}\r\nOrigin: hcm://desktop\r\n"
                        f"X-HCM-Token: {self.ready['token']}\r\nContent-Type: application/json\r\n")
         direct = f"POST /api/hcm-update/plan HTTP/1.0\r\n{credentials}Content-Length: 2\r\n\r\n{{}}"
-        self.assertEqual(self.request(direct), 409)
+        self.assertEqual(self.request(direct), 404)
         body = '{"operation":"upgrade"}'
         status, plan = self.request(f"POST /api/workflow/plan HTTP/1.0\r\n{credentials}"
                                     f"Content-Length: {len(body)}\r\n\r\n{body}", with_body=True)
@@ -200,6 +200,43 @@ class DesktopSessionTest(unittest.TestCase):
                     self.assertEqual(int(response.readline().split()[1]), 200)
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for the desktop host connection")
+    def test_pinned_read_during_slow_adoption(self):
+        self.finish_backend(self.backend)
+        marker = self.state / "checking"
+        def command(**kwargs):
+            return [sys.executable, "-c", """
+from pathlib import Path
+import sys, time
+from hcm import desktop_session, server
+home, state = map(Path, sys.argv[1:])
+desktop_session.__file__ = str(home / "hcm/desktop_session.py")
+(home / "managed-tools").mkdir()
+server.inventory.managed_installation = lambda: "Installed"
+def slow(app):
+    (state / "checking").touch()
+    for _ in range(120):
+        if (state / "finish").exists():
+            return
+        time.sleep(.1)
+server.adopt_managed_tools = slow
+desktop_session.serve_desktop(home, state, "Native Ubuntu")
+""", str(self.home), str(self.state)]
+        self.backend_command = command
+        backend, ready = self.start_backend()
+        try:
+            deadline = time.monotonic() + 4
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(marker.exists())
+            probe = """const ready = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+require("./desktop/session-request.cjs").sessionRequest(ready, "/api/workflow/result")
+.then(reply => console.log(reply.status));"""
+            result = subprocess.run(["node", "-e", probe], input=json.dumps(ready),
+                                    capture_output=True, text=True, timeout=5, check=True)
+            self.assertEqual(result.stdout.strip(), "200")
+        finally:
+            (self.state / "finish").touch()
+
     def test_node_checks_the_pipe_pin_before_sending_the_request(self):
         probe = r"""
 const fs = require('node:fs');

@@ -602,6 +602,27 @@ class PrivilegeTest(unittest.TestCase):
                 self.assertNotIn("private output", record.read_text())
 
     @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
+    def test_policy_interruption_survives_terminal_exit(self):
+        for failure, ticket in ((EOFError("private"), 0), (OSError("private"), 1)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory)
+                plan = {**privilege.with_sudo([["/usr/bin/false"]], "Test"), "kind": "managed"}
+                code = privilege.code_for(plan)
+                record = state / f"privilege-{code}.json"
+                privilege.write_record(record, {"status": "pending", "plan": plan})
+                with (patch("builtins.open", mock_open()), patch("builtins.print"), patch("signal.signal"),
+                      patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+                      patch.object(privilege, "current_plan", return_value=plan),
+                      patch.object(privilege, "verify_policy", side_effect=failure),
+                      patch.object(privilege, "invoke", return_value=result(ticket))):
+                    self.assertEqual(privilege.run(state, code), 1)
+                saved = json.loads(record.read_text())
+                self.assertIn("Review Activity and rescan", saved["message"])
+                self.assertNotIn("private", saved["message"])
+                self.assertEqual("sudo -k" in saved["message"], bool(ticket))
+                self.assertEqual(saved["completed"], [])
+
+    @unittest.skipIf(os.getuid() == 0, "The privileged popup runner requires a regular user")
     def test_failed_step_saves_safe_reason_and_clears_ticket_without_dismissal(self):
         import json
         from pathlib import Path

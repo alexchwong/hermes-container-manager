@@ -92,32 +92,16 @@
   }
   const nativeSession = window.hcmDesktop;
   async function api(path, body) {
-    const headers = {};
-    const request = { headers };
-    if (body !== undefined) {
-      headers["Content-Type"] = "application/json";
-      request.method = "POST";
-      request.body = JSON.stringify(body);
-    }
     let response, payload;
     try {
-      if (nativeSession) {
         const result = body === undefined ? await nativeSession.read(path) : await nativeSession.change(path, body);
         response = { status: result.status, ok: result.status >= 200 && result.status < 300 };
         payload = result.payload;
-      } else {
-        response = await fetch("/api/" + path, request);
-      }
     } catch {
-      throw Error(
-        nativeSession ? "HCM is unreachable. Reopen the desktop application and check Activity before retrying a change."
-          : "HCM is unreachable. Check the terminal and reopen the launch URL. Check Activity before retrying a change.",
-      );
+      throw Error("HCM is unreachable. Reopen the desktop application and check Activity before retrying a change.");
     }
     if (response.status === 403)
-      throw Error(nativeSession ? "This request is unavailable in the current HCM desktop session."
-        : "Session disconnected. Open the private launch URL from the running HCM terminal.");
-    if (!nativeSession) payload = await response.json();
+      throw Error("This request is unavailable in the current HCM desktop session.");
     if (!response.ok) {
       const error = Error(
         payload?.error || "Request refused. Reopen HCM and check Activity before retrying.",
@@ -161,13 +145,10 @@
   const valid = (ref) => typeof ref === "string" && /^[a-f0-9]{64}$/.test(ref);
   const root = (store) => "files/status?store=" + store + "&path=";
   const rowFor = (role, status = boundary) => status?.environments?.find((r) => r.environment === role);
-  const restart =
-    "HCM restarts at a new address. Verify the running version and review remaining steps there. If no tab opens on Windows, reopen HCM from the same distro’s Start menu entry. Never repeat an unconfirmed change.";
   const changed = "Evidence changed or expired. Cancel, check again and open a fresh review.";
   function requireMatch(ok) {
     if (!ok) throw Error(changed);
   }
-
   // One in-flight read per source. A return during a read invalidates its
   // result and schedules a single follow-up, independently of slow engines.
   function refreshSource(path, accept) {
@@ -196,7 +177,6 @@
     data.verifyPurgeOnInstall,
     data.managedRemovalMode,
     data.serviceVersion,
-    data.hcmRestartRequired,
     data.managedUpdatePending,
     data.appVersion,
     data.desktopVersion,
@@ -214,10 +194,10 @@
   let olderDesktopNotice = false, notingOlderDesktop = false;
   const statusStale = () => overviewStale || (installed() && boundaryStale);
   const staleMessage = "Status is stale. Installation or service status could not be verified. Check the connection and return to this window to refresh before continuing.";
-  const freshForReview = ({ body, inspection }, hcmOnly) =>
-    !overviewStale && (!statusStale() || hcmOnly ||
+  const freshForReview = ({ body, inspection }) =>
+    !overviewStale && (!statusStale() ||
       ["inspect-recovery", "inspect-storage", "recheck"].includes(body?.operation) ||
-      (inspection && inspection === recovery && !boundary?.incident && !data.hcmRestartRequired && !uncertain));
+      (inspection && inspection === recovery && !boundary?.incident && !uncertain));
   const inspected = (record, current = () => true) => ({
     inspection: record,
     current: () => recovery === record && current(),
@@ -301,9 +281,7 @@
       const steps = p.steps?.map(workflowStep);
       if (p.operation !== body.operation || p.stage !== "review" || !steps?.length) return false;
       if (p.operation === "upgrade")
-        return p.components?.hcm?.eligible
-          ? same(steps, ["hcm"])
-          : same(steps, ["update"]);
+        return same(steps, ["update"]);
       return (
         p.operation === "setup" &&
         steps.every((s) =>
@@ -415,7 +393,6 @@
       return line(componentNames[name] || name, changes && name === "service" ? "Update reviewed below" :
         changes && version.available ? installedVersion + " → " + version.available : installedVersion);
     }).join("");
-    const hcmStep = plan.steps?.some((step) => step.kind === "hcm");
     const serviceStep = plan.operation === "update" && family === "managed" || plan.steps?.some(step => step.operation === "update");
     const desktopStep = plan.steps?.find(step => step.kind === "desktop");
     const updateEvidence = (serviceStep && data.serviceVersion === "different" ?
@@ -426,16 +403,15 @@
       ? plan.steps
           .map(
             (step, i) =>
-              `<h3>${i + 1}. ${esc(({ hcm: "Update HCM", desktop: "Install or update Hermes Desktop",
+              `<h3>${i + 1}. ${esc(({ desktop: "Install or update Hermes Desktop",
                 install: "Install Managed Hermes", update: "Update managed service" })[workflowStep(step)] || workflowStep(step))} ${esc(step.release?.version)}</h3>${describe(step)}`,
           )
           .join("")
       : describe(plan);
     dialog.innerHTML = `<h2 id="review-title">${esc(title)}</h2>${note}${versions}${updateEvidence}${details}
-      ${hcmStep ? desc(restart) : ""}
       ${started === null ? desc("The original review deadline is unavailable here. HCM checks it when you respond.") : ""}
       <p role="alert"></p><div class="hc-actions"><button class="hc-btn" autofocus>Cancel</button>
-      <button class="hc-btn ${spec.destructive ? "hc-danger" : "hc-primary"}" data-confirm>${esc(spec.confirm || (hcmStep ? "Update HCM" : verbs[body?.operation] || title))}</button></div>`;
+      <button class="hc-btn ${spec.destructive ? "hc-danger" : "hc-primary"}" data-confirm>${esc(spec.confirm || (verbs[body?.operation] || title))}</button></div>`;
     const entry = (review = {
       ...spec,
       plan,
@@ -443,7 +419,7 @@
       deadline: plan.steps?.some(s => s.setup?.deadline) && data.setupExpires
         ? Math.min(data.setupExpires, started === null ? Infinity : started + 600000)
         : started === null ? null : started + 600000,
-      hasFreshEvidence: () => freshForReview(spec, hcmStep),
+      hasFreshEvidence: () => freshForReview(spec),
       current: () => same(stamp, identity()) &&
         (!plan.steps?.some(s => s.setup?.mode === "resume") || canResume()) && (!protectedAction || available(false)) && current(),
     });
@@ -463,20 +439,22 @@
         notice(error.message + " Open a fresh review to continue.");
       else lost(entry);
     };
-    const cancel = () => {
+    const cancel = (after) => {
       if (busy || review !== entry) return;
       foreground(async () => {
-        if (family === "workflow") {
+        if (family) {
           try {
-            const reply = await api("workflow/cancel", { code: plan.code });
+            const reply = await api("review/cancel", { family, code: plan.code });
             requireMatch(reply.status === "cancelled");
             if (plan.steps?.some(step => step.setup?.deadline)) data.setupMode = "check";
             failedGroup = null;
           } catch (error) {
-            return refuse(error);
+            dialog.querySelector("[role=alert]").textContent = guide(error.message);
+            return;
           }
         }
         closeReview();
+        if (typeof after === "function") return after();
         notice("Cancelled. Open a new review to continue.");
       });
     };
@@ -489,12 +467,10 @@
       const link = document.createElement("button");
       link.className = "hc-btn";
       link.textContent = "Cancel and view Kanban dispatch";
-      link.onclick = () => {
-        if (busy || review !== entry) return;
-        closeReview();
+      link.onclick = () => cancel(() => {
         navigate(0);
         openDispatch(view.querySelector('[data-key="Kanban dispatch"]'));
-      };
+      });
       dialog.append(link);
     }
     const apply = () =>
@@ -650,8 +626,7 @@
   const combinedBackup = "portable-create-export";
   const inspectStatus = "Review recovery";
   const combinedLabel = "Create and export backup";
-  const combinedCopy = nativeSession ? "An encrypted copy goes to the new destination selected in HCM." :
-    "An encrypted copy goes to a new file you choose in the terminal.";
+  const combinedCopy = "An encrypted copy goes to the new destination selected in HCM.";
   const protectedOriginal = "Back up both homes, Library and Safe. The protected backup stays.";
   const stopCopy = "Stop managed sessions and the Library copier. Both gateways stay stopped.";
   const zipPlanWarning = "Encrypted backup. Review replacements and sign-in requirements.";
@@ -772,15 +747,14 @@
       body.choice === "keep" ? "Keep the restored files as shown and finish cleanup." : "Recover the reviewed interrupted restore.",
       ["Resume with the Agent recorded for this restore."], [zipPlanWarning]);
     if (op === "portable-export") return fields(
-      nativeSession ? "Copy the reviewed ZIP to the new owner file selected in HCM." :
-        "Copy the reviewed ZIP to a new owner file selected privately in the terminal.",
+      "Copy the reviewed ZIP to the new owner file selected in HCM.",
       ["Verify the portable backup with the recorded Agent."],
       ["Encrypted backup. Keep the backup key file separate from your backups."]);
     return false;
   }
   async function request(spec) {
     const { family, body, current, guard } = spec;
-    if (nativeSession && ["portable-export", combinedBackup].includes(body.operation) && !spec.selectedOutput) {
+    if (["portable-export", combinedBackup].includes(body.operation) && !spec.selectedOutput) {
       const selected = await nativeSession.pickBackupOutput(body.operation);
       if (selected.status === "cancelled") return;
       if (selected.status !== "selected") throw Error(selected.message || "Choose a new destination for the encrypted ZIP.");
@@ -791,7 +765,6 @@
       }
     }
     if (spec.chooseDesktop) {
-      if (nativeSession) {
         choosingDesktopFile = true;
         let selected;
         try {
@@ -802,22 +775,12 @@
         if (selected.status === "cancelled") return;
         if (selected.status !== "selected") throw Error(selected.message || "Choose a matching official AppImage.");
         try {
-          return await request({ ...spec, chooseDesktop: false, body: { ...body, source: selected.id } });
+          return await request({ ...spec, chooseDesktop: false, selectedInput: selected.id, body: { ...body, source: selected.id } });
         } finally {
-          await nativeSession.discardPathInput(selected.id);
+          if (review?.selectedInput !== selected.id) await nativeSession.discardPathInput(selected.id);
         }
-      }
-      choosingDesktopFile = true;
-      try {
-        const {source} = await api("desktop/choose", {});
-        if (!source) return;
-        body.source = source;
-      } finally {
-        choosingDesktopFile = false;
-      }
     }
     if (spec.chooseBackup) {
-      if (nativeSession) {
         const selected = await nativeSession.pickPortableZip(body.operation);
         if (selected.status === "cancelled") return;
         if (selected.status !== "selected") throw Error(selected.message || "Choose a portable ZIP.");
@@ -826,10 +789,6 @@
         } finally {
           if (review?.selectedInput !== selected.id) await nativeSession.discardPathInput(selected.id);
         }
-      }
-      const { source } = await api("backup/choose", {});
-      if (!source) return;
-      body.source = source;
     }
     if (spec.reviewDestination === "installed") {
       const { reference } = await api("backup/restore-review", {});
@@ -850,7 +809,7 @@
     const before = identity();
     await core();
     requireMatch(same(before, identity()) && (!current || current()));
-    if (!freshForReview(spec, body.operation === "upgrade" && hcmUpdate())) throw Error(staleMessage);
+    if (!freshForReview(spec)) throw Error(staleMessage);
     await guard?.();
     const started = Date.now();
     let plan;
@@ -862,7 +821,7 @@
       return;
     }
     requireMatch(same(before, identity()) && (!current || current()));
-    if (nativeSession && plan.nativeKeyRequired) {
+    if (plan.nativeKeyRequired) {
       const key = await nativeSession.pickBackupKey(body.operation, plan.code);
       if (key.status !== "selected") await nativeSession.discardBackupReview(plan.code);
       if (key.status === "cancelled") return;
@@ -871,16 +830,11 @@
     }
     if (spec.reviewDestination && !spec.direct) requireMatch(directPlan(body, plan));
     if (family === "workflow") {
-      if (body.operation === "upgrade" && hcmUpdate() && plan.stage === "review")
-        requireMatch(plan.components?.hcm?.eligible && plan.steps?.[0]?.release?.version === releases.hcm.latest);
       if (spec.firstInstall) return firstInstall(plan, started);
-      if ((spec.serviceUpdate || spec.hcmRelease) && plan.stage === "review") {
+      if (spec.serviceUpdate && plan.stage === "review") {
         const step = plan.steps?.[0];
-        requireMatch(matches(family, body, plan) && (spec.hcmRelease ?
-          plan.components?.hcm?.eligible && step.releaseReference === spec.hcmRelease.reference &&
-            step.release?.version === spec.hcmRelease.latest &&
-            step.effect === "Replace HCM, preserve the previous package, relaunch and rescan. Review service and Desktop separately." :
-          !plan.components?.hcm?.eligible && step.reference === spec.serviceUpdate &&
+        requireMatch(matches(family, body, plan) && (
+          step.reference === spec.serviceUpdate &&
             plan.components?.service?.reference === step.reference && directPlan({operation: "update"}, step)));
         const entry = {...spec, plan};
         try {
@@ -967,7 +921,7 @@
         requireMatch(available() && data.serviceVersion === "current" && data.desktopPackageStatus === "absent");
       } else {
         requireMatch(data.managedInstallation === "Missing" && !data.managedServiceInstalled &&
-          !data.hcmRestartRequired && !data.managedUpdatePending && !boundary?.incident && !uncertain &&
+          !data.managedUpdatePending && !boundary?.incident && !uncertain &&
           !data.managedRetained && !data.managedRemovalMode &&
           (recovery ? recovery.state === "absent" : next !== "install"));
       }
@@ -1023,8 +977,7 @@
     if (entry.body.operation === combinedBackup)
       return notice("The backup or export may have finished. Review recovery and check storage, and inspect the selected destination privately before exporting again.");
     notice(
-      "Unconfirmed result. Check the terminal, current status and recovery records before retrying. " +
-        (entry.plan?.steps?.some((s) => s.kind === "hcm") ? restart : ""),
+      "Unconfirmed result. Check Activity, current status and recovery before retrying.",
     );
   }
   function stage(p, started, operation = p.operation) {
@@ -1040,7 +993,7 @@
         {
           family: "workflow",
           body: { operation },
-          title: operation === "upgrade" ? (p.components?.hcm?.eligible ? "Update HCM" : "Update Managed Hermes") :
+          title: operation === "upgrade" ? "Update Managed Hermes" :
             p.steps.length === 1 && p.steps[0].kind === "desktop" ? "Next: Install Hermes Desktop" :
             p.steps.some(s => s.setup?.mode === "resume") ? "Resume installation" :
             p.installation !== "Missing" && p.steps.every(s => ["docker", "bubblewrap", "xephyr", "nftables"].includes(s.kind)) ? "Repair prerequisites" : "Install Managed Hermes",
@@ -1071,7 +1024,6 @@
           uncertain = entry.family;
           return setupStopped(p);
         }
-        if (entry.plan?.steps?.some((s) => s.kind === "hcm") && p.status === "verified") return notice(restart);
         if (p.status === "interrupted") {
           if (entry.body.operation === combinedBackup || !p.message) return lost(entry);
           uncertain = entry.family;
@@ -1182,7 +1134,7 @@
       pending: "Pending", running: "Pending", waiting: "Pending", "login pending": "Pending",
       "restart required": "Pending restart", interrupted: "Interrupted", uncertain: "Uncertain", restored: "Restored",
       launched: "Launched", "installed with findings": "Installed with findings"};
-    const categories = {privilege: "Managed change", service: "User service", vendor: "Installation",
+    const categories = {workflow: "Guided operation", "workflow-step": "Guided step", privilege: "Managed change", service: "User service", vendor: "Installation",
       "agent-operation": "Agent change", "model-operation": "Model change", desktop: "Desktop installation"};
     const rows = Array.isArray(report?.operations) ? report.operations.filter(row =>
       row && /^[a-f0-9]{12}$/.test(row.id) && Number.isFinite(Date.parse(row.updatedAt)) &&
@@ -1340,7 +1292,6 @@
     !data.managedRetained &&
     !data.managedRemovalMode &&
     !data.managedUpdatePending &&
-    !data.hcmRestartRequired &&
     (!recovery || recovery.state === "installed") &&
     !uncertain;
   const check = () =>
@@ -1348,6 +1299,7 @@
       "Check again",
       async () => {
         await refresh();
+        await api("native/rescan", {});
         if (uncertain) {
           const result = await api(uncertain + "/result");
           notice(
@@ -1529,9 +1481,22 @@
         (olderDesktopNotice ? small("Earlier managed Desktop files can be removed with the HCM version that made them.") : "") +
         line("HCM", release(data.appVersion, "hcm"), "box") +
         line("Service compatibility", data.serviceVersion) +
+        (data.toolsStatus === "unavailable" ?
+          desc("Close both Desktop windows and retry launch. For a damaged copy, repair with the same verified version.") +
+          button("Review tools repair", () => {
+            const version = data.appVersion;
+            present({title: "Repair managed tools", confirm: "Repair tools", body: {},
+              current: () => data.appVersion === version && data.toolsStatus === "unavailable",
+              note: desc("Replace the active tools with verified version " + version + ". The previous directory is preserved."),
+              submit: async () => {
+                await api("managed/tools/repair", {version});
+                await core();
+                notice("Managed tools repaired.");
+              }}, {}, Date.now());
+          }) : data.toolsStatus ? line("Managed tools", data.toolsStatus) : "") +
         actions(
           check(),
-          nativeSession && releases.hcm?.url ?
+          releases.hcm?.url ?
             '<a class="hc-btn" data-hcm-external href="' + esc(releases.hcm.url) + '">HCM release notes</a>' : "",
           button("Compare Agent", () => discover("managed-agent")),
           ...agentVersionActions(),
@@ -1572,7 +1537,7 @@
           ),
       );
     }
-    const offlineRecord = boundaryStale && !overviewStale && !uncertain && !data.hcmRestartRequired &&
+    const offlineRecord = boundaryStale && !overviewStale && !uncertain &&
       (["installed", "maintenance", "update", "cleanup"].includes(r?.state) ||
         (r?.mode === "keep" && (r.state === "legacy-removing" || r.clientPending)));
     if (!offlineRecord && boundary?.folderIssue)
@@ -1626,7 +1591,6 @@
       else if (r.resume) action = resumeStorage(r) || action;
       return card(line("Interrupted maintenance", r.phase || r.resume) + action + inspect());
     }
-    if (data.hcmRestartRequired) return card(desc(restart) + check());
     if (uncertain || (!offlineRecord && (boundary?.updateCleanup || boundary?.updateVerification)) || data.managedUpdatePending)
       return card(
         desc("Unfinished or unconfirmed work. Finish any terminal activity and inspect the recorded state.") +
@@ -1635,13 +1599,12 @@
     return "";
   }
   const keepContext = () => !overviewStale && !data.managedServiceInstalled && !data.managedRemovalMode &&
-    data.desktopPackageStatus === "absent" && !data.managedUpdatePending && !data.hcmRestartRequired &&
+    data.desktopPackageStatus === "absent" && !data.managedUpdatePending &&
     !uncertain && !boundary?.incident;
   const publicKeep = () => keepContext() && data.managedInstallation === "Missing" && data.managedRetained === "retained";
   // An uninstall hint can restore the landing screen, never storage or purge authority.
   const keepLanding = () => keepContext() && data.retainedLanding && !recovery;
   const showKeep = () => keepLanding() || publicKeep() || (keepContext() && keepScreen?.checking && data.retainedKeepHint);
-
   function retainedAgentReuse() {
     const image = ["retained", "backups-only"].includes(storage?.detailState) && !statusStale() &&
       storage.agentImages?.find(item => item.use === "retained");
@@ -1701,11 +1664,10 @@
       (keepIntent ? line("Selected", choices.find(([op]) => keepIntent === op)[1]) : "") + next +
       desc("After reinstall, check Desktop, renew Local approval and review automatic task settings. Use Storage & Backups for external ZIP restore."));
   }
-
   function setup() {
     if (keepLanding() || (keepScreen && showKeep()) || (publicKeep() && !recovery && valid(data.reuseReference))) return keepChoices();
     const postPurge = data.postPurgeReference;
-    if (!overviewStale && !uncertain && !data.hcmRestartRequired && valid(postPurge) &&
+    if (!overviewStale && !uncertain && valid(postPurge) &&
         (!recovery || recovery.state === "backups-only" && recovery.reference === postPurge && !recovery.choice))
       return card("<h2>Local and Cloud Hermes</h2>" +
         desc("Retained data was deleted. Install with empty homes and stores. Existing backups stay. " + retainedAgentReuse()) +
@@ -1779,7 +1741,7 @@
   }
   const canResume = () => !overviewStale && data.setupMode === "resume" && data.setupExpires > Date.now();
   const canVerifyPurgeOnInstall = () => !overviewStale && !uncertain && !recovery &&
-    !data.hcmRestartRequired && data.verifyPurgeOnInstall === true;
+    data.verifyPurgeOnInstall === true;
   let scanMessage = "";
   async function rescanSetup() {
     scanMessage = "Scanning installation…";
@@ -1844,14 +1806,11 @@
     );
   }
   function grouped(title, operation) {
-    const hcmRelease = operation === "upgrade" && hcmUpdate() ? releases.hcm : null;
-    return (hcmRelease ? line("HCM version", `${data.appVersion} → ${hcmRelease.latest}`) +
-      desc("HCM keeps the previous package. Relaunch HCM after the update. Review service and Desktop separately.") : "") + button(title, () => {
-      const serviceUpdate = operation === "upgrade" && !hcmRelease ? boundary?.serviceUpdateReference : null;
-      if (operation === "upgrade") requireMatch(valid(hcmRelease?.reference ?? serviceUpdate));
-      const current = serviceUpdate ? () => !hcmUpdate() && available() &&
-        boundary.serviceUpdateReference === serviceUpdate : hcmRelease ? () => same(releases.hcm, hcmRelease) : null;
-      return request({family: "workflow", body: {operation}, title, hcmRelease, serviceUpdate, current});
+    return button(title, () => {
+      const serviceUpdate = operation === "upgrade" ? boundary?.serviceUpdateReference : null;
+      if (operation === "upgrade") requireMatch(valid(serviceUpdate));
+      const current = serviceUpdate ? () => available() && boundary.serviceUpdateReference === serviceUpdate : null;
+      return request({family: "workflow", body: {operation}, title, serviceUpdate, current});
     }, "box", "hc-primary");
   }
   function mainPanel() {
@@ -1861,12 +1820,9 @@
       card("<h2>Desktop receipt needs recovery</h2>" + desktopAction("recover")) : "";
     const rolesVisible = installed() && !data.managedRetained &&
       (!data.setupFailure || (!statusStale() && checked(boundary)));
-    const hcmOnly = !blocked && hcmUpdate() && !overviewStale &&
-      !data.managedRetained && !data.managedRemovalMode && (!recovery || ["absent", "installed"].includes(recovery.state)) &&
-      (data.managedInstallation === "Missing" || (rolesVisible && !compatible()));
     const body = blocked
       ? blocked + (rolesVisible ? roleCard("cloud") + roleCard("local") : "")
-      : (hcmOnly ? card(actions(grouped(hcmUpdate() ? "Update HCM" : "Update Managed Hermes", "upgrade"))) : "") +
+      :
         (rolesVisible && (!recovery || recovery.state === "installed")
           ? roleCard("cloud") + roleCard("local") + maintenance()
           : setup());
@@ -1971,7 +1927,6 @@
   }
   const newer = "Newer version available";
   const offer = () => releases["desktop-linux"];
-  const hcmUpdate = () => !nativeSession && releases.hcm?.status === "Update available" && !!releases.hcm.latest;
   const official = () =>
     offer()?.latest &&
     offer().status === "Official Linux package identified. Verify package bytes before installation.";
@@ -1982,34 +1937,23 @@
       !available() ||
       !failedGroup ||
       !valid(boundary.serviceUpdateReference) ||
-      !same(failedGroup, [identity(), releases.hcm, offer()])
+      !same(failedGroup, [identity(), offer()])
     )
       return;
-    const h = releases.hcm,
-      d = offer();
-    const missing = h?.status === "Unavailable" && h.latest === null;
-    const noDesktop = d?.status === "Official Linux release metadata unavailable." && d.latest === null;
-    if (
-      data.serviceVersion === "different" &&
-      (missing || (h?.latest && h.status === "No update available" && noDesktop))
-    )
-      return "service";
+    if (data.serviceVersion === "different") return "service";
   }
   function upgradeFailed(error) {
     failedGroup =
       error.status === 409 && !/in progress|terminal is running/i.test(error.message)
-        ? [identity(), releases.hcm, offer()]
+        ? [identity(), offer()]
         : null;
     notice(
       error.message +
-        (hcmUpdate()
-          ? " HCM must be first. Check real paths, links, ownership and sharing of all three directories. Only for your own personal, unlinked directories where removing shared write access is safe, run chmod go-w ~/.local ~/.local/share ~/.local/share/hermes-config-manager then Check again. Otherwise consult the installation owner."
-          : " Check release metadata, service compatibility and recovery. Check again before another group review."),
+        " Check service compatibility and recovery. Check again before another group review.",
     );
   }
   async function directGuard(kind) {
     requireMatch(fallback() === kind);
-    await discover("hcm");
     await core();
     requireMatch(fallback() === kind);
     const safe = await api(root("safe"));
@@ -2045,7 +1989,7 @@
         operation === "recover" ? "" : button("Select AppImage", () => start(true)));
   }
   const desktopReceiptRecovery = () => data.desktopPackageStatus === "unverified" &&
-    !data.hcmRestartRequired && !data.managedUpdatePending && data.managedRetained !== "removing" &&
+    !data.managedUpdatePending && data.managedRetained !== "removing" &&
     (!recovery || !["maintenance", "removing", "legacy-removing", "incident"].includes(recovery.state));
   function agentVersionActions() {
     const reference = boundary?.agentSwitch?.reference;
@@ -2150,14 +2094,14 @@
         "Stop managed work and remove both runtimes, service and Desktop. HCM and independent software stay. Keep both homes including Imports, Library, Safe, assignments, private archives and backups. No new permanent ZIP. Local approval resets.",
       ) +
       desc(dispatch) + desc(uninstallStartup) + (data.desktopPackageStatus === "unverified" ? desc(unverifiedDesktop) : "");
-    const upgrade = hcmUpdate() || data.serviceVersion === "different";
+    const upgrade = data.serviceVersion === "different";
     return (
       (upgrade
         ? card(
-            (hcmUpdate() ? "<h2>Manager update</h2>" : "<h2>Update Managed Hermes</h2>") +
+            "<h2>Update Managed Hermes</h2>" +
               (data.serviceVersion === "different" ? desc("Review the service update before changing assignments, using installed storage controls or managing affected automatic startup settings. The update stops both environments and temporarily saves both homes including credentials in a private ZIP. Allow about three times their combined size in free space.") : "") +
               actions(
-                upgrade ? grouped(hcmUpdate() ? "Update HCM" : "Update Managed Hermes", "upgrade") : "",
+                upgrade ? grouped("Update Managed Hermes", "upgrade") : "",
                 direct
                   ? button("Update managed service", () =>
                       request({
@@ -2195,7 +2139,6 @@
       )
     );
   }
-
   function sessionKey(r) {
     return (
       r && [
@@ -2228,7 +2171,7 @@
   const runningReview = (r) =>
     installed() && compatible() && checked(boundary) && r?.running === true &&
     !data.managedRetained && !data.managedRemovalMode && !data.managedUpdatePending &&
-    !data.hcmRestartRequired && !boundary.updateCleanup && !boundary.updateVerification &&
+    !boundary.updateCleanup && !boundary.updateVerification &&
     !uncertain && (!recovery || recovery.state === "installed");
   const canStop = (r) => !statusStale() && runningReview(r) && valid(r.stopReference);
   function ready(r) {
@@ -2580,7 +2523,6 @@
       ? "Read/write /library/files/" + name + "/ · No Safe access"
       : "Read/write /safe/files/" + name + "/ · Read-only Cloud references are listed separately";
   }
-
   const managedStatusRoute = "files/status?store=library&path=";
   function markdown(text) {
     const output = [];
@@ -2623,7 +2565,6 @@
     flush();
     return output.join("");
   }
-
   const fileStores = new Map(
     Object.keys(stores).map((store) => [
       store,
@@ -2640,7 +2581,6 @@
   const rowHeight = 34;
   const fileParent = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
   const fileJoin = (parent, name) => (parent ? parent + "/" + name : name);
-
   const fileLimit = 256 * 1024 * 1024;
   const moveLimit = 256 * 1024;
   let currentStore = "library",
@@ -2651,13 +2591,12 @@
     fileOperation,
     filePicker,
     fileDrag;
-
   async function fileApi(action, store, path, options = {}) {
     const mount = explorer;
     if (!mount || fileIdentity !== boundary?.reference || uncertain)
       throw Error("File access changed. Check Managed Hermes and refresh the destination.");
     if (options.body !== undefined && !filesCurrent()) throw Error(staleMessage);
-    if (nativeSession) {
+    {
       const changing = ["move", "delete", "folder"].includes(action) && typeof options.body === "string";
       const selecting = ["review", "upload"].includes(action) && typeof options.selection === "string";
       if (!changing && !selecting && (!["list", "preview"].includes(action) || options.body !== undefined)) {
@@ -2683,62 +2622,7 @@
       }
       return result.payload;
     }
-    const target = new URLSearchParams({ store, path });
-    const headers = {};
-    if (options.approval) headers["X-HCM-Upload-Approval"] = options.approval;
-    let response, body;
-    try {
-      response = await fetch("/api/files/" + action + "?" + target, {
-        method: options.body === undefined ? "GET" : "POST",
-        headers,
-        body: options.body,
-        signal: options.signal,
-      });
-      if (mount !== explorer) throw Error("File access changed.");
-      if (response.ok && ["archive", "folder-zip"].includes(action)) return await response.blob();
-      if (response.ok && action === "download") {
-        const source = response.headers.get("X-HCM-Source");
-        if (options.queued && !source) {
-          await response.body.cancel();
-          throw Object.assign(Error("Review the service update before queuing downloads."), { changed: true });
-        }
-        if (options.source && source && source !== options.source) {
-          await response.body.cancel();
-          throw Object.assign(Error("The selected file changed. Refresh and choose it again."), { changed: true });
-        }
-        return await response.blob();
-      }
-      body = await response.json();
-    } catch (error) {
-      if (options.signal?.aborted || error.changed) throw error;
-      if (["download", "archive", "folder-zip"].includes(action) && response?.ok)
-        throw Error("The file changed or the download was interrupted. Refresh and select it again.");
-      if (action === "delete")
-        throw Object.assign(Error("Deletion could not be verified. Refresh and check the selected paths."), {
-          uncertain: true,
-        });
-      const uncertain = ["upload", "move", "folder"].includes(action);
-      throw Object.assign(
-        Error(
-          uncertain
-            ? "The write result is unknown. Check both locations before trying again."
-            : "The file service could not be reached. Refresh File System or check Managed Hermes.",
-        ),
-        { uncertain },
-      );
-    }
-    if (!response.ok || !body || typeof body !== "object") {
-      const uncertain =
-        ["upload", "move", "delete"].includes(action) && body?.outcome !== "refused" && response.status !== 503;
-      throw Object.assign(Error(body?.error || "The file service returned an incomplete result."), {
-        uncertain,
-        recovery: body?.environment === "recovery-required",
-        reviewRequired: !uncertain && body?.reviewRequired === true,
-      });
-    }
-    return body;
   }
-
   function fileRows(state, path = "", level = 1, expanded = state.expanded, foldersOnly = false) {
     const listed = state.folders.get(path)?.entries || [];
     return listed.flatMap((entry) => {
@@ -2751,12 +2635,10 @@
         : [row];
     });
   }
-
   function showFileNotice(message) {
     fileNotice = message;
     if (explorer?.isConnected) renderFileBrowser();
   }
-
   async function loadFolder(store, path) {
     const state = fileStores.get(store);
     const pending = { loading: true };
@@ -2901,7 +2783,6 @@
         : "")
     );
   }
-
   async function openFiles(store, path = "", focusStore = false) {
     if (fileOperation || (transfers.length && store !== currentStore)) return;
     previewJob?.abort();
@@ -2927,7 +2808,6 @@
       if (row && !row.directory) await inspectFile(store, row);
     }
   }
-
   async function inspectFile(store, row) {
     previewJob?.abort();
     const job = new AbortController();
@@ -2951,7 +2831,6 @@
     }
     renderFileBrowser();
   }
-
   // The panel can show a draft or be closed while the FIFO keeps running.
   const transfers = [];
   let releaseTransfers,
@@ -2960,7 +2839,6 @@
   const transferRows = (op) => op.files || op.items;
   const transferName = (op) =>
     ({ upload: "Import", download: "Export", archive: "ZIP", delete: "Delete", move: "Move" })[op.type];
-
   function enqueue(op) {
     if (!filesCurrent()) return showFileNotice(staleMessage);
     if (
@@ -3020,10 +2898,9 @@
       });
     });
   }
-
   async function saveFile(op) {
     const row = op.items[0];
-    if (nativeSession) {
+    {
       try {
         const result = op.type === "archive"
           ? await nativeSession.saveStoreArchive(op.store, op.name, undefined, JSON.parse(op.body))
@@ -3039,26 +2916,7 @@
       op.stage = "done";
       return;
     }
-    try {
-      const contents =
-        op.type === "archive"
-          ? await fileApi("archive", op.store, "", { body: op.body })
-          : await fileApi("download", op.store, row.path, { source: row.sourceRef, queued: op.queued });
-      const address = URL.createObjectURL(contents),
-        link = document.createElement("a");
-      link.href = address;
-      link.download = row.name;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(address), 10000);
-      op.results.push([row.path, "Sent to browser"]);
-    } catch (error) {
-      op.results.push([row.path, "Refused"]);
-      op.message = error.message;
-    }
-    op.index++;
-    op.stage = "done";
   }
-
   function pauseTransferForStatus(op) {
     op.stage = "done";
     op.paused = true;
@@ -3067,7 +2925,6 @@
     if (fileOperation?.stage !== "review") fileOperation = op;
     renderFileBrowser();
   }
-
   async function processTransfers(choice) {
     const op = transfers[0];
     if (!op || op.stage === "working" || op.paused) return;
@@ -3102,7 +2959,6 @@
     }
     advanceTransfers(op);
   }
-
   function completedRows(op) {
     return [
       ...(op.previous || []),
@@ -3115,7 +2971,6 @@
       ]),
     ];
   }
-
   function advanceTransfers(op) {
     transfers.shift();
     if (op.stop) {
@@ -3134,24 +2989,22 @@
       releaseTransfers = null;
       if (op.type === "download" && !fileOperation && !op.previous) {
         if (op.message) fileNotice = guide(op.message);
-        else if (nativeSession) fileNotice = op.savedName ? op.savedName + " · Saved" : "";
-        else fileNotice = op.items[0].name + " · Sent to browser";
+        else fileNotice = op.savedName ? op.savedName + " · Saved" : "";
       } else if (fileOperation?.stage === "review") finishedDuringReview = op;
       else fileOperation = explorer ? op : null;
       renderFileBrowser();
       const rows = completedRows(op);
       if (!op.recovery && !op.stop && !op.message && rows.length &&
-          rows.every(([, outcome]) => ["Saved", "Moved", "Deleted", "Sent to browser"].includes(outcome))) {
+          rows.every(([, outcome]) => ["Saved", "Moved", "Deleted"].includes(outcome))) {
         returnTo(filesTab);
       }
     }
   }
-
   function stopTransfers() {
     const op = transfers[0];
     if (!op) return;
     op.stop = true;
-    if (nativeSession) discardNativeFiles(transfers.flatMap((job) => job.files || []));
+    discardNativeFiles(transfers.flatMap((job) => job.files || []));
     if (op.stage === "working") {
       renderFileBrowser();
       return;
@@ -3160,7 +3013,6 @@
     op.paused = false;
     advanceTransfers(op);
   }
-
   function selectFile(row, event = {}, toggleFolder = false) {
     const state = fileStores.get(currentStore);
     if (!row.path) {
@@ -3192,7 +3044,6 @@
       void inspectFile(currentStore, row);
     } else renderFileBrowser();
   }
-
   // An empty path means root; null means there is no safe default.
   const importPath = (path) => {
     const [profile, ...parts] = path.split("/");
@@ -3201,7 +3052,6 @@
   const singleAgent = (rows) =>
     rows.every((row) => row.path.includes("/") && row.path.split("/")[0] === rows[0].path.split("/")[0]);
   const libraryNotice = "Cloud Library is read-only in HCM. Upload files through Cloud Imports instead.";
-
   function uploadDestination(state, selected) {
     if (currentStore === "imports" && !state.selected.size) return null;
     if (!state.selected.size) return "";
@@ -3209,15 +3059,13 @@
     const paths = new Set(selected.map((row) => (row.directory ? row.path : fileParent(row.path))));
     return paths.size === 1 ? [...paths][0] : null;
   }
-
   function discardNativeFiles(files) {
-    if (!nativeSession) return;
+
     const ids = files.map((file) => file.id).filter(Boolean);
     for (let index = 0; index < ids.length; index += 64) {
       void nativeSession.discardStoreFiles(ids.slice(index, index + 64)).catch(() => {});
     }
   }
-
   async function chooseNativeUpload(destination, dropped = false) {
     if (!filesCurrent() || filePicker || fileOperation) return;
     if (destination == null || (currentStore === "imports" && !destination)) {
@@ -3239,7 +3087,6 @@
       renderFileBrowser();
     }
   }
-
   async function beginUpload(files, destination) {
     const store = currentStore,
       state = fileStores.get(store);
@@ -3294,14 +3141,12 @@
     renderFileBrowser();
     explorer?.querySelector('[data-fs="start-upload"]')?.focus();
   }
-
   // Root uploads to an older service have no folder reference to compare.
   const canUpload = (op) =>
     !!op.folderRef ||
     (!op.destination &&
       !op.message &&
       !fileStores.get(op.store).folders.get("")?.capabilities?.includes("move-v1"));
-
   async function runUpload(op, choice) {
     if (!op || op.type !== "upload") return;
     if (choice === "skip") {
@@ -3394,7 +3239,6 @@
     );
     op.stage = "done";
   }
-
   function selectionRoots(state) {
     const selected = state.selected;
     return fileRows(state).filter(
@@ -3413,7 +3257,6 @@
           ),
     );
   }
-
   function reviewSelection(type, state) {
     if (acquiring || fileOperation || (type === "delete" && transfers.length)) return;
     const items = selectionRoots(state);
@@ -3433,7 +3276,6 @@
       input.setSelectionRange(0, name.length - 4);
     } else explorer.querySelector('[data-fs="cancel"]')?.focus();
   }
-
   function startArchive(op) {
     const input = explorer.querySelector('[name="archiveName"]');
     const stem = input.value
@@ -3456,7 +3298,6 @@
     op.items = [{ name, path: name }];
     enqueue(op);
   }
-
   async function runDelete(op) {
     const state = fileStores.get(op.store);
     // As with uploads, refresh the containing folder's own entry as well.
@@ -3508,7 +3349,6 @@
     await Promise.all([...op.refreshPaths].map((path) => loadFolder(op.store, path)));
     op.stage = "done";
   }
-
   async function beginMove(destination) {
     const store = currentStore,
       state = fileStores.get(store);
@@ -3542,7 +3382,6 @@
       explorer?.querySelector('[data-fs="destination"]')?.focus();
     }
   }
-
   async function selectDestination(path) {
     const op = fileOperation,
       state = fileStores.get(op.store);
@@ -3567,7 +3406,6 @@
     renderFileBrowser();
     return true;
   }
-
   async function runMove(op) {
     const state = fileStores.get(op.store),
       folderRef = op.folderRef;
@@ -3650,7 +3488,6 @@
     await Promise.all([...snapshots].map((path) => loadFolder(op.store, path)));
     op.stage = "done";
   }
-
   async function revealTransferFile(path) {
     const op = fileOperation,
       store = op.store,
@@ -3675,7 +3512,6 @@
     renderFileBrowser();
     drawFileRows(path);
   }
-
   function closeFileOperation(showTree = false) {
     const type = fileOperation.type;
     const head = transfers[0];
@@ -3688,7 +3524,6 @@
     renderFileBrowser();
     explorer.querySelector(type === "move" ? '[data-fs="move"]' : '[name="hcmFile"], [data-fs="pick-upload"]')?.focus();
   }
-
   const fileButton = (name, action, image = "", attrs = "", variant = "") =>
     '<button class="hc-btn ' +
     variant +
@@ -3700,7 +3535,6 @@
     (image ? icon(image) : "") +
     esc(name) +
     "</button>";
-
   function renderDestinationPicker(op, state) {
     const rows = [{ path: "", name: stores[op.store], level: 0 }, ...fileRows(state, "", 1, op.openFolders, true)];
     return (
@@ -3741,7 +3575,6 @@
       "</div>"
     );
   }
-
   function renderFileOperation() {
     const op = fileOperation;
     const panel = explorer.querySelector(".hc-file-operation");
@@ -4055,14 +3888,12 @@
         )
         ?.focus({ preventScroll: true });
   }
-
   const folderLabels = {
     active: "Active",
     retained: "Retained",
     unassigned: "Unassigned",
     review: "Needs review",
   };
-
   function folderDialog(row) {
     const store = currentStore,
       state = fileStores.get(store),
@@ -4158,18 +3989,12 @@
       hit.disabled = true;
       try {
         if (action === "zip") {
-          if (nativeSession) {
+          {
             const result = await nativeSession.saveStoreArchive(store, archive.name + ".zip", archive.id);
             if (result.status === "saved") toast("Saved " + result.name);
             else if (result.message) throw Error(result.message);
             return;
           }
-          const url = URL.createObjectURL(await fileApi("folder-zip", store, archive.id));
-          const link = document.createElement("a");
-          link.href = url;
-          link.download = archive.name + ".zip";
-          link.click();
-          setTimeout(() => URL.revokeObjectURL(url), 10000);
         } else if (action === "confirm") {
           await commit(pending.name, pending.request);
         } else {
@@ -4200,7 +4025,6 @@
     });
     dialog.showModal();
   }
-
   function drawFileRows(focusPath) {
     const state = fileStores.get(currentStore);
     const tree = explorer.querySelector(".hc-explorer-tree"),
@@ -4258,7 +4082,6 @@
     if (focusPath !== undefined)
       [...paper.children].find((row) => row.dataset.path === focusPath)?.focus({ preventScroll: true });
   }
-
   function renderFileBrowser() {
     if (!explorer?.isConnected || tab !== filesTab || filePicker) return;
     const state = fileStores.get(currentStore),
@@ -4351,16 +4174,7 @@
             "hc-danger",
           ) +
           (root?.entries && !fileOperation && uploadFolder !== null && !(limited && uploadFolder)
-            ? nativeSession ? fileButton("Upload here", "pick-upload", "up", 'data-destination="' + esc(uploadFolder) + '"', "hc-primary")
-            : '<label class="hc-btn hc-primary hc-root-upload" title="' +
-              esc(uploadLabel) +
-              '">' +
-              icon("up") +
-              'Upload here<input name="hcmFile" type="file" multiple data-destination="' +
-              esc(uploadFolder) +
-              '" aria-label="' +
-              esc(uploadLabel) +
-              '"></label>'
+            ? fileButton("Upload here", "pick-upload", "up", 'data-destination="' + esc(uploadFolder) + '"', "hc-primary")
             : fileButton("Upload here", "upload-disabled", "up", "disabled", "hc-primary"))
         : "") +
       (folderError && !fileOperation ? fileButton("Backups", "backups", "shield") : "") +
@@ -4451,7 +4265,6 @@
     }
     drawFileRows(previousFocus);
   }
-
   function wireExplorer() {
     const tree = explorer.querySelector(".hc-explorer-tree");
     tree.addEventListener("scroll", () => {
@@ -4459,7 +4272,6 @@
       drawFileRows(document.activeElement?.dataset.path);
     });
     explorer.addEventListener("click", (event) => {
-      if (event.target.name === "hcmFile") filePicker = event.target;
       const hit = event.target.closest("[data-path]");
       const state = fileStores.get(currentStore);
       const rows = fileRows(state);
@@ -4528,7 +4340,6 @@
         renderFileBrowser();
       }
       if (kind === "reveal") void revealTransferFile(action.dataset.file);
-
       if (kind === "backups") navigate(2);
       if (kind === "service-update" || kind === "recovery") {
         navigate(0);
@@ -4587,19 +4398,6 @@
         event.target.setCustomValidity("");
         fileOperation.name = event.target.value;
       }
-    });
-    explorer.addEventListener("change", (event) => {
-      if (event.target.name !== "hcmFile") return;
-      filePicker = null;
-      const files = [...event.target.files],
-        { destination } = event.target.dataset;
-      event.target.value = "";
-      void beginUpload(files, destination);
-    });
-    explorer.addEventListener("cancel", (event) => {
-      if (event.target !== filePicker) return;
-      filePicker = null;
-      renderFileBrowser();
     });
     tree.addEventListener("keydown", (event) => {
       if (fileOperation) return;
@@ -4754,8 +4552,7 @@
         [...drag.items].every((item) => item.kind === "file" && item.webkitGetAsEntry?.()?.isFile)
       ) {
         const destination = dropFolder(event);
-        if (nativeSession) void chooseNativeUpload(destination, true);
-        else void beginUpload([...drag.files], destination);
+        void chooseNativeUpload(destination, true);
       } else
         showFileNotice(
           "Drop ordinary computer files into the selected store, or move a selection within that store.",
@@ -4786,7 +4583,6 @@
       resize((100 * (event.clientX - rect.left)) / rect.width);
     });
   }
-
   function fileBrowser() {
     return (
       '<section class="hc-files" aria-label="File Browser">' +
@@ -4990,7 +4786,6 @@
   function storageReady() {
     if (
       uncertain ||
-      data.hcmRestartRequired ||
       data.managedUpdatePending ||
       boundary?.incident ||
       recovery?.state === "maintenance"
@@ -5001,7 +4796,6 @@
   }
   const deletionReady = () => storageReady() ||
     storage?.detailState === "retained" && !recovery && (publicKeep() || keepContext() && data.retainedKeepHint);
-
   function backupEvidence() {
     if (boundary?.incident || statusStale() || !checked(boundary)) return null;
     const sessions = roles.map(role => rowFor(role));
@@ -5015,7 +4809,6 @@
     });
     return {reference: boundary.uninstall?.reference, impact, reviewed: same(impact, reviewed)};
   }
-
   function backupActions() {
     const local = installed();
     const evidence = local ? backupEvidence() : null;
@@ -5076,8 +4869,7 @@
       if (!valid(fields.reference)) return "";
       title = "Export a copy";
       note += desc(
-        nativeSession ? "Choose a new ZIP name. Existing files cannot be overwritten. The protected original stays." :
-          "Choose a new destination in the terminal. Existing files cannot be overwritten. The protected original stays.",
+        "Choose a new ZIP name. Existing files cannot be overwritten. The protected original stays.",
       );
     } else if (operation === "portable-inspect") {
       title = id ? "Verify" : terminal ? "Check a ZIP in the terminal" : "Verify external ZIP";
@@ -5303,8 +5095,11 @@
   }
   async function removeDesktopPackages(cache) {
     const plan = await api("desktop/cleanup/plan", {reference: cache.reference});
-    requireMatch(plan.code && plan.count === cache.unused && plan.bytes === cache.unusedBytes &&
-      data.desktopCache?.reference === cache.reference);
+    if (!(plan.code && plan.count === cache.unused && plan.bytes === cache.unusedBytes &&
+          data.desktopCache?.reference === cache.reference)) {
+      await api("review/cancel", { family: "desktop-cleanup", code: plan.code });
+      requireMatch(false);
+    }
     const outcome = await api("desktop/cleanup/apply", { code: plan.code });
     await core();
     const removed = outcome.removed.length;

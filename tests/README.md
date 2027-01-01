@@ -37,6 +37,8 @@ Run `PYTHONPATH=tests:. python3 -m unittest test_guided_setup test_managed_gener
 
 For short first-install checks run `PYTHONPATH=. python3 tests/browser_manager.py first_install setup_guards setup_successor restore_reuse A10 A11`. The setup and restore checks cover verified, missing and unverified local images at both widths. The first uses real workflow routes with simulated host discovery, private terminals and Desktop installation. The others cover refusals and pending reviews. Use `offline_recovery` for interrupted work after stale reads, and `A6 A8` for guidance in Managed Hermes and File System. Confirm password prompts and actual installation separately on disposable hosts.
 
+The isolated loopback fixture in `browser_fixture.py` emulates the desktop bridge for Chromium. It exercises the shipped manager. Keep real picker, trust, save and frame checks in Electron. The native launch fixtures build with ephemeral keys via `--disposable-test`. Discard these installations and never promote their output. Production candidate checks require the independent signer described in DEVEL.md.
+
 The browser job runs `browser_manager.py` with `PYTHONPATH` pointing at the extracted candidate. The main-page fixtures intercept private effects. The installed tests cover interrupted setup, retained data and real store transfers. Use the same Chromium prerequisites above. See [owner validation](../docs/owner-validation.md#three-tab-candidate) for real operator checks.
 
 ## Docker storage for the pinned Hermes image

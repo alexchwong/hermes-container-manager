@@ -18,7 +18,7 @@ const ARCHIVE_LIMIT = 64 * 1024 * 1024;
 const DIGEST = /^[a-f0-9]{64}$/;
 const state = process.env.HCM_INSTALLER_PACKAGE_STATE;
 const sid = process.env.HCM_INSTALLER_WINDOWS_SID;
-const sourceExe = process.env.HCM_INSTALLER_EXECUTABLE;
+
 const local = process.env.LOCALAPPDATA;
 const root = path.join(local, 'Programs', TITLE);
 const stage = path.dirname(__dirname);
@@ -27,7 +27,9 @@ const wsl = path.join(system, 'wsl.exe');
 const powershell = path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const installedFile = path.join(state, 'installed-pair.json');
 const markerFile = path.join(state, 'package-transaction.json');
-const maintenanceExe = path.join(state, 'hermes-container-manager-setup.exe');
+const legacyExe = path.join(state, 'hermes-container-manager-setup.exe');
+const sourceExe = path.join(stage, 'uninstall.exe');
+let maintenanceExe;
 const explicit = process.env.HCM_INSTALLER_REGISTRATION || '';
 const outcomeFile = path.join(state, 'last-deployment-check.json');
 let checkpoint = 'installer-start';
@@ -89,7 +91,7 @@ class PackageCheckRefused extends Error {
         const messages = {
             'worker-busy': 'Close both Hermes Desktop roles in the paired Ubuntu distribution. Use Quit in HCM, then retry the installer.',
             'worker-owner': 'Choose a supported Ubuntu WSL2 distribution that starts as the ordinary Ubuntu owner. Then retry the installer.',
-            'worker-platform': 'Choose a supported Ubuntu 24.04 WSL2 distribution and retry the installer.',
+            'worker-platform': 'Choose a supported Ubuntu 24.04 or later on WSL2 distribution and retry the installer.',
             'worker-openssl': 'Install OpenSSL in the owning Ubuntu distribution, then retry the installer.',
         };
         super(messages[phase] ?? REPAIR);
@@ -202,7 +204,7 @@ async function choose(registrations, detail) {
     return choices[answer.response] ?? null;
 }
 
-async function shortcuts(operation, preferred) {
+async function shortcuts(operation, preferred, previous) {
     const script = String.raw`
 $ErrorActionPreference = 'Stop'
 $remove = $env:HCM_SETUP_REMOVE -eq '1'
@@ -229,17 +231,19 @@ try {
     $base = [Microsoft.Win32.Registry]::CurrentUser
     $uninstall = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\HermesContainerManager'
     $command = '"' + $env:HCM_SETUP_MAINTENANCE + '" /uninstall'
+    $legacy = '"' + $env:HCM_SETUP_PREVIOUS + '" /uninstall'
     $key = if ($remove) { $base.OpenSubKey($uninstall, $true) } else { $base.CreateSubKey($uninstall) }
     if ($null -eq $key) { exit 0 }
     $removeKey = $false
     try {
         $existing = $key.GetValue('UninstallString', $null)
-        if ($remove -and $existing -ceq $command) {
+        if ($null -ne $existing -and $existing -cne $command -and $existing -cne $legacy) { exit 32 }
+        if ($remove -and ($existing -ceq $command -or $existing -ceq $legacy)) {
             $key.DeleteValue('UninstallString', $false)
             if ($key.GetValue('DisplayName') -ceq 'Hermes Container Manager') { $key.DeleteValue('DisplayName', $false) }
             if ($key.GetValue('InstallLocation') -ceq $env:HCM_SETUP_ROOT) { $key.DeleteValue('InstallLocation', $false) }
             $removeKey = $key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0
-        } elseif (!$remove -and ($existing -ceq $command -or ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0))) {
+        } elseif (!$remove -and ($existing -ceq $command -or $existing -ceq $legacy -or ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0))) {
             $key.SetValue('DisplayName', 'Hermes Container Manager')
             $key.SetValue('UninstallString', $command)
             $key.SetValue('InstallLocation', $env:HCM_SETUP_ROOT)
@@ -252,7 +256,7 @@ try {
 `;
     try {
         await run(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
-            windowsHide: true, timeout: 10000, env: { ...process.env, HCM_SETUP_ROOT: root, HCM_SETUP_MAINTENANCE: maintenanceExe,
+            windowsHide: true, timeout: 10000, env: { ...process.env, HCM_SETUP_ROOT: root, HCM_SETUP_MAINTENANCE: maintenanceExe, HCM_SETUP_PREVIOUS: previous || maintenanceExe,
                 HCM_SETUP_REMOVE: operation === 'remove' ? '1' : '0', HCM_SETUP_REGISTRATION: preferred?.id || '' },
         });
     } catch (error) {
@@ -288,15 +292,35 @@ async function install() {
     checkpoint = 'verify-candidate';
     const packaged = await readRecord(path.join(stage, 'pair.json'), true);
     const prior = await readRecord(installedFile);
-    const pending = await readRecord(markerFile);
+    let pending = await readRecord(markerFile);
     if ((prior && prior.sid !== sid) || (pending && pending.sid !== sid)) throw new Error(REPAIR);
     const requested = process.env.HCM_INSTALLER_OPERATION;
+    const previousEntry = prior && (prior.uninstaller ? path.join(state, 'remove-' + prior.maintenance + '.exe') : legacyExe);
+    if (prior) {
+        if (!DIGEST.test(prior.maintenance)) throw new Error(REPAIR);
+        await regular(previousEntry);
+        if (await digest(previousEntry) !== prior.maintenance) throw new Error(REPAIR);
+    }
     const operation = pending?.operation ?? requested;
     if (pending && requested !== 'repair' && requested !== operation) throw new Error(REPAIR);
     if (operation === 'remove' && !prior && !pending) throw new Error('There is no verified HCM Windows installation to remove.');
     if (!prior && !pending && await exists(root)) throw new Error('The Windows destination contains an unverified installation. Preserve it and repair using its matching installer.');
-    if (pending && (pending.host !== packaged.host || pending.linux?.manifest !== packaged.linux.manifest)) throw new Error(REPAIR);
+    const completing = pending && (pending.host !== packaged.host || pending.linux?.manifest !== packaged.linux.manifest);
+    if (completing && (prior || pending.phase !== 'applied' || operation !== 'install' ||
+        pending.previousLinux || pending.previousHost || pending.previousMaintenance ||
+        !DIGEST.test(pending.host) || !DIGEST.test(pending.linux?.manifest))) throw new Error(REPAIR);
 
+    if (operation === 'remove') {
+        maintenanceExe = previousEntry || legacyExe;
+    } else {
+        await regular(sourceExe);
+        const expected = await digest(sourceExe);
+        maintenanceExe = path.join(state, 'remove-' + expected + '.exe');
+        if (await exists(maintenanceExe)) {
+            await regular(maintenanceExe);
+            if (await digest(maintenanceExe) !== expected) throw new Error(REPAIR);
+        }
+    }
     checkpoint = 'discover-registrations';
     const registrations = await discoverRegistrations(sid);
     checkpoint = 'select-registration';
@@ -307,6 +331,20 @@ async function install() {
         if (operation !== 'install') throw new Error(REPAIR);
         chosen = registrations.find(entry => entry.id === explicit && eligibleRegistration(entry));
         if (!chosen) throw new Error(REPAIR);
+    } else if (!pending && operation === 'install' && existing.present.length) {
+        const other = registrations.filter(entry => eligibleRegistration(entry) &&
+            !existing.present.some(item => item.id === entry.id));
+        if (other.length) {
+            const { response } = await dialog.showMessageBox({
+                title: TITLE, type: 'question', message: 'Choose the Windows installation targets.',
+                buttons: ['Update existing', 'Add distribution', 'Cancel'], cancelId: 2, defaultId: 2, noLink: true,
+            });
+            if (response === 2) return;
+            if (response === 1) {
+                chosen = await choose(other, 'Deploy the matching pair to this additional Ubuntu distribution.');
+                if (!chosen) return;
+            }
+        }
     } else if (operation !== 'remove' && !existing.present.length) {
         chosen = await choose(registrations, existing.absent.length
             ? 'The previous registration is absent. Choose an explicit replacement, or cancel to keep the installation unchanged.'
@@ -330,21 +368,26 @@ async function install() {
     if (JSON.stringify(current) !== JSON.stringify(registrations)) throw new Error(REPAIR);
 
     checkpoint = 'verify-transaction';
-    const serial = pending?.serial ?? randomBytes(16).toString('hex');
+    let serial = pending?.serial ?? randomBytes(16).toString('hex');
     if (!/^[a-f0-9]{32}$/.test(serial)) throw new Error(REPAIR);
-    const previous = path.join(path.dirname(root), '.hcm-previous-' + serial);
+    let previous = path.join(path.dirname(root), '.hcm-previous-' + serial);
     const host = path.join(stage, 'host');
+    if (completing && (await exists(previous) || !await exists(root) || selected.absent.length ||
+        selected.present.length !== affected.length || !affected.length)) throw new Error(REPAIR);
     if (await exists(previous)) await verifyTree(previous, pending?.previousHost ?? prior?.host);
     let hostApplied = false;
     if (await exists(root)) {
         const observed = await digest(path.join(root, 'host-files.json'));
-        hostApplied = Boolean(pending && observed === packaged.host);
-        await verifyTree(root, hostApplied ? packaged.host : pending?.previousHost ?? prior?.host);
+        hostApplied = Boolean(!completing && pending && observed === packaged.host);
+        if (completing) await verifyTree(root, pending.host);
+        else await verifyTree(root, hostApplied ? packaged.host : pending?.previousHost ?? prior?.host);
     }
-    checkpoint = 'verify-candidate-tree';
-    await verifyTree(host, packaged.host);
-    checkpoint = 'verify-pair-version';
-    if ((await fs.readFile(path.join(host, 'VERSION'), 'utf8')).trim() !== packaged.linux.version) throw new Error(REPAIR);
+    if (operation !== 'remove') {
+        checkpoint = 'verify-candidate-tree';
+        await verifyTree(host, packaged.host);
+        checkpoint = 'verify-pair-version';
+        if ((await fs.readFile(path.join(host, 'VERSION'), 'utf8')).trim() !== packaged.linux.version) throw new Error(REPAIR);
+    }
     checkpoint = 'verify-backend-archive';
     const archive = operation === 'remove' ? null : await fs.readFile(path.join(stage, 'backend.tar'));
     if (archive && (archive.length > ARCHIVE_LIMIT || createHash('sha256').update(archive).digest('hex') !== packaged.archive)) {
@@ -352,6 +395,37 @@ async function install() {
     }
     const worker = (await fs.readFile(path.join(stage, 'wsl-worker.py'))).toString('base64');
     if (worker.length === 0 || worker.length >= 65536) throw new PackageCheckRefused('worker-source-length');
+    if (completing) {
+        const deployed = await guardInstallTargets(selected, async registration => {
+            const lease = wslLease(worker, registration);
+            try {
+                const result = await lease.send({operation, serial, intended: pending.linux, finalizeOnly: true});
+                const remembered = affected.find(item => item.id === registration.id);
+                if (!remembered || result.owner !== remembered.owner || !Number.isInteger(result.owner) ||
+                    result.owner <= 0 || result.status !== 'deployed' ||
+                    result.receipt?.manifest !== pending.linux.manifest ||
+                    result.receipt.version !== pending.linux.version) throw new Error(REPAIR);
+                return lease;
+            } catch (error) {
+                await lease.close();
+                throw error;
+            }
+        });
+        try {
+            await verifyTree(root, pending.host);
+            if ((await fs.readFile(path.join(root, 'VERSION'), 'utf8')).trim() !== pending.linux.version ||
+                JSON.stringify(await discoverRegistrations(sid)) !== JSON.stringify(registrations)) throw new Error(REPAIR);
+            for (const lease of deployed) if ((await lease.send({phase:'release'})).status !== 'complete') throw new Error(REPAIR);
+            serial = randomBytes(16).toString('hex');
+            previous = path.join(path.dirname(root), '.hcm-previous-' + serial);
+            if (await exists(previous)) throw new Error(REPAIR);
+            pending = {sid, operation, serial, affected, phase:'preflight', previousHost:pending.host,
+                previousLinux:pending.linux, previousMaintenance:null, host:packaged.host, linux:packaged.linux};
+            await writeRecord(markerFile, pending);
+        } finally {
+            await Promise.allSettled(deployed.map(lease => lease.close()));
+        }
+    }
     const marker = { sid, operation, serial, host: packaged.host, linux: packaged.linux,
         previousHost: pending?.previousHost ?? prior?.host ?? null,
         previousLinux: pending?.previousLinux ?? prior?.linux ?? null,
@@ -365,8 +439,10 @@ async function install() {
             const ready = await lease.send({ operation, serial, intended: operation === 'remove' ? null : packaged.linux });
             if (ready.status !== 'ready' || !Number.isInteger(ready.owner) || ready.owner <= 0) throw new Error(REPAIR);
             const remembered = affected.find((entry) => entry.id === registration.id);
+            const interruptedFirstInstall = pending && !marker.previousLinux && operation === 'install' &&
+                ready.receipt === null && pending.linux.manifest === packaged.linux.manifest;
             if (remembered && (ready.owner !== remembered.owner ||
-                (ready.receipt?.manifest !== marker.previousLinux?.manifest &&
+                (!interruptedFirstInstall && ready.receipt?.manifest !== marker.previousLinux?.manifest &&
                  (!pending || ready.receipt?.manifest !== marker.linux.manifest)))) throw new Error(REPAIR);
             if (!remembered && ready.receipt) throw new Error(REPAIR);
             marker.affected.push({sid, id: registration.id, name: registration.name, owner: ready.owner});
@@ -400,15 +476,15 @@ async function install() {
         }
         checkpoint = 'update-registration';
         if (operation === 'remove') {
-            await shortcuts(operation, null);
+            await shortcuts(operation, null, previousEntry);
             await fs.rm(installedFile, { force: true });
         } else {
             checkpoint = 'retain-maintenance-entry';
             const maintenance = await updateMaintenance(prior, pending);
             checkpoint = 'update-registration';
-            await shortcuts(operation, chosen ?? selected.present[0]);
+            await shortcuts(operation, chosen ?? selected.present[0], previousEntry);
             checkpoint = 'write-pair-receipt';
-            await writeRecord(installedFile, { sid, host: packaged.host, linux: packaged.linux, maintenance, affected: marker.affected });
+            await writeRecord(installedFile, { sid, host: packaged.host, linux: packaged.linux, maintenance, uninstaller: true, affected: marker.affected });
         }
         checkpoint = 'release-wsl-guard';
         for (const lease of leases) if ((await lease.send({phase: 'release'})).status !== 'complete') throw new Error(REPAIR);

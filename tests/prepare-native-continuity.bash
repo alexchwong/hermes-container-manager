@@ -22,19 +22,6 @@ fi
 runuser -u "$owner" -- /usr/bin/bwrap --unshare-all --cap-drop ALL --ro-bind / / /usr/bin/true
 systemctl start docker
 state="$home/.local/state/hermes-config-manager"
-if uname -r | grep -qi wsl2; then
-    # The disposable runner has no public dev release. Compare with a second
-    # build from the checked-out source before adding the CI-only root proof.
-    proof=$(mktemp -d)
-    trap 'rm -rf "$proof"' EXIT
-    python3 tools/build-managed-tools.py "$proof/tools" "$proof/manifest.json"
-    cmp "$proof/manifest.json" "$backend/packaging/managed-tools-sha256.json"
-    version=$(<"$proof/tools/VERSION")
-    case "$version" in
-        *-dev) install -d -m 755 /var/lib/hcm-package
-               install -m 644 "$proof/manifest.json" "/var/lib/hcm-package/managed-tools-v$version.json" ;;
-    esac
-fi
 runuser -u "$owner" -- mkdir -m 700 -p "$state"
 SUDO_UID=$(id -u "$owner") /usr/bin/python3 -I -B "$backend/hcm/managed_service.py" install "$state"
 systemctl is-active --quiet hermes-config-manager.service

@@ -37,7 +37,11 @@ printf '%s  %s\n' "$digest" "$tmp/electron.zip" | sha256sum --check
 sudo apt-get update -qq
 sudo apt-get install -y -qq apparmor xvfb xauth xdotool libgtk-3-0t64 libnss3 libasound2t64 libgbm1 xterm
 if [[ $mode != short && $mode != desktop-terminal ]]; then sudo apt-get install -y -qq openbox; fi
-python3 tools/build-deb.py --electron "$tmp/electron.zip" "$tmp/hermes-container-manager.deb"
+python3 tools/build-deb.py --disposable-test --electron "$tmp/electron.zip" "$tmp/hermes-container-manager.deb"
+if [[ ! -e /usr/bin/hermes-container-manager ]]; then
+    if ./hermes-config-manager 2>"$tmp/migration"; then exit 1; fi
+    grep -q 'matching HCM desktop DEB' "$tmp/migration"
+fi
 sudo dpkg -i "$tmp/hermes-container-manager.deb"
 test ! -e "$guard/package-transaction.json"
 if [[ $mode == short || $mode == desktop-shell ]]; then
@@ -157,7 +161,7 @@ if [[ $mode == desktop-shell ]]; then
 fi
 if [[ $mode == short ]]; then
     ELECTRON_RUN_AS_NODE=1 NODE_OPTIONS=--invalid-hcm-launch-fixture-flag \
-        xvfb-run -a /usr/bin/hermes-container-manager >"$tmp/launcher.log" 2>&1 &
+        xvfb-run -a ./hermes-config-manager >"$tmp/launcher.log" 2>&1 &
 else
     xvfb-run -a bash -c 'openbox --sm-disable >/dev/null 2>&1 & exec /usr/bin/hermes-container-manager' >"$tmp/launcher.log" 2>&1 &
 fi
@@ -214,7 +218,7 @@ while (( SECONDS - start < 30 )); do
                             exit 1
                         fi
                         sleep 185
-                        DISPLAY="$display" XAUTHORITY="$auth" /usr/bin/hermes-container-manager >/dev/null 2>&1 &
+                        DISPLAY="$display" XAUTHORITY="$auth" ./hermes-config-manager >/dev/null 2>&1 &
                         activation=$SECONDS
                         while (( SECONDS - activation < 15 )); do
                             if manager_visible; then break; fi

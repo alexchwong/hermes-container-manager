@@ -32,7 +32,7 @@ def compiler(output, sources, references, resource=None):
     subprocess.run(args, check=True)
 
 
-def stage_windows(runtime, stage, architecture):
+def stage_windows(runtime, stage, architecture, *, disposable=False):
     asset = f'electron-v{RELEASE["version"]}-win32-{architecture}.zip'
     if digest(runtime) != RELEASE["sha256"][asset]:
         raise ValueError("Electron distribution failed the pinned SHA-256 check.")
@@ -49,7 +49,7 @@ def stage_windows(runtime, stage, architecture):
                 continue
             archive.extract(item, host)
     linux_builder = runpy.run_path(str(ROOT / "tools/build-deb.py"))
-    linux_builder["stage_backend"](stage / "linux")
+    linux_builder["stage_backend"](stage / "linux", disposable=disposable)
     for name in ("desktop", "hcm"):
         shutil.copytree(stage / "linux" / name, host / name)
     for name in ("VERSION", "hermes-config-manager-windows.ps1", "README.md", "NEWS.md", "LICENSE"):
@@ -57,6 +57,10 @@ def stage_windows(runtime, stage, architecture):
             shutil.copyfile(ROOT / name, host / name)
 
     compiler(host / "hcm-desktop.exe", ["WindowsPackageGuard.cs", "WindowsNativeOutput.cs", "WindowsDesktopEntry.cs"], [])
+    guard = (ROOT / "packaging/hcm-package-guard").read_text().split("\ndef main():", 1)[0]
+    transaction = (ROOT / "packaging/hcm-wsl-transaction.py").read_text()
+    worker = guard + "\n" + transaction
+    (host / "desktop/wsl-worker.py").write_bytes(worker.encode())
     manifest = host / "host-files.json"
     inventory = {file.relative_to(host).as_posix(): digest(file) for file in sorted(host.rglob("*")) if file.is_file()}
     manifest.write_text(json.dumps(inventory, sort_keys=True), encoding="utf-8")
@@ -81,9 +85,7 @@ def stage_windows(runtime, stage, architecture):
         "linux": {"version": (ROOT / "VERSION").read_text().strip(), "manifest": digest(backend_manifest)},
         "archive": digest(tar),
     }, sort_keys=True), encoding="utf-8")
-    guard = (ROOT / "packaging/hcm-package-guard").read_text().split("\ndef main():", 1)[0]
-    transaction = (ROOT / "packaging/hcm-wsl-transaction.py").read_text()
-    (stage / "wsl-worker.py").write_text(guard + "\n" + transaction, encoding="utf-8")
+    (stage / "wsl-worker.py").write_bytes(worker.encode())
     controller = stage / "controller"
     controller.mkdir()
     (controller / "package.json").write_text('{"name":"hermes-container-manager-setup","main":"windows-installer.cjs"}\n')
@@ -91,17 +93,31 @@ def stage_windows(runtime, stage, architecture):
         shutil.copyfile(ROOT / "packaging" / name, controller / name)
     (stage / "desktop").mkdir()
     shutil.copyfile(ROOT / "desktop/wsl-registration.cjs", stage / "desktop/wsl-registration.cjs")
+    # The registered entry contains only the controller, pair identity and a
+    # list of runtime files to copy and verify under the exclusive host guard.
+    removal = stage.parent / "remove.zip"
+    with ZipFile(removal, "x", compression=ZIP_DEFLATED) as archive:
+        for item in ("pair.json", "wsl-worker.py", "desktop/wsl-registration.cjs",
+                     "controller/package.json", "controller/windows-installer.cjs",
+                     "controller/windows-install-selection.cjs"):
+            archive.write(stage / item, item)
+        runtime_files = [f"{digest(file)} {file.relative_to(host).as_posix()}\n"
+                         for file in sorted(host.rglob("*")) if file.is_file()
+                         and file.relative_to(host).parts[0] not in {"desktop", "hcm", "host-files.json"}]
+        archive.writestr("remove-runtime.txt", "".join(runtime_files))
+    compiler(stage / "uninstall.exe", ["WindowsPackageGuard.cs", "WindowsInstallerEntry.cs"],
+             ["System.Windows.Forms", "System.IO.Compression"], resource=removal)
     shutil.rmtree(stage / "linux")
 
 
-def build(runtime, output, architecture):
+def build(runtime, output, architecture, *, disposable=False):
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     with tempfile.TemporaryDirectory(prefix="hcm-exe-") as note:
         staging = Path(note)
         stage = staging / "payload"
         stage.mkdir()
-        stage_windows(runtime, stage, architecture)
+        stage_windows(runtime, stage, architecture, disposable=disposable)
         payload = staging / "install.zip"
         with ZipFile(payload, "x", compression=ZIP_DEFLATED, compresslevel=3) as archive:
             for file in sorted(stage.rglob("*")):
@@ -113,8 +129,9 @@ def build(runtime, output, architecture):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--disposable-test", action="store_true")
     parser.add_argument("--architecture", choices=("x64", "arm64"), default="x64")
     parser.add_argument("--electron", type=Path, required=True)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    build(args.electron, args.output, args.architecture)
+    build(args.electron, args.output, args.architecture, disposable=args.disposable_test)

@@ -26,6 +26,10 @@ on:
 permissions:
   contents: read
 
+env:
+  HCM_SIGNER: ${{ vars.HCM_SIGNER }}
+  HCM_SIGNATURE: ${{ vars.HCM_SIGNATURE }}
+
 jobs:
   internal:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'devel' && github.event.pull_request.head.repo.full_name == github.repository
@@ -80,8 +84,12 @@ jobs:
           path="candidate/hermes-container-manager-ubuntu-${ARCHITECTURE}.deb"
           python3 tools/build-deb.py --architecture "$ARCHITECTURE" --electron "$RUNNER_TEMP/electron.zip" "$path"
           test "$(dpkg-deb --field "$path" Architecture)" = "$ARCHITECTURE"
+          dpkg-deb -x "$path" "$RUNNER_TEMP/unpacked"
+          package="$RUNNER_TEMP/unpacked/usr/lib/hermes-container-manager/backend/packaging"
+          python3 tools/build-managed-tools.py "$RUNNER_TEMP/tools" "$RUNNER_TEMP/inventory" \
+            --check "$package/managed-tools-sha256.json" --bootstrap "$package/hcm-managed-tools"
           if [ "$ARCHITECTURE" = amd64 ]; then
-            python3 tools/build-managed-tools.py "$RUNNER_TEMP/tools" candidate/managed-tools-sha256.json
+            cp "$RUNNER_TEMP/unpacked/usr/lib/hermes-container-manager/backend/packaging/managed-tools-sha256.json" candidate/
             cp hermes-config-manager-windows.ps1 candidate/
           fi
       - uses: actions/upload-artifact@v4
@@ -177,8 +185,12 @@ jobs:
           printf '%s  %s\n' "$ACCEPTED_CHECKSUMS" native/NATIVE-SHA256SUMS | sha256sum -c
           (cd native && sha256sum -c NATIVE-SHA256SUMS)
           cmp hermes-config-manager-windows.ps1 native/hermes-config-manager-windows.ps1
-          python3 tools/build-managed-tools.py "$RUNNER_TEMP/merged-tools" "$RUNNER_TEMP/merged-tools-sha256.json"
-          cmp "$RUNNER_TEMP/merged-tools-sha256.json" native/managed-tools-sha256.json
+          dpkg-deb -x native/hermes-container-manager-ubuntu-amd64.deb "$RUNNER_TEMP/accepted"
+          package="$RUNNER_TEMP/accepted/usr/lib/hermes-container-manager/backend/packaging"
+          cmp native/managed-tools-sha256.json "$package/managed-tools-sha256.json"
+          python3 tools/build-managed-tools.py --revision "$PR_HEAD" --check native/managed-tools-sha256.json \
+            --bootstrap "$package/hcm-managed-tools" "$RUNNER_TEMP/merged-tools" "$RUNNER_TEMP/merged-tools-sha256.json"
+
           tag="v$version"
           if git ls-remote --exit-code --refs origin "refs/tags/$tag"; then
             echo "Release tag $tag already exists."

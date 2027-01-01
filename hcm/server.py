@@ -13,6 +13,7 @@ import runpy
 import secrets
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -26,7 +27,7 @@ from hcm import managed_files, native_input, native_output
 from hcm import maintenance, models, services
 from hcm.cloud_boundary import NFT
 from hcm.discovery import asset, diagnostic_report, discover, pending_operations, read_private_record, verify_idle_operations, windows_status, wsl_hardening
-from hcm.privilege import COMBINED_BACKUP, DOCKER_REMOVAL_RETIRED, UNATTENDED_TERMINALS, code_for, current_plan, docker_plan, managed_plan, plan_change, prerequisite_plan, read_privilege_review, recovery_details_address, write_record
+from hcm.privilege import writer_gate, sync_record_directory, COMBINED_BACKUP, DOCKER_REMOVAL_RETIRED, UNATTENDED_TERMINALS, code_for, current_plan, docker_plan, managed_plan, plan_change, prerequisite_plan, read_privilege_review, recovery_details_address, write_record
 from hcm.terminal_attention import TerminalAttention
 from hcm.workspace import Workspace, private_directory
 
@@ -161,14 +162,16 @@ def lifecycle_command(server, state, code, terminal):
     return [terminal, "-T", "Hermes Container Manager", "-e", *runner]
 
 
-def adopt_managed_tools(server):
+def adopt_managed_tools(server, *, repair=False, maintenance=False):
     """Publish before changing owner launch entries. The native backend owns the session lock."""
     from hcm.desktop_client import locked_packages, register_managed_entries
 
     package = Path(__file__).resolve().parent.parent
     entry = package / "packaging/hcm-managed-tools"
-    if server.desktop_tls is None or not entry.is_file() or not (package / "managed-tools").is_dir():
+    if server.desktop_tls is None:
         return
+    if not entry.is_file() or not (package / "managed-tools").is_dir():
+        raise ValueError("Repair HCM with the matching verified native package.")
     home, state = server.workspace.home, server.workspace.state
     backend = runpy.run_path(str(entry))
     target = home / ".local/bin/hermes-managed-remove"
@@ -196,7 +199,21 @@ def adopt_managed_tools(server):
                 os.fsync(directory)
         register_managed_entries(home, tools)
 
-    backend["publish"](package / "managed-tools", home, os.getuid(), lambda: locked_packages(state), activate)
+    pointer = home / ".local/share/hermes-managed-tools/current"
+    if not maintenance and not repair and os.path.lexists(pointer):
+        active = backend["active_tree"](home, os.getuid())
+        # Preserve a different, already adopted version until reviewed maintenance.
+        if active.name != server.app_version:
+            stable = home / ".local/state/hcm-package" if "WSL2" in server.platform else Path("/var/lib/hcm-package")
+            runpy.run_path(str(stable / "hcm-managed-tools"))["verified_tree"](active, os.getuid())
+            server.tools_status = "ready"
+            return
+    if repair:
+        from hcm.managed_tools_cli import verify_installed_service
+        verify_installed_service()
+    backend["publish"](package / "managed-tools", home, os.getuid(), lambda: locked_packages(state), activate,
+                       repair=repair)
+    server.tools_status = "ready"
 
 
 def sudo_terminal(*, fixed=False):
@@ -215,28 +232,6 @@ def privileged_terminal(server):
     if not os.environ.get("DISPLAY"):
         raise ValueError("xterm needs a working X display. Open HCM from a graphical desktop or repair WSLg, then rescan and review this operation again.")
     return sudo_terminal(fixed=True)
-
-
-def choose_local_file(label, file_filter, *, otherwise):
-    try:
-        result = subprocess.run([
-            "/usr/bin/zenity", "--file-selection", "--title=Select " + label,
-            "--file-filter=" + file_filter, "--file-filter=All files | *",
-        ], capture_output=True, timeout=300)
-    except FileNotFoundError:
-        raise ValueError("Install the file chooser with sudo apt install zenity" + otherwise + ".") from None
-    except subprocess.TimeoutExpired:
-        raise ValueError("The file chooser timed out. Select " + label + " again.") from None
-    if result.returncode == 1:
-        return None
-    source = os.fsdecode(result.stdout.removesuffix(b"\n"))
-    if result.returncode or not Path(source).is_absolute() or not Path(source).is_file():
-        raise ValueError("Check the Ubuntu display and select an accessible file again.")
-    return source
-
-
-def choose_desktop_appimage():
-    return choose_local_file("Hermes Desktop AppImage", "AppImages | *.AppImage *.appimage", otherwise=", or choose Download")
 
 
 WINDOWS_POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -416,7 +411,7 @@ def workflow_result(server):
 
 
 def workflow_plan(server, operation, nonce):
-    from hcm import agent_release, application_update, desktop_client, discovery, managed_service
+    from hcm import agent_release, desktop_client, discovery, managed_service
     home, state = server.workspace.home, server.workspace.state
     setup = operation == "setup"
     installation = inventory.managed_installation()
@@ -458,15 +453,6 @@ def workflow_plan(server, operation, nonce):
             return pause("Check the previous installation before continuing.")
         if decision["mode"] == "clean":
             steps.append(managed_plan(state, nonce, "inspect-recovery"))
-            return result
-    elif server.desktop_tls is None:
-        package = application_update.release()
-        parts["hcm"].update(available=package["version"], eligible=offers_hcm(server.app_version, package["version"]))
-        if parts["hcm"]["eligible"]:
-            target = application_update.target(home)
-            steps.append({"kind": "hcm", "release": package, "identity": application_update.identity(target),
-                          "releaseReference": code_for(package), "rescan": True, "target": str(target),
-                          "effect": "Replace HCM, preserve the previous package, relaunch and rescan. Review service and Desktop separately."})
             return result
     if installation != "Installed" or version not in {"current", "different"}:
         return pause("Inspect the protected installation and compatible service package.")
@@ -575,7 +561,7 @@ def dispatch_native_terminal(server, reservation, record, plan, terminal, rechec
             if plan.get("operation") in {"install", "update", "reinstall", "repair-service", "recover-update"}:
                 result, _ = read_private_record(record, 512 * 1024)
                 if result.get("status") == "verified":
-                    adopt_managed_tools(server)
+                    adopt_managed_tools(server, maintenance=True)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         if job.process is None:
             server.open_recovery_details(None)
@@ -603,7 +589,7 @@ def dispatch_native_terminal(server, reservation, record, plan, terminal, rechec
 
 
 def execute_workflow(server, plan, record):
-    from hcm import application_update, desktop_client, managed_service
+    from hcm import desktop_client, managed_service
     state = server.workspace.state
     done = []
     name = None
@@ -615,16 +601,6 @@ def execute_workflow(server, plan, record):
             name = step.get("operation", kind)
             pending = {"status": "pending", "operation": plan["operation"], "completed": done, "current": name}
             write_record(record, {**pending, "message": "Checking installation requirements…"})
-            if kind == "hcm":
-                if server.desktop_tls is not None:
-                    raise ValueError("HCM package maintenance uses the platform installer.")
-                server.restart_required = True
-                committed = application_update.install(server.workspace.home, step, record)
-                server.restart_required = committed
-                if committed and json.loads(record.read_text())["status"] == "verified":
-                    server.relaunch = True
-                    server.shutdown()
-                return
             target = state / ("workflow-step-" + secrets.token_hex(16) + ".json")
             if kind == "desktop":
                 workflow_status(server)
@@ -692,6 +668,9 @@ class LocalServer(ThreadingHTTPServer):
         self.platform = platform
         self.lock = threading.Lock()
         self.plans = {}
+        self.tools_status = None
+        self.adoption_pending = False
+        self.adoption_thread = None
         self.managed_deadline = 0
         self.popup = None
         self.recovery_details = None
@@ -712,8 +691,6 @@ class LocalServer(ThreadingHTTPServer):
         self.terminal_attention = TerminalAttention()
         self.desktop_processes = {}
         self.file_client = managed_files.FileClient(state)
-        self.restart_required = False
-        self.relaunch = False
         self.workflow = {"status": "idle"}
         source = Path(__file__).resolve().parent
         try:
@@ -728,6 +705,24 @@ class LocalServer(ThreadingHTTPServer):
                 pass
         super().__init__(("127.0.0.1", 0), request_handler or Handler)
         self.authority = f"127.0.0.1:{self.server_port}"
+
+    def service_actions(self):
+        if self.adoption_pending:
+            self.adoption_pending = False
+            self.adoption_thread = threading.Thread(target=self.initial_adoption)
+            self.adoption_thread.start()
+
+    def initial_adoption(self):
+        with self.lock:
+            if self.native_stopping or self.vendor_job or self.popup:
+                return
+            try:
+                if inventory.managed_installation() == "Installed":
+                    self.tools_status = "checking"
+                    adopt_managed_tools(self)
+                    self.tools_status = "ready"
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                self.tools_status = "unavailable"
 
     def native_attention_status(self):
         attention = self.terminal_attention.status()
@@ -813,6 +808,120 @@ class LocalServer(ThreadingHTTPServer):
             with self.native_admission:
                 self.native_connections -= 1
 
+    def reconcile_interruptions(self):
+        """Only an explicit rescan may settle a stranded private record."""
+        state = self.workspace.state
+        from hcm.desktop_client import locked_packages
+        with self.native_admission, locked_packages(state), writer_gate(state, reconcile=True):
+            if self.native_export or self.native_stopping:
+                raise ValueError("Inspect the export destination and wait for active work before rescanning.")
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            if not re.fullmatch(r"[a-f0-9-]{36}", boot):
+                raise ValueError("Cannot verify system startup. Check Ubuntu and rescan.")
+            waiting = []
+            for path in sorted(state.iterdir()):
+                match = re.fullmatch(r"(privilege|workflow)-([a-f0-9]{64})|workflow-step-([a-f0-9]{32})", path.stem)
+                if not match or path.suffix != ".json":
+                    continue
+                entry, _ = read_private_record(path, 131072)
+                if entry.get("status") not in ("pending", "uncertain"):
+                    continue
+                code = match[2] or match[3]
+                plan = entry.get("plan")
+                if plan is not None and (not isinstance(plan, dict) or match[1] == "privilege" and code_for(plan) != code):
+                    raise ValueError("Operation evidence changed. Review the installation and recovery records.")
+                # A permanent claim alone says nothing about descendants. Only
+                # a never-started review or a verified boot boundary suffices.
+                safe = False
+                if match[1] == "privilege":
+                    claim = state / ("claim-" + code)
+                    try:
+                        fd = os.open(claim, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    except FileNotFoundError:
+                        if plan and entry == {"status": "pending", "plan": plan}:
+                            os.close(os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                            sync_record_directory(state)
+                            safe = True
+                    else:
+                        with os.fdopen(fd, "rb") as stream:
+                            info = os.fstat(fd)
+                            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                                    or info.st_nlink != 1 or info.st_mode & 0o077):
+                                raise ValueError("Inspect the private administrator claim before retrying.")
+                            started = stream.read(64).decode("ascii").strip()
+                            safe = bool(re.fullmatch(r"[a-f0-9-]{36}", started) and started != boot)
+                if not safe and match[1] == "privilege":
+                    if not os.path.lexists(claim) or (not plan and not isinstance(entry.get("completed"), list)):
+                        raise ValueError("Inspect administrator operation " + code[:12] +
+                                         " and its claim in Activity before continuing.")
+                if not safe:
+                    # Legacy claims lack a boot identity. Anchor this exact
+                    # observation without ever editing the pending operation.
+                    witness = state / ("rescan-" + path.name)
+                    observed = code_for(entry)
+                    try:
+                        previous, _ = read_private_record(witness, 1024)
+                    except FileNotFoundError:
+                        previous = {}
+                    if (previous.get("digest") != observed or previous.get("boot") == boot
+                            or not re.fullmatch(r"[a-f0-9-]{36}", str(previous.get("boot", "")))):
+                        write_record(witness, {"digest": observed, "boot": boot}, durable=True)
+                        waiting.append(path.stem[:24])
+                        continue
+                if "nativeExport" in entry:
+                    portable = entry.get("portable")
+                    if (not re.fullmatch("[0-9a-f]{64}", str(entry["nativeExport"])) or
+                            not isinstance(portable, dict) or portable.get("exported") is not False or
+                            not re.fullmatch("[0-9a-f]{32}", str(portable.get("id", "")))):
+                        raise ValueError("Inspect the original managed backup and ZIP destination before continuing.")
+                protected = not plan or plan.get("kind") == "managed"
+                if protected and inventory.managed_installation() == "Incomplete":
+                    raise ValueError("Inspect incomplete Managed Hermes installation and Recovery before continuing.")
+                if protected and inventory.managed_installation() == "Installed":
+                    status = workflow_status(self)
+                    if plan and plan.get("reference") and status["reference"] != plan["reference"]:
+                        raise ValueError("Managed evidence changed. Inspect Recovery options before rescanning.")
+                if read_private_record(path, 131072)[0] != entry:
+                    raise ValueError("Operation evidence changed. Check Activity and rescan.")
+                interrupted = {**entry, "status": "interrupted", "previousStatus": entry["status"],
+                               "message": "Outcome unknown. Inspect affected files and review recovery before retrying."}
+                try:
+                    write_record(path, interrupted, durable=True)
+                except OSError:
+                    if read_private_record(path, 131072)[0] == interrupted:
+                        write_record(path, entry, durable=True)
+                    raise
+            if waiting:
+                raise ValueError("Cannot prove all writers stopped for " + waiting[0] +
+                                 ". Inspect Activity and recovery, then use Check again after a safe Ubuntu reboot.")
+
+    def cancel_plan(self, family, code):
+        saved = self.plans.get(family)
+        if not saved or saved[0] != code:
+            return False
+        del self.plans[family]
+        if family == "workflow":
+            invalidate_setup(self, saved[1])
+            self.workflow = {"status": "cancelled"}
+        for reference, (_, item) in list(self.native_inputs.items()):
+            if item.review == code or reference == saved[1].get("source"):
+                self.discard_native_input(reference)
+        return True
+
+    def expire_plans(self):
+        now = time.monotonic()
+        for family, saved in list(self.plans.items()):
+            if family in {"managed", "docker", "prerequisite", "workflow"}:
+                deadline = self.managed_deadline
+            elif family == "maintenance":
+                deadline = self.startup_deadline
+            elif family in {"desktop", "service", "desktop-cleanup"}:
+                deadline = saved[2]
+            else:
+                continue
+            if now >= deadline:
+                self.cancel_plan(family, saved[0])
+
     def prepare_native_quit(self, *, commit=True):
         """Called by the authenticated host while holding the mutation lock."""
         from hcm.desktop_client import locked_packages
@@ -829,13 +938,14 @@ class LocalServer(ThreadingHTTPServer):
                     current = json.loads(current.read_text())
                 except (OSError, ValueError):
                     current = None
+            self.expire_plans()
             if (self.plans or self.native_export or any(item.expires > time.monotonic() for _, item in self.native_inputs.values()) or
-                    not isinstance(current, dict) or current.get("status") in {"pending", "interrupted", "uncertain"}):
+                    not isinstance(current, dict) or current.get("status") in {"pending", "uncertain"}):
                 raise ValueError("A review or unverified operation is still open. Check Activity and resolve it before quitting.")
             with ExitStack() as held:
                 held.enter_context(locked_packages(state))
                 if not verify_idle_operations(state):
-                    raise ValueError("Saved operation evidence could not verify idle state. Check Activity and resolve pending operations before quitting.")
+                    raise ValueError("Saved operations are unverified. Inspect Activity and use Check again in System status before quitting.")
                 if commit:
                     self.native_exit_locks.enter_context(held.pop_all())
                     self.native_stopping = True
@@ -881,6 +991,8 @@ class LocalServer(ThreadingHTTPServer):
         return recovery
 
     def server_close(self):
+        if self.adoption_thread:
+            self.adoption_thread.join()
         try:
             self.open_recovery_details(None)
             super().server_close()
@@ -1073,7 +1185,7 @@ class Handler(BaseHTTPRequestHandler):
                              **({"failure": result["failure"]} if result["status"] == "failed" and
                                 result.get("failure") in ("backup-rejected", "backup-missing", "backup-changed") else {})})
         elif self.path in ("/api/service/result", "/api/models/result", "/api/maintenance/result",
-                           "/api/desktop/result", "/api/hcm-update/result"):
+                           "/api/desktop/result"):
             job = self.server.vendor_job
             if job is None:
                 self.reply(404, {"error": "No user operation started in this session. Rescan the affected components before repeating the operation."})
@@ -1280,7 +1392,6 @@ class Handler(BaseHTTPRequestHandler):
                 "appVersion": self.server.app_version,
                 "locations": {"hcm": str(Path(__file__).resolve().parent.parent),
                               "service": str(CODE), "backups": str(STATE / "backups")},
-                "hcmRestartRequired": self.server.restart_required,
                 "managedDesktop": desktop["status"] == "installed" or self.server.desktop is not None,
                 "desktopVersion": desktop_version,
                 "desktopPath": desktop["path"],
@@ -1297,6 +1408,7 @@ class Handler(BaseHTTPRequestHandler):
                 "x11IsolationRequired": desktop_display == "x11-needs-xephyr",
                 "managedServiceInstalled": managed_installation == "Installed",
                 "managedInstallation": managed_installation,
+                "toolsStatus": self.server.tools_status,
                 "setupMode": mode,
                 "setupEvidence": evidence,
                 "verifyPurgeOnInstall": verify_on_install,
@@ -1477,26 +1589,16 @@ class Handler(BaseHTTPRequestHandler):
             from hcm import application_update
             if set(request) != {"app"}:
                 raise ValueError("Choose Check HCM release without extra fields.")
-            if self.server.desktop_tls is not None:
-                try:
-                    _, tag = application_update.stable_release_metadata()
-                except (OSError, ValueError, HTTPException, KeyError, TypeError):
-                    self.reply(200, {"latest": None, "status": "Unavailable", "url": None})
-                else:
-                    latest = tag[1:]
-                    available = offers_hcm(self.server.app_version, latest)
-                    self.reply(200, {"latest": latest, "status": "Newer version available" if available else "Up to date",
-                                     "url": f"https://github.com/{application_update.PROJECT}/releases/tag/{tag}"})
-                return
             try:
-                package = application_update.release()
+                _, tag = application_update.stable_release_metadata()
             except (OSError, ValueError, HTTPException, KeyError, TypeError):
                 self.reply(200, {"latest": None, "status": "Unavailable", "url": None})
             else:
-                available = offers_hcm(self.server.app_version, package["version"])
-                self.reply(200, {"latest": package["version"], "url": package["url"],
-                                 "reference": code_for(package),
-                                 "status": "Update available" if available else "No update available"})
+                latest = tag[1:]
+                available = offers_hcm(self.server.app_version, latest)
+                self.reply(200, {"latest": latest, "status": "Newer version available" if available else "Up to date",
+                                 "url": f"https://github.com/{application_update.PROJECT}/releases/tag/{tag}"})
+            return
         elif app == "desktop-linux":
             if set(request) != {"app"}:
                 raise ValueError("Choose the current Linux Desktop architecture.")
@@ -1564,9 +1666,6 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in {"/api/docker-remove/plan", "/api/docker-remove/apply"}:
             self.reply(409, {"error": DOCKER_REMOVAL_RETIRED})
             return
-        if self.server.restart_required:
-            self.reply(409, {"error": "HCM was updated. Relaunch it from its standard installation path before making changes."})
-            return
         if self.path.startswith("/api/files/"):
             self.file_browser()
             return
@@ -1597,7 +1696,20 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(409, {"error": "The selected file could not be verified. Choose it again and check available space."})
                 return
             request = self.json_request()
-            if self.path in ("/api/native/quit", "/api/native/quit-check") and self.server.desktop_tls is not None:
+            if self.server.desktop_tls is not None:
+                self.server.expire_plans()
+            if self.path == "/api/native/rescan" and self.server.desktop_tls is not None:
+                if request:
+                    raise ValueError("Rescan does not take parameters.")
+                self.server.reconcile_interruptions()
+                self.reply(200, {"status": "checked"})
+            elif self.path == "/api/review/cancel":
+                if (set(request) != {"family", "code"} or not isinstance(request["family"], str)
+                        or not isinstance(request["code"], str)):
+                    raise ValueError("Choose the review to cancel.")
+                self.server.cancel_plan(request["family"], request["code"])
+                self.reply(200, {"status": "cancelled"})
+            elif self.path in ("/api/native/quit", "/api/native/quit-check") and self.server.desktop_tls is not None:
                 if request:
                     raise ValueError("Quit does not accept operation parameters.")
                 if self.path.endswith("-check"):
@@ -1623,9 +1735,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.workflow = review_workflow(self.server, request["operation"])
                 self.reply(200, self.server.workflow)
             elif self.path in ("/api/workflow/apply", "/api/workflow/cancel"):
-                approved = self.server.plans.pop("workflow", None)
-                if (not approved or request != {"code": approved[0]} or time.monotonic() >= self.server.managed_deadline):
+                approved = self.server.plans.get("workflow")
+                if not approved or request != {"code": approved[0]}:
                     raise ValueError("Review the current workflow again.")
+                if time.monotonic() >= self.server.managed_deadline:
+                    self.server.cancel_plan("workflow", approved[0])
+                    raise ValueError("Review the current workflow again.")
+                del self.server.plans["workflow"]
                 if self.path.endswith("/cancel"):
                     invalidate_setup(self.server, approved[1])
                     self.server.workflow = {"status": "cancelled"}
@@ -1680,6 +1796,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.vendor_job = (worker, pending)
                     worker.start()
                     self.reply(202, {"status": "pending"})
+            elif self.path == "/api/managed/tools/repair" and self.server.desktop_tls is not None:
+                if (request != {"version": self.server.app_version} or self.server.tools_status != "unavailable"
+                        or inventory.managed_installation() != "Installed"):
+                    raise ValueError("Check the installed release and review the repair again.")
+                adopt_managed_tools(self.server, repair=True)
+                self.reply(200, {"status": "ready"})
             elif self.path == "/api/managed/desktop/reset":
                 from hcm.desktop_client import reset_preferences
                 role = request.get("environment")
@@ -1720,6 +1842,17 @@ class Handler(BaseHTTPRequestHandler):
                 with desktop_lock(self.server.workspace.state, role) as acquired:
                     launching = not acquired or (current is not None and current.poll() is None)
                 if not launching:
+                    if self.server.desktop_tls is not None:
+                        try:
+                            active = self.server.workspace.home / ".local/share/hermes-managed-tools/current"
+                            if not os.path.lexists(active) or self.server.tools_status != "ready":
+                                adopt_managed_tools(self.server)
+                            else:
+                                checks = runpy.run_path(str(directory / "hcm-managed-tools"))
+                                checks["verified_tree"](checks["active_tree"](self.server.workspace.home, os.getuid()), os.getuid())
+                        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+                            self.server.tools_status = "unavailable"
+                            raise ValueError("Close both Desktop windows, retry, or review managed tools repair in System status.") from None
                     self.server.desktop_processes[role] = subprocess.Popen(
                         args, stdin=subprocess.DEVNULL, start_new_session=True)
                 else:
@@ -1732,61 +1865,10 @@ class Handler(BaseHTTPRequestHandler):
                     except (OSError, ValueError):
                         pass
                 self.reply(202, {"status": "launching"})
-            elif self.path in ("/api/hcm-update/plan", "/api/hcm-update/apply"):
-                if self.server.desktop_tls is not None:
-                    raise ValueError("Use the platform installer for HCM package maintenance.")
-                from hcm import application_update
-
-                state, home = self.server.workspace.state, self.server.workspace.home
-                if self.path.endswith("/plan"):
-                    if request:
-                        raise ValueError("Review the official HCM release and current installation.")
-                    path = application_update.target(home)
-                    installed = self.server.app_version
-                    try:
-                        package = application_update.release()
-                    except (OSError, ValueError, HTTPException, KeyError, TypeError):
-                        raise ValueError("No verified HCM release is available. Check again after a stable release is published.") from None
-                    if not offers_hcm(installed, package["version"]):
-                        raise ValueError("No compatible newer HCM package was found for the current installation.")
-                    plan = {"release": package, "identity": application_update.identity(path), "target": str(path),
-                            "effect": "Install the reviewed HCM package and keep the previous directory. Relaunch HCM after installation.",
-                            "settings": [f"{installed} → {package['version']}", "SHA-256 " + package["sha256"]]}
-                    code = code_for(plan)
-                    self.server.plans.clear()
-                    self.server.plans["hcm-update"] = (code, plan)
-                    self.reply(200, {"code": code, **plan})
-                else:
-                    approved = self.server.plans.get("hcm-update")
-                    if not approved or approved[0] != request.get("code"):
-                        raise ValueError("Review the official HCM package before confirming its update.")
-                    code, plan = self.server.plans.pop("hcm-update")
-                    pending = state / f"service-{code}.json"
-                    write_record(pending, {"status": "pending", "message": "Verifying the official HCM package."})
-
-                    def apply_hcm_update():
-                        self.server.restart_required = application_update.install(home, plan, pending)
-
-                    worker = threading.Thread(target=apply_hcm_update)
-                    self.server.vendor_job = (worker, pending)
-                    self.server.restart_required = True
-                    worker.start()
-                    self.reply(202, {"status": "pending"})
             elif self.path == "/api/windows-helper/open":
                 if request or "WSL2" not in self.server.platform:
                     raise ValueError("Open the helper from HCM in Ubuntu on WSL2.")
                 self.reply(200, windows_helper(start=True))
-            elif self.path == "/api/desktop/choose":
-                if self.server.desktop_tls is not None:
-                    raise ValueError("Choose the AppImage in the native desktop picker.")
-                self.reply(200, {"source": choose_desktop_appimage()})
-            elif self.path == "/api/backup/choose":
-                if self.server.desktop_tls is not None:
-                    raise ValueError("Choose the portable ZIP in the native desktop picker.")
-                if request:
-                    raise ValueError("Open the file chooser and select one backup.")
-                self.reply(200, {"source": choose_local_file("HCM backup", "ZIP backups | *.zip *.ZIP",
-                                                            otherwise=", or use Check a ZIP in the terminal")})
             elif self.path == "/api/backup/restore-review":
                 if request:
                     raise ValueError("Review the current managed installation.")
@@ -1871,7 +1953,7 @@ class Handler(BaseHTTPRequestHandler):
                             "installedPackage": installed_package_evidence(state)}
                     code = secrets.token_urlsafe(32)
                     self.server.plans.clear()
-                    self.server.plans["desktop"] = (code, plan)
+                    self.server.plans["desktop"] = (code, plan, time.monotonic() + MANAGED_REVIEW_SECONDS)
                     self.reply(200, {"code": code, **plan})
                 elif self.path.endswith("/plan"):
                     source = request.get("source")
@@ -1932,13 +2014,13 @@ class Handler(BaseHTTPRequestHandler):
                     if selected:
                         selected.review = code
                     self.server.plans.clear()
-                    self.server.plans["desktop"] = (code, plan)
+                    self.server.plans["desktop"] = (code, plan, time.monotonic() + MANAGED_REVIEW_SECONDS)
                     self.reply(200, {"code": code, **plan})
                 else:
                     approved = self.server.plans.get("desktop")
                     if not approved or request != {"code": approved[0]}:
                         raise ValueError("Review the exact Desktop package before installing.")
-                    code, plan = self.server.plans.pop("desktop")
+                    code, plan = self.server.plans.pop("desktop")[:2]
                     check_install_receipt(state, plan)
                     record = state / f"desktop-{code}.json"
                     selected = None
@@ -2065,15 +2147,15 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("The selected action requires a verified managed runtime or engine service. Check Docker and complete protected setup in Managed Hermes.")
                 plan = services.preview(self.server.workspace.home, request.get("kind"))
                 planned = {**plan, "argv": [["/usr/bin/setpriv", "--no-new-privs", *argv] for argv in plan["actions"]]}
-                code = code_for(planned)
+                code = code_for({**planned, "nonce": secrets.token_hex(16)})
                 self.server.plans.clear()
-                self.server.plans["service"] = (code, plan)
+                self.server.plans["service"] = (code, plan, time.monotonic() + MANAGED_REVIEW_SECONDS)
                 self.reply(200, {"code": code, **planned})
             elif self.path == "/api/service/apply":
                 approved = self.server.plans.get("service")
                 if approved is None or request.get("code") != approved[0]:
                     raise ValueError("Preview the user operation again before confirming.")
-                code, plan = approved
+                code, plan = approved[:2]
                 del self.server.plans["service"]
                 record = self.server.workspace.state / f"service-{code}.json"
                 write_record(record, {"status": "pending", "plan": plan})

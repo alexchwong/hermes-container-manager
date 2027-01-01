@@ -107,11 +107,14 @@ def exercise(browser, fixture, width):
             for key, ticket in fixture.broker.tickets.items():
                 fixture.broker.tickets[key] = (0, *ticket[1:])
         replace.click()
-        recheck_label = "Recheck and continue upload" if files_label == "File System" else "Review destination"
-        review_again = page.get_by_role("button", name=recheck_label, exact=True)
-        expect(review_again).to_be_visible()
+        expect(page.locator(".hc-file-operation")).to_contain_text("Expired or changed upload approval")
         assert (fixture.cloud / "profiles/researcher/imports/note.md").read_bytes().startswith(b"# Synthetic heading\n")
-        review_again.click()
+        # Native upload consumes its selection even when approval has expired.
+        page.get_by_role("button", name="Close", exact=True).click()
+        page.locator('input[name="hcmFile"]').set_input_files({
+            "name": "note.md", "mimeType": "text/markdown", "buffer": b"# Synthetic heading updated\n",
+        })
+        page.get_by_role("button", name="Confirm upload", exact=True).click()
         expect(replace).to_be_visible()
         fixture.broker.preflight = delay_library
         replace.click()
@@ -290,7 +293,7 @@ def queue(browser, fixture, width):
         assert result.value.suggested_filename == "table.csv"
         assert result.value.path().read_bytes() == b"a,b\r\n"
         expect(panel).to_contain_text("4 of 4 finished")
-        expect(panel).to_contain_text("Sent to browser")
+        expect(panel).to_contain_text("Saved")
         assert order == ["review", "upload", "move", "download", "review", "upload"]
         assert (root / "Archive/notes.txt").read_bytes() == b"original"
         click("Close")
@@ -576,7 +579,7 @@ def queued_download(browser, fixture, width):
             with page.expect_download() as result:
                 button("Download " + name).click()
             assert result.value.suggested_filename == name
-            expect(page.locator(".hc-explorer-info")).to_contain_text(name + " · Sent to browser")
+            expect(page.locator(".hc-explorer-info")).to_contain_text(name + " · Saved")
             if width < 650:
                 button("Back to explorer").click()
         page.get_by_role("treeitem", name="notes.txt").click()

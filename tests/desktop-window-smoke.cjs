@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
-const { app, dialog } = require('electron');
+const { app, dialog, ipcMain } = require('electron');
 const { createDesktopWindow, keepDesktopWindow, officialLink } = require('../desktop/native-window.cjs');
 const { startBackend } = require('../desktop/backend-process.cjs');
 const release = require('../desktop/electron-release.json');
@@ -76,6 +76,16 @@ serve_desktop(home, state, "Native Ubuntu")
     });
     let window;
     try {
+        ipcMain.handle('hcm:pick-backup-output', () => {});
+        try {
+            await assert.rejects(createDesktopWindow(path.join(root, 'hcm'), () => backend.current()), /second handler/i);
+        } finally {
+            ipcMain.removeHandler('hcm:pick-backup-output');
+        }
+        for (let cycle = 0; cycle < 2; cycle++) {
+            const first = await createDesktopWindow(path.join(root, 'hcm'), () => backend.current());
+            first.destroy();
+        }
         let simulateReplacement = false;
         let available = true;
         window = await createDesktopWindow(path.join(root, 'hcm'),

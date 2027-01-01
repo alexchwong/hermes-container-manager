@@ -47,7 +47,7 @@ def stage_runtime(distribution, root, arch):
             destination.chmod(0o755 if info.external_attr >> 16 & 0o111 else 0o644)
 
 
-def stage_backend(root):
+def stage_backend(root, *, disposable=False):
     backend = root / "backend"
     for name in runpy.run_path(str(ROOT / "tools/build-zip.py"))["MANIFEST"]:
         if name.startswith("hcm/") or name in {"VERSION", "hermes-config-manager-windows.ps1"}:
@@ -56,8 +56,7 @@ def stage_backend(root):
         copy(ROOT / "hcm" / name, backend / "hcm" / name)
     for name in EXECUTABLES:
         copy(ROOT / "packaging" / name, backend / "packaging" / name, 0o755)
-    build_tools = runpy.run_path(str(ROOT / "tools/build-managed-tools.py"))["build"]
-    build_tools(backend / "managed-tools", backend / "packaging/managed-tools-sha256.json")
+    runpy.run_path(str(ROOT / "tools/build-managed-tools.py"))["provision"](backend, disposable=disposable)
     for source in (ROOT / "desktop").iterdir():
         if source.suffix in {".cjs", ".json"}:
             copy(source, root / "desktop" / source.name)
@@ -66,11 +65,11 @@ def stage_backend(root):
     copy(ROOT / "VERSION", root / "VERSION")
 
 
-def stage_package(root, arch, distribution):
+def stage_package(root, arch, distribution, *, disposable=False):
     application = root / APPLICATION
     application.mkdir(parents=True)
     stage_runtime(distribution, application, arch)
-    stage_backend(application)
+    stage_backend(application, disposable=disposable)
     copy(ROOT / "packaging/hcm-desktop", root / "usr/bin/hermes-container-manager", 0o755)
     copy(ROOT / "packaging/hcm-electron.apparmor", root / "etc/apparmor.d/hcm-electron")
     docs = root / "usr/share/doc/hermes-container-manager"
@@ -123,20 +122,21 @@ def stage_package(root, arch, distribution):
         entry.chmod(0o755)
 
 
-def build(distribution, output, arch):
+def build(distribution, output, arch, *, disposable=False):
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     with tempfile.TemporaryDirectory(prefix="hcm-deb-") as staged:
         root = Path(staged)
         root.chmod(0o755)
-        stage_package(root, arch, distribution)
+        stage_package(root, arch, distribution, disposable=disposable)
         subprocess.run(["dpkg-deb", "--root-owner-group", "-Zzstd", "-z3", "--build", str(root), str(output)], check=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--disposable-test", action="store_true")
     parser.add_argument("--architecture", choices=ARCH, default="amd64")
     parser.add_argument("--electron", type=Path, required=True)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    build(args.electron, args.output, args.architecture)
+    build(args.electron, args.output, args.architecture, disposable=args.disposable_test)

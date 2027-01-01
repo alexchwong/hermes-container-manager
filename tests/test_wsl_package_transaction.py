@@ -47,7 +47,7 @@ exec(%r, scope)
                    'sys.stdin.buffer.readline(65537).rstrip(b"\\n"),validate=True),"hcm-wsl-worker","exec"))')
         self.argv = [sys.executable, "-I", "-B", "-c", program, str(self.home), str(self.os_release)]
         self.bootstrap = base64.b64encode(script.encode()) + b"\n"
-        files = {"VERSION": b"1.2.3\n", "hcm/desktop_session.py": b"# native fixture\n"}
+        files = {"packaging/managed-tools-sha256.json": b"fixture", "VERSION": b"1.2.3\n", "hcm/desktop_session.py": b"# native fixture\n"}
         for name in ("hcm-package-guard", "hcm-desktop-role", "hcm-managed-tools"):
             files[f"packaging/{name}"] = b"# guarded fixture\n"
         manifest = json.dumps({name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}).encode()
@@ -103,6 +103,39 @@ exec(%r, scope)
                 child.stdin.close()
                 self.assertEqual(child.wait(timeout=5), 1 if interrupt or bad_archive or busy else 0,
                                  child.stderr.read().decode("utf-8", errors="replace"))
+
+    def probe(self, command, *phases):
+        messages = b"".join(json.dumps(value).encode() + b"\n" for value in (command, *phases))
+        result = subprocess.run(self.argv, input=self.bootstrap + messages, capture_output=True, timeout=10)
+        return [json.loads(line)["status"] for line in result.stdout.splitlines()]
+
+    def test_applied_first_install_requires_verified_pair_before_finalization_and_switch(self):
+        serial = "1"*32
+        self.transaction("install", serial, interrupt=True)
+        inspect = dict(operation="inspect", intended=self.intended, owner=os.getuid())
+        self.assertEqual(self.probe(inspect), ["refused"])
+        finish = dict(operation="install", serial=serial, intended=self.intended, finalizeOnly=True)
+        self.assertEqual(self.probe(dict(finish, serial="2"*32)), ["refused"])
+        self.assertEqual(self.probe(finish, {"phase":"release"}), ["deployed", "complete"])
+        self.assertEqual(self.probe(inspect), ["verified"])
+        self.assertEqual(self.probe(dict(inspect, owner=os.getuid()+1)), ["refused"])
+        (self.backend / "VERSION").write_text("changed")
+        self.assertEqual(self.probe(inspect), ["refused"])
+        self.assertEqual(self.probe(finish), ["refused"])
+
+    def test_release_floor_and_existing_removal(self):
+        for version in ("22.04", "24.04", "26.04", "bad"):
+            self.os_release.write_text(f'ID=ubuntu\nVERSION_ID="{version}"\n')
+            for operation in ("install", "repair", "remove"):
+                with self.subTest(version=version, operation=operation):
+                    message = {"operation": operation, "serial": "a" * 32, "intended": self.intended}
+                    reply = subprocess.run(self.argv, input=self.bootstrap + json.dumps(message).encode() + b"\n",
+                                           capture_output=True, timeout=10)
+                    response = json.loads(reply.stdout.splitlines()[0])
+                    supported = version in {"24.04", "26.04"} or operation == "remove"
+                    self.assertEqual(response["status"], "ready" if supported else "refused")
+                    if not supported:
+                        self.assertEqual(response["reason"], "worker-platform")
 
     def test_interrupted_pair_reuses_the_exact_marker_and_removal_retains_the_guard(self):
         serial = "a" * 32

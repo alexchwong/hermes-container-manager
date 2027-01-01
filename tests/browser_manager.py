@@ -21,7 +21,7 @@ from hcm import managed_service, privilege, protected_engine, server
 REF = "a" * 64
 OTHER = "b" * 64
 NEW = "Newer version available"
-HCM_UPDATE_EFFECT = "Replace HCM, preserve the previous package, relaunch and rescan. Review service and Desktop separately."
+
 DESKTOP_EFFECT = "Verify and install the packaged Desktop. Keep the previous package and both Hermes environments."
 
 
@@ -70,6 +70,7 @@ class Screen:
             "overview": self.overview,
             "workflow/result": {"status": "idle"},
             "workflow/cancel": {"status": "cancelled"},
+            "review/cancel": {"status": "cancelled"},
             "managed/result": {"status": "verified"},
             "managed/apply": {"status": "pending", "terminal": "window"},
             "desktop/apply": {"status": "pending"},
@@ -89,7 +90,11 @@ class Screen:
         req = route.request
         path = urlsplit(req.url).path[5:]
         body = req.post_data_json if req.post_data else None
-        if body is not None:
+        if path == "review/cancel" and body["family"] == "workflow":
+            self.calls.append((path, body))
+        if path == "managed/plan" and body["operation"] in {"portable-export", "portable-create-export"}:
+            assert body["outputReference"] == "f"*48
+        if body is not None and path != "review/cancel":
             self.calls.append((path, body))
         value = self.values.get(path, {})
         if path == "versions/check":
@@ -110,6 +115,11 @@ class Screen:
     def plan_details(self, body):
         op = body["operation"]
         fields = {"reference": body.get("reference"), "backup": body.get("backup"), "choice": body.get("choice")}
+        if op == "portable-export":
+            with patch("hcm.backup_envelope.summary_record", return_value={"digest":fields["reference"], "size":256}):
+                plan = privilege.managed_plan(self.app.workspace.state, "fixture", op,
+                                              output_reference="e"*64, **fields)
+            return dict(plan, outputReference=body["outputReference"])
         if op in {"remove-profile", "credentials"}:
             fields.update(environment=body["environment"], profile=body["profile"])
             if "keys" in body:
@@ -170,6 +180,9 @@ class Screen:
                   patch("hcm.privilege.retained_status", return_value=None if installed else "retained"),
                   patch("hcm.inventory.managed_installation", return_value="Installed" if installed else "Missing"),
                   patch("hcm.managed_files.FileClient.request", return_value=nullcontext(response))):
+                if op == "portable-create-export":
+                    plan = privilege.managed_plan(state, "fixture", op, output_reference="e"*64, **fields)
+                    return dict(plan, outputReference=body["outputReference"])
                 return privilege.managed_plan(state, "fixture", op, **fields)
         return privilege.managed_plan(self.app.workspace.state, "fixture", op, mode=body.get("removalMode"), **fields)
 
@@ -212,6 +225,8 @@ class Screen:
         with self.page.expect_response(lambda response: urlsplit(response.url).path == "/api/managed/result"):
             self.button(name).nth(index).click()
         expect(self.page.locator("dialog[open]")).to_have_count(0)
+        if request["operation"] in {"portable-export", "portable-create-export"}:
+            request = dict(request, outputReference="f"*48)
         assert [(path, body) for path, body in self.calls[before:] if path.startswith("managed/")] == [
             ("managed/plan", request), ("managed/apply", {"code": "synthetic"})]
 
@@ -249,7 +264,7 @@ def A1(t):
     expect(t.confirmation()).to_be_enabled()
     t.see("original review deadline")
     t.click("Cancel")
-    assert t.calls[-1] == ("workflow/cancel", {"code": "fresh"})
+    assert t.calls[-1] == ("review/cancel", {"family": "workflow", "code": "fresh"})
 
     t.overview.update(managedInstallation="Incomplete", managedServiceInstalled=False, commands={"docker": None})
     t.values["workflow/plan"] = dict(successor(), operation="setup", steps=[dict(kind="docker")])
@@ -265,7 +280,7 @@ def workflow_refusals(t):
     import time
 
     plan = successor()
-    for name in ("workflow/result", "workflow/apply", "workflow/cancel"):
+    for name in ("workflow/result", "workflow/apply", "review/cancel"):
         t.values[name] = lambda route, body: route.continue_()
     for busy in (False, True):
         for approve in (True, False):
@@ -283,7 +298,7 @@ def workflow_refusals(t):
                     assert "workflow" in t.app.plans
                 else:
                     expect(t.page.get_by_role("dialog")).to_have_count(0)
-                    t.see("Open a fresh review")
+                    t.see("Open a fresh review" if approve else "Cancelled. Open a new review")
                     assert "workflow" not in t.app.plans
                 assert "Unconfirmed result" not in t.page.locator("#outcome").inner_text()
                 assert t.app.vendor_job is None
@@ -1064,41 +1079,9 @@ def A4(t):
 
 def handoff(t):
     t.feeds["hcm"] = dict(status="Update available", latest="2", reference=REF)
-    t.values["workflow/plan"] = dict(
-        operation="upgrade",
-        code="old",
-        stage="review",
-        components={"hcm": {"eligible": True}},
-        steps=[dict(kind="hcm", release={"version": "2"}, releaseReference=REF, effect=HCM_UPDATE_EFFECT)],
-    )
-    t.values["workflow/apply"] = lambda route, body: route.abort()
     t.open()
-    t.click("Update HCM")
-    t.see("Unconfirmed result")
-    expect(t.page.locator("#outcome")).to_contain_text("Start menu")
-    with browser_server(t.app.workspace.home, t.app.workspace.state, "Ubuntu test") as app:
-        threading.Thread(target=app.serve_forever, daemon=True).start()
-        try:
-            assert app.authority != t.app.authority
-            fresh = Screen(t.page.context.browser, app)
-            fresh.overview["appVersion"] = "2"
-            fresh.values["workflow/result"] = dict(
-                successor(),
-                steps=[dict(kind="managed", operation="update", effect="Review the protected service")],
-            )
-            fresh.open()
-            dialog = fresh.page.get_by_role("dialog")
-            expect(dialog).to_contain_text("Review the protected service")
-            expect(dialog).not_to_contain_text("Install Hermes Desktop")
-            fresh.click("Cancel")
-            assert [item for item in t.calls + fresh.calls if item[0].startswith("workflow/")] == [
-                ("workflow/plan", {"operation": "upgrade"}),
-                ("workflow/apply", {"code": "old"}),
-                ("workflow/cancel", {"code": "fresh"}),
-            ]
-            fresh.page.close()
-        finally:
-            app.shutdown()
+    expect(t.button("Update HCM")).to_have_count(0)
+    assert not any(path.startswith("hcm-update/") for path, _ in t.calls)
 
 
 def A5(t):
@@ -1190,28 +1173,7 @@ def A6(t):
     t.click_direct("Update managed service", dict(operation="update", reference=OTHER))
     t.feeds["hcm"] = dict(status="Update available", latest="2", reference=REF)
     t.click("Check again")
-    t.click("Update HCM")
-    t.see("chmod go-w")
-    expect(t.button("Update managed service")).to_have_count(0)
-    t.values["workflow/plan"] = dict(
-        operation="upgrade",
-        code="first",
-        stage="review",
-        components={"hcm": {"eligible": True}},
-        steps=[{"kind": "hcm", "release": {"version": "2"}, "releaseReference": REF, "effect": HCM_UPDATE_EFFECT}],
-    )
-    t.values["workflow/apply"] = {"status": "pending"}
-    t.values["workflow/result"] = {"status": "verified"}
-    t.click("Update HCM")
-    t.see("new address")
-    expect(t.confirmation()).to_have_count(0)
-    for installation, compatibility in (("Installed", "incompatible"), ("Missing", None)):
-        t.overview.update(managedInstallation=installation, serviceVersion=compatibility,
-                          managedServiceInstalled=installation == "Installed")
-        t.focus()
-        t.click("Update HCM")
-        t.see("new address")
-        expect(t.confirmation()).to_have_count(0)
+    expect(t.button("Update HCM")).to_have_count(0)
     t.overview.update(managedInstallation="Installed", serviceVersion="different", managedServiceInstalled=True)
     t.feeds["hcm"] = {"status": "No update available", "latest": "1"}
     t.click("Check again")
@@ -1461,7 +1423,7 @@ def A8(t):
         ):
             with (
                 tempfile.TemporaryDirectory() as directory,
-                closing(files.FilesFixture(Path(directory))) as fixture,
+                closing(files.FilesFixture(Path(directory), browser_server)) as fixture,
             ):
                 case(browser, fixture, width)
 
@@ -1570,7 +1532,7 @@ def A9(t):
     before = len(t.calls)
     t.click("Export a copy")
     expect(t.page.get_by_role("dialog")).to_have_count(0)
-    assert t.calls[before:] == [("managed/plan", {"operation": "portable-export", "backup": SECOND, "reference": REF})]
+    assert t.calls[before:] == [("managed/plan", {"operation": "portable-export", "backup": SECOND, "reference": REF, "outputReference":"f"*48})]
     t.see("Evidence changed")
     t.values.pop("managed/plan")
     scan(t, dict(s, lowerBound=True, incomplete=["unknown"]))
@@ -2272,42 +2234,12 @@ def deadlines(t):
 
 
 def permissions(t):
-    from unittest.mock import patch
-
-    from hcm import application_update
-
-    target = t.app.workspace.home / ".local/share/hermes-config-manager"
-    target.mkdir(parents=True, exist_ok=True)
-    package = {"version": "1.0.0", "url": "https://example.invalid"}
-    t.feeds["hcm"] = dict(status="Update available", latest="1.0.0", reference=privilege.code_for(package))
-
-    def real(route, body):
-        route.continue_()
-
-    t.values["workflow/plan"] = real
-    t.values["workflow/cancel"] = real
     t.open()
-    with (
-        patch.object(application_update, "__file__", str(target / "hcm/application_update.py")),
-        patch.object(application_update, "release", return_value=package),
-    ):
-        for directory in (target, target.parent, target.parent.parent):
-            directory.chmod(0o775)
-            try:
-                t.click("Update HCM")
-                t.see("Access denied")
-                t.see("chmod go-w")
-                assert not t.app.plans
-            finally:
-                directory.chmod(0o700)
-        t.click("Check again")
-        t.values["workflow/apply"] = {"status": "pending"}
-        t.values["workflow/result"] = {"status": "verified"}
-        t.click("Update HCM")
-        t.see("new address")
-        expect(t.confirmation()).to_have_count(0)
-        assert len(t.app.plans["workflow"][1]["steps"]) == 1
-        assert all(path in ("versions/check", "workflow/plan", "workflow/apply") for path, _ in t.calls)
+    for action in ("plan", "apply"):
+        t.page.unroute("**/api/**")
+        assert t.page.evaluate("""async path => (await fetch(path, {
+            method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'
+        })).status""", "/api/hcm-update/" + action) == 404
 
 
 def recovery_control_names(t):

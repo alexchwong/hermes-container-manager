@@ -78,8 +78,10 @@ def service_review(state):
 def execute(state, tools, bootstrap, plan, *, legacy_extraction):
     code = privilege.code_for(plan)
     path = state / f"privilege-{code}.json"
-    privilege.write_record(path, {"status": "pending", "plan": plan}, durable=True)
+    if not os.environ.get("DISPLAY") or ("wsl2" in os.uname().release.lower() and not Path("/mnt/wslg").is_dir()):
+        raise ValueError("Restore the graphical Ubuntu display or WSLg and review removal again.")
     terminal = sudo_terminal(fixed=True)
+    privilege.write_record(path, {"status": "pending", "plan": plan}, durable=True)
     subprocess.run([terminal, "-T", "Hermes Container Manager", "-e", "/usr/bin/python3", "-I", "-c",
                     RUNNER, str(bootstrap), str(tools), str(state), code,
                     "1" if legacy_extraction else "0"], check=False)

@@ -1,5 +1,9 @@
 # Development
 
+- Cancel a review before quitting or switching Ubuntu distributions. Check Activity for interrupted operations.
+- Add another Ubuntu distribution from the Windows installer and use Installed apps for removal.
+- Managed launchers check signed files offline. System status offers repair for damaged tools.
+
 - HCM opens from a native Ubuntu DEB or a Windows EXE paired with Ubuntu WSL2. Closing the manager hides the session. Use Quit before package maintenance.
 - The File System and backup actions use native file selection and save dialogs. Xterm handles Ubuntu administrator approval separately.
 - The independent `hermes-managed-remove` command reviews keep-data removal and recovery when HCM is unavailable.

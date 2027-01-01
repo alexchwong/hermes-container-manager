@@ -1,5 +1,5 @@
 # Operates only on a fresh GitHub-hosted Windows test registration.
-param([Parameter(Mandatory)][string]$Installer, [switch]$InstallOnly)
+param([Parameter(Mandatory)][string]$Installer, [string]$Second, [switch]$InstallOnly)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows') {
@@ -74,7 +74,7 @@ function Install-Pair([string]$Registration, [string]$Label) {
         $shortcut.Arguments -cne "--wsl-registration=$Registration") {
         throw 'The installed Start menu entry did not bind the exact launcher and registration.'
     }
-    $maintenance = Join-Path $state 'hermes-container-manager-setup.exe'
+    $maintenance = Join-Path $state ("remove-" + $receipt.maintenance + ".exe")
     $app = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HermesContainerManager'
     if (!(Test-Path -LiteralPath $maintenance -PathType Leaf) -or $app.UninstallString -cne ('"' + $maintenance + '" /uninstall')) {
         throw 'The installed Windows Apps entry did not point to the verified maintenance executable.'
@@ -228,7 +228,12 @@ Close-InstalledManager $manager
 Confirm-SurvivingBackendRefusesReplacement $registration
 # This is the freshly created, disposable CI registration, with fixture files only.
 Invoke-FixtureWsl --unregister $distro
-Remove-InstalledPair $Installer 'Windows uninstall after proven registration absence'
+$first = $Installer
+$installed = Get-Content -Raw (Join-Path $state 'installed-pair.json') | ConvertFrom-Json
+Remove-InstalledPair (Join-Path $state ("remove-" + $installed.maintenance + ".exe")) 'Windows uninstall after proven registration absence'
+$Installer = $Second
+$unknown = Join-Path $state 'hermes-container-manager-setup.exe'
+[IO.File]::WriteAllText($unknown, 'fixture')
 Write-Output 'PASS: actual EXE paired installation, Start menu launch, busy refusal and removal after proven WSL absence'
 
 Invoke-FixtureWsl -d $replacement -u hcm-launch --exec sh -ec 'test -f ~/fixture-retained; test ! -e ~/.local/share/hermes-container-manager'
@@ -310,7 +315,7 @@ Wait-DesktopCondition 'Publication of independent WSL removal and role entries' 
 Close-InstalledManager $manager
 $retained = (Invoke-FixtureWsl -d $replacement --cd $source --exec bash tests/wsl-retained-tools.bash --disposable installed | Out-String).Trim()
 $bootBefore = (Invoke-FixtureWsl -d $replacement --exec cat /proc/sys/kernel/random/boot_id | Out-String).Trim()
-Remove-InstalledPair (Join-Path $state 'hermes-container-manager-setup.exe') 'Windows uninstall with a retained Ubuntu registration'
+Remove-InstalledPair (Join-Path $state ("remove-" + (Get-Content -Raw (Join-Path $state 'installed-pair.json') | ConvertFrom-Json).maintenance + ".exe")) 'Windows uninstall with a retained Ubuntu registration'
 if ((RegistrationId $replacement) -cne $replacementId) { throw 'The reviewed Ubuntu registration changed during uninstall.' }
 $removed = (Invoke-FixtureWsl -d $replacement --cd $source --exec bash tests/wsl-retained-tools.bash --disposable removed | Out-String).Trim()
 if (!$retained -or $retained -cne $removed) { throw 'Normal uninstall changed the independent launcher, icons or owner fixture.' }
@@ -332,5 +337,7 @@ if ($afterRoles -cne $retained) { throw 'Launching the two roles changed the ret
 Invoke-FixtureWsl -d $replacement -u root --cd $source --exec python3 tests/native-removal-recovery.py interrupt
 Invoke-FixtureWsl --shutdown
 Invoke-FixtureWsl -d $replacement -u root --cd $source --exec python3 tests/native-removal-recovery.py recover
+$Installer = $first
+if ([IO.File]::ReadAllText($unknown) -cne 'fixture') { throw 'An unknown legacy file changed.' }
 Install-Pair $replacementId 'Reinstall after retained WSL tools survived a reboot'
 Write-Output 'PASS: normal Windows uninstall retained the registered WSL tools across reboot and accepted an idle reinstall'

@@ -43,7 +43,14 @@ namespace Hcm.Packaging
                     ReportPhase(state, explicitRegistration, phase);
                     Extract(staged);
                     string runtime = Path.Combine(staged, "runtime");
-                    CopyRuntime(Path.Combine(staged, "host"), runtime);
+                    string inventory = Path.Combine(staged, "remove-runtime.txt");
+                    if (File.Exists(inventory))
+                    {
+                        if (operation != "remove") return 1;
+                        string installed = Path.Combine(local, "Programs", "Hermes Container Manager");
+                        CopyRemovalRuntime(installed, runtime, inventory);
+                    }
+                    else CopyRuntime(Path.Combine(staged, "host"), runtime);
                     var start = new ProcessStartInfo(Path.Combine(runtime, "electron.exe"),
                         "\"" + Path.Combine(staged, "controller") + "\"")
                     {
@@ -179,6 +186,27 @@ namespace Hcm.Packaging
                         using (Stream input = member.Open())
                         using (var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                             input.CopyTo(output);
+                    }
+                }
+            }
+        }
+
+        private static void CopyRemovalRuntime(string source, string destination, string inventory)
+        {
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                foreach (string row in File.ReadLines(inventory))
+                {
+                    string relative = row.Substring(65).Replace('/', '\\');
+                    if (Path.IsPathRooted(relative) || relative.Contains("..") || relative.Contains(":"))
+                        throw new InvalidDataException();
+                    string target = Path.Combine(destination, relative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    File.Copy(Path.Combine(source, relative), target, false);
+                    using (var file = File.OpenRead(target))
+                    {
+                        string digest = BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "").ToLowerInvariant();
+                        if (digest != row.Substring(0, 64)) throw new InvalidDataException();
                     }
                 }
             }

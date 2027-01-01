@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 if [ "$#" -eq 0 ]; then
-    native=/usr/lib/hermes-container-manager/hcm-desktop
+    native=/usr/bin/hermes-container-manager
     if [ -x "$native" ]; then
         exec "$native"
     fi

@@ -242,7 +242,7 @@ case $part in
         ;;
 esac
 if [ -n "$baseline_source" ]; then
-    begin_group 'Replace HCM and cancel the fresh service review'
+    begin_group 'Refuse retired replacement and cancel the separate service review'
     cp tests/installed_self_update.py tests/workflow_client.py "$fixture/"
     chmod 0644 "$fixture/installed_self_update.py" "$fixture/workflow_client.py" "$fixture/candidate.zip"
     before=$(systemctl show "$unit" -p MainPID -p ActiveEnterTimestampMonotonic)

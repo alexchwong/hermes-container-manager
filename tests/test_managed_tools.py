@@ -38,6 +38,55 @@ class ManagedToolsTest(unittest.TestCase):
         self.evidence = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
         self.enterContext(patch.dict(self.publish.__globals__, {"official_manifest": lambda _: self.evidence}))
 
+    def test_standalone_preflight_leaves_no_pending_record(self):
+        for display in ("", ":99"):
+            with patch.dict(os.environ, DISPLAY=display), patch.object(
+                    managed_tools_cli, "sudo_terminal", side_effect=ValueError("missing terminal")):
+                with self.assertRaises(ValueError):
+                    managed_tools_cli.execute(self.state, self.source, self.root, {}, legacy_extraction=False)
+                self.assertFalse(list(self.state.iterdir()))
+
+    def test_offline_signed_staging_and_tamper(self):
+        stage = runpy.run_path(str(ROOT / "tools/build-deb.py"))["stage_backend"]
+        root = self.root / "stage"
+        stage(root, disposable=True)
+        backend = root / "backend"
+        tool = runpy.run_path(str(backend / "packaging/hcm-managed-tools"))
+        source = backend / "managed-tools"
+        version, files = tool["verified_tree"](source, self.owner)
+        proof = backend / "packaging/managed-tools-sha256.json"
+        raw = proof.read_bytes()
+        keys = tool["TRUSTED_KEYS"]
+        verify = tool["authenticate"]
+        self.assertEqual(verify(raw, keys, version)["files"], files)
+        for pin, release, revision in (({}, version, None), (keys, "9.8.7", None), (keys, version, "0"*40)):
+            with self.assertRaises(ValueError):
+                verify(raw, pin, release, revision)
+        altered = json.loads(raw)
+        del altered["inventory"]["files"]["hcm/privilege.py"]
+        with self.assertRaises(ValueError):
+            verify(json.dumps(altered).encode(), keys, version)
+        target = source / "hcm/privilege.py"
+        target.write_bytes(b"changed")
+        altered["inventory"]["files"]["hcm/privilege.py"] = hashlib.sha256(target.read_bytes()).hexdigest()
+        proof.write_text(json.dumps(altered))
+        with self.assertRaises(ValueError):
+            tool["verified_tree"](source, self.owner)
+        with self.assertRaises(ValueError):
+            self.bootstrap["official_manifest"](version)
+
+    def test_reviewed_repair_keeps_damaged_release_until_replacement_verifies(self):
+        publish = lambda **kw: self.publish(self.source, self.home, self.owner,
+                                            lambda: locked_packages(self.state), self.activate, **kw)
+        tools = publish()
+        module = tools / "hcm/privilege.py"
+        module.write_bytes(b"damaged")
+        with self.assertRaises(ValueError):
+            publish()
+        self.assertEqual(module.read_bytes(), b"damaged")
+        publish(repair=True)
+        self.assertEqual(module.read_bytes(), b"fixture")
+
     def activate(self, tools):
         self.assertEqual(self.bootstrap["active_tree"](self.home, self.owner), tools)
         for role in ("cloud", "local"):

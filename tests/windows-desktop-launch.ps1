@@ -17,12 +17,15 @@ if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $release.
     throw 'The Electron distribution digest does not match the pinned value.'
 }
 $installer = Join-Path $env:RUNNER_TEMP 'hermes-container-manager-candidate.exe'
-python tools/build-windows-exe.py --electron $zip $installer
+python tools/build-windows-exe.py --disposable-test --electron $zip $installer
 if ((Get-Item -LiteralPath $installer).Length -le 0) { throw 'The Windows executable candidate is empty.' }
 Write-Output 'PASS: built the fixed-entry Windows EXE candidate from the pinned Electron distribution'
 $windowsPowerShell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 if ($Mode -eq 'desktop-shell') {
-    & $windowsPowerShell -NoProfile -NonInteractive -File "$PSScriptRoot/windows-native-install.ps1" -Installer $installer
+    $second = Join-Path $env:RUNNER_TEMP 'hcm-second.exe'
+    python tools/build-windows-exe.py --disposable-test --electron $zip $second
+    if ((Get-FileHash $second).Hash -eq (Get-FileHash $installer).Hash) { throw 'Expected distinct installers.' }
+    & $windowsPowerShell -NoProfile -NonInteractive -File "$PSScriptRoot/windows-native-install.ps1" -Installer $installer -Second $second
     return
 }
 & $windowsPowerShell -NoProfile -NonInteractive -File "$PSScriptRoot/windows-native-install.ps1" -Installer $installer -InstallOnly

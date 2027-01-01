@@ -21,11 +21,11 @@ from hcm.store_files import CloudImports, DIRECTORY, StoreFiles, directory_ident
 
 
 class FilesFixture:
-    def __init__(self, directory):
+    def __init__(self, directory, server_factory=LocalServer):
         self.directory = directory
         self.home = directory / "home"
         self.home.mkdir()
-        self.server = LocalServer(self.home, self.home / "state", "Ubuntu fixture")
+        self.server = server_factory(self.home, self.home / "state", "Ubuntu fixture")
         key = secrets.token_urlsafe(32)
         credential = self.server.workspace.state / TOKEN_FILE
         credential.write_text(key)

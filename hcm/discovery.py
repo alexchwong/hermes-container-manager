@@ -96,7 +96,9 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPERATION_RECORD = re.compile(
     r"(privilege|vendor|service|agent-operation|model-operation|desktop)-([a-f0-9]{64})\.json"
 )
+GUIDED_RECORD = re.compile(r"(workflow|workflow-step)-([a-f0-9]{64}|[a-f0-9]{32})\.json")
 OPERATION_LABEL = {
+    "workflow": "Guided operation", "workflow-step": "Guided step",
     "privilege": "Privileged operation", "vendor": "Hermes installation",
     "service": "User service operation", "agent-operation": "Agent operation",
     "model-operation": "Model operation", "desktop": "Desktop installation",
@@ -124,7 +126,7 @@ MANAGED_OPERATION_LABEL = {
 def operation_records(state):
     candidates = []
     for path in state.glob("*.json"):
-        if match := OPERATION_RECORD.fullmatch(path.name):
+        if match := OPERATION_RECORD.fullmatch(path.name) or GUIDED_RECORD.fullmatch(path.name):
             try:
                 candidates.append((path.lstat().st_mtime_ns, path, match))
             except OSError:
@@ -132,6 +134,8 @@ def operation_records(state):
     for _, path, match in sorted(candidates, key=lambda item: (item[0], item[1].name), reverse=True)[:512]:
         try:
             entry, modified = read_private_record(path, 131072)
+            if match[1].startswith("workflow") and entry.get("status") not in ("pending", "uncertain", "interrupted"):
+                continue
             yield match[1], match[2][:12], entry, modified
         except (OSError, ValueError):
             continue

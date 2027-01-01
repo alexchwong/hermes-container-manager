@@ -208,7 +208,7 @@ function startup() {
         }
     }
 
-    async function stopSession(switching) {
+    async function stopSession(switching, target) {
         const current = backend?.current();
         if (!current) {
             throw new Error('The private backend is unavailable. Check that HCM and its operations have stopped before reopening.');
@@ -227,6 +227,7 @@ function startup() {
                 buttons: ['Cancel', verb], cancelId: 0, defaultId: 0, noLink: true,
             });
             if (response !== 1) return false;
+            if (target) await verifyDeployment(target);
         }
         const result = await sessionRequest(current, '/api/native/quit', {}, isCurrent);
         if (result.status !== 200 || result.payload.status !== 'stopping') {
@@ -248,8 +249,8 @@ function startup() {
             const selection = switching ? await chooseWindowsDistribution({ choose: true, args: switchArgs }) : null;
             if (switching && (!selection || (selection.chosen.id === activeSelection?.chosen.id &&
                 selection.chosen.name === backend?.current()?.distribution))) return;
-            if (selection) await verifySelection(selection);
-            if (!await stopSession(switching)) return;
+            if (selection) await verifyDeployment(selection);
+            if (!await stopSession(switching, selection)) return;
             if (selection) {
                 const previousWindow = window;
                 window = undefined;
@@ -423,6 +424,31 @@ function startup() {
             });
         }
         await selection.statusRefresh;
+    }
+
+    async function verifyDeployment(selection) {
+        await verifySelection(selection);
+        const { sid, chosen, executable } = selection;
+        try {
+            const state = path.join(process.env.LOCALAPPDATA, 'hermes-container-manager', 'package-state');
+            const pair = await privateJson(path.join(state, 'installed-pair.json'));
+            const target = pair.affected.find(item => item.sid === sid && item.id === chosen.id && item.name === chosen.name);
+            const manifest = await fs.readFile(path.join(__dirname, '..', 'host-files.json'));
+            const sha = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex');
+            const worker = await fs.readFile(path.join(__dirname, 'wsl-worker.py'));
+            if (!target || pair.sid !== sid || sha(manifest) !== pair.host ||
+                sha(worker) !== JSON.parse(manifest)['desktop/wsl-worker.py']) throw new Error();
+            const probe = execFileAsync(executable, ['--distribution', chosen.name, '--exec',
+                '/usr/bin/python3', '-I', '-B', '-c', 'import base64,sys;exec(base64.b64decode(sys.stdin.buffer.readline()))'],
+                { windowsHide: true, timeout: 20000, maxBuffer: 4096 });
+            probe.child.stdin.on('error', () => {});
+            probe.child.stdin.end(worker.toString('base64') + '\n' +
+                JSON.stringify({ operation: 'inspect', intended: pair.linux, owner: target.owner }) + '\n');
+            if (JSON.parse((await probe).stdout).status !== 'verified') throw new Error();
+            await verifySelection(selection);
+        } catch {
+            throw new Error('Cannot verify this Ubuntu deployment. Use the matching Windows installer to add or repair the distribution before switching.');
+        }
     }
 
     async function verifySelection(selection) {
