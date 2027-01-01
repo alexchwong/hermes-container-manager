@@ -110,6 +110,39 @@ class LocalSessionTest(unittest.TestCase):
                 app.prepare_native_quit(commit=False)
                 self.assertFalse(app.plans)
 
+    def test_restart_between_staging_and_native_publication_blocks_both_exit_paths(self):
+        from test_privilege import CombinedBackupTest
+        from hcm.discovery import pending_operations
+
+        state = self.server.workspace.state
+        code = "3"*64
+        record = state / f"privilege-{code}.json"
+        claim = state / f"claim-{code}"
+        claim.touch(mode=0o600)
+        claim.write_text("12345678-1234-4234-8234-123456789abc")
+        receipt = CombinedBackupTest.receipt
+        priv.remember_backup(state, receipt)
+        staged = dict(status="verified", nativeExport="4"*64, completed=["create"],
+                      portable=dict(receipt, exported=False))
+        priv.write_record(record, staged, durable=True)
+        with LocalServer(self.server.workspace.home, state, "Native Ubuntu") as reopened:
+            reopened.native_connections = 1
+            for commit in (False, True):
+                with self.assertRaises(ValueError):
+                    reopened.prepare_native_quit(commit=commit)
+            self.assertTrue(pending_operations(state))
+            with patch("hcm.server.inventory.managed_installation", return_value="Installed"), patch(
+                    "hcm.server.workflow_status", return_value={"reference": "3"*64}):
+                reopened.reconcile_interruptions()
+            saved = json.loads(record.read_text())
+            self.assertEqual(saved["status"], "interrupted")
+            self.assertEqual(saved["previousStatus"], "verified")
+            self.assertEqual(saved["portable"], staged["portable"])
+            self.assertFalse(pending_operations(state))
+            reopened.prepare_native_quit(commit=False)
+            priv.write_record(record, dict(staged, portable=dict(receipt, exported=True)))
+            reopened.prepare_native_quit(commit=False)
+
     def test_export_interruption_requires_matching_retained_receipt(self):
         from test_privilege import CombinedBackupTest
 
@@ -352,6 +385,11 @@ class LocalSessionTest(unittest.TestCase):
         status, plan = self.request("/api/desktop/cleanup/plan", "POST", {"reference": reference}, **self.auth())
         self.assertEqual(status, 200)
         self.assertEqual((plan["count"], plan["bytes"]), (2, len(b"keptremoved")))
+        stale = {"code": plan["code"]}
+        status, plan = self.request("/api/desktop/cleanup/plan", "POST", {"reference": reference}, **self.auth())
+        self.assertEqual(status, 200)
+        self.assertEqual(self.request("/api/desktop/cleanup/apply", "POST", stale, **self.auth())[0], 409)
+        self.assertEqual(self.server.plans["desktop-cleanup"][0], plan["code"])
         changed = directory / "replacement"
         changed.write_bytes(b"other")
         changed.chmod(0o500)

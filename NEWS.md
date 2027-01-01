@@ -1,5 +1,7 @@
 # Development
 
+- If a ZIP save loses confirmation, check the destination and rescan before quitting. An older cleanup request now leaves your latest package review open.
+
 - Cancel a review before quitting or switching Ubuntu distributions. Check Activity for interrupted operations.
 - Add another Ubuntu distribution from the Windows installer and use Installed apps for removal. Switching now keeps the current session open if the destination is busy.
 - Managed launchers check signed files offline. System status offers repair for damaged tools.

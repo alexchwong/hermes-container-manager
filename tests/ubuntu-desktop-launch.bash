@@ -96,6 +96,7 @@ if [[ $mode == desktop-terminal ]]; then
     exit
 fi
 if [[ $mode == desktop-continuity || $mode == desktop-shell ]]; then
+    xvfb-run -a "$guard/hcm-package-guard" -- "$root/electron" "$PWD/tests/installed-transfer.cjs" "${mode#desktop-}"
     sudo bash tests/prepare-native-continuity.bash --disposable "$(id -un)" "$root/backend"
 fi
 for role in local cloud; do
@@ -116,11 +117,16 @@ if [[ $mode == desktop-shell ]]; then
     mkdir -m 700 "$extracted"
     dpkg-deb -x "$tmp/hermes-container-manager.deb" "$extracted"
     command="$extracted$root/backend/packaging/hcm-managed-remove"
+    invocation=$(systemctl show -p InvocationID --value hermes-config-manager.service)
+    test -n "$invocation"
+    sudo dpkg -r hermes-container-manager
     printf 'n\n' | script -qec "$command" /dev/null >"$tmp/extracted-review.log"
     grep -q 'Remove Managed Hermes' "$tmp/extracted-review.log"
     grep -q 'Cancelled.' "$tmp/extracted-review.log"
     systemctl is-active --quiet hermes-config-manager.service
     test ! -e "$HOME/.local/bin/hermes-managed-remove"
+    sudo dpkg -i "$tmp/hermes-container-manager.deb"
+    test "$invocation" = "$(systemctl show -p InvocationID --value hermes-config-manager.service)"
     echo 'PASS: the extracted DEB command reviewed removal before the first HCM launch and cancelled without changes'
 fi
 node - "$tmp" <<'JS'
@@ -249,6 +255,9 @@ while (( SECONDS - start < 30 )); do
                         exit 1
                     fi
                     sudo dpkg -i "$tmp/hermes-container-manager.deb"
+                    [[ ${GITHUB_ACTIONS:-} == true || ${HCM_DISPOSABLE_NATIVE_UBUNTU:-} == 1 ]]
+                    sudo env HCM_DISPOSABLE_NATIVE_UBUNTU=1 python3 tests/native-continuity-snapshot.py \
+                        "$(id -un)" "$root/backend" --installed-roles "$XDG_DATA_HOME"
                     assets=()
                     for role in local cloud; do
                         entry="$XDG_DATA_HOME/applications/hcm-hermes-$role.desktop"

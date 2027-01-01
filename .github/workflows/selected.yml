@@ -103,6 +103,8 @@ jobs:
       fail-fast: false
       matrix:
         part: ${{ fromJSON(inputs.request).installed-wsl }}
+        # Give the in-place LTS upgrade its own fresh runner and timeout.
+        include: ${{ contains(fromJSON(inputs.request).installed-wsl, 'desktop-shell') && fromJSON('[{"part":"desktop-upgrade"}]') || fromJSON('[]') }}
     timeout-minutes: 60
     defaults:
       run:

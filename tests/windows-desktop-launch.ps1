@@ -1,5 +1,5 @@
 # Short fixed-entry check for the disposable WSL runner.
-param([ValidateSet('short','desktop-shell','desktop-terminal','desktop-continuity')][string]$Mode = 'short')
+param([ValidateSet('short','desktop-shell','desktop-terminal','desktop-continuity','desktop-upgrade')][string]$Mode = 'short')
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $root = Join-Path $env:LOCALAPPDATA 'Programs\Hermes Container Manager'
@@ -21,17 +21,21 @@ python tools/build-windows-exe.py --disposable-test --electron $zip $installer
 if ((Get-Item -LiteralPath $installer).Length -le 0) { throw 'The Windows executable candidate is empty.' }
 Write-Output 'PASS: built the fixed-entry Windows EXE candidate from the pinned Electron distribution'
 $windowsPowerShell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-if ($Mode -eq 'desktop-shell') {
+if ($Mode -in 'desktop-shell','desktop-upgrade') {
     $second = Join-Path $env:RUNNER_TEMP 'hcm-second.exe'
     python tools/build-windows-exe.py --disposable-test --electron $zip $second
     if ((Get-FileHash $second).Hash -eq (Get-FileHash $installer).Hash) { throw 'Expected distinct installers.' }
-    & $windowsPowerShell -NoProfile -NonInteractive -File "$PSScriptRoot/windows-native-install.ps1" -Installer $installer -Second $second
+    $options = @()
+    if ($Mode -eq 'desktop-upgrade') { $options += '-Upgrade' }
+    & $windowsPowerShell -NoProfile -NonInteractive -File "$PSScriptRoot/windows-native-install.ps1" -Installer $installer -Second $second @options
     return
 }
 & $windowsPowerShell -NoProfile -NonInteractive -File "$PSScriptRoot/windows-native-install.ps1" -Installer $installer -InstallOnly
 $launcher = Join-Path $root 'hcm-desktop.exe'
 $distro = 'Ubuntu-24.04'
 if ($Mode -eq 'desktop-continuity') {
+    & (Join-Path $root 'electron.exe') "$PSScriptRoot/installed-transfer.cjs" continuity $distro | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Windows hide during an admitted transfer failed.' }
     $wslConfig = Join-Path $env:USERPROFILE '.wslconfig'
     if (Test-Path -LiteralPath $wslConfig) { throw 'The 60-second WSL idle fixture requires a disposable profile with no WSL configuration.' }
     [IO.File]::WriteAllLines($wslConfig, @('[wsl2]', 'vmIdleTimeout=60000'))

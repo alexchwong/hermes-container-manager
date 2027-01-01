@@ -123,6 +123,13 @@ MANAGED_OPERATION_LABEL = {
 }
 
 
+def publication_unconfirmed(entry):
+    # The terminal verifies the staged ZIP. Only the host can confirm publication.
+    portable = entry.get("portable")
+    return (entry.get("status") == "verified" and "nativeExport" in entry
+            and (not isinstance(portable, dict) or portable.get("exported") is not True))
+
+
 def operation_records(state):
     candidates = []
     for path in state.glob("*.json"):
@@ -136,6 +143,9 @@ def operation_records(state):
             entry, modified = read_private_record(path, 131072)
             if match[1].startswith("workflow") and entry.get("status") not in ("pending", "uncertain", "interrupted"):
                 continue
+            if publication_unconfirmed(entry):
+                entry = {**entry, "status": "uncertain",
+                         "message": "Inspect the ZIP destination and check Activity before retrying."}
             yield match[1], match[2][:12], entry, modified
         except (OSError, ValueError):
             continue
@@ -166,7 +176,7 @@ def verify_idle_operations(state):
                 continue
             entry, _ = read_private_record(path, 131072)
             status = entry.get("status")
-            if not isinstance(status, str) or status not in settled:
+            if not isinstance(status, str) or status not in settled or publication_unconfirmed(entry):
                 return False
         directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:

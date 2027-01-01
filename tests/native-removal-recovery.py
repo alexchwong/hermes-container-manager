@@ -102,6 +102,56 @@ def volume_snapshot(owner, *, seed=False):
     return result
 
 
+def retained_inventory(owner, *, seed=False):
+    from hcm import desktop_client, managed_backup, managed_runtime, managed_service
+
+    home = Path(owner.pw_dir)
+    state = home / ".local/state/hermes-config-manager"
+    protected = managed_service.STATE
+    if seed:
+        config = managed_service.owner_configuration()
+        runtime = managed_service.runtime_for(config)
+        root = managed_runtime.verify_daemon(owner.pw_uid)
+        target = managed_backup.reserve_archive(protected, "uninstall")
+        managed_backup.create_archive(protected, target, managed_service.home_roots(runtime, root),
+                                      managed_service.archive_binding(config))
+        # No root writes into owner directories. Preserve unrelated launchers,
+        # backups and preferences beside the managed data.
+        create = """import os, sys
+from pathlib import Path
+for name in sys.argv[1:]:
+    path = Path(name)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open("xb") as stream:
+        stream.write(os.urandom(32))
+"""
+        run(["runuser", "-u", owner.pw_name, "--", "/usr/bin/python3", "-I", "-c", create,
+             str(home / ".local/bin/unrelated-helper"), str(home / "fixture-owner-backup.zip"),
+             str(state / "fixture-relay.json")], "Seed unrelated owner assets", 10, check=True)
+    files = [home / ".local/bin/unrelated-helper", home / "fixture-owner-backup.zip", state / "fixture-relay.json"]
+    files.extend((state / desktop_client.DESKTOP_PREFERENCES).glob("*/preferences.json"))
+    files.extend(path for path in (protected / "backups").rglob("*") if path.is_file())
+    assert any(path.suffix == ".zip" and path.parent == protected / "backups" for path in files)
+    snapshot = {}
+    for path in files:
+        with path.open("rb") as stream:
+            snapshot[str(path)] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return {"assignments": managed_service.assignment_fingerprint(), "assets": snapshot}
+
+
+def confirm_retirement():
+    from hcm import managed_runtime, managed_service
+
+    record = managed_service.retention_record()
+    assert record["authorityRetired"] is True and record["steps"]["bindings"] == "done"
+    assert not set(record["boundary"]["roles"].values()).intersection(managed_service.containers_present())
+    for role, policy in managed_service.policy_paths().items():
+        assert policy.read_bytes() == managed_service.fresh_policies()[role]
+        assert not policy.with_name(managed_runtime.GATEWAY_TOKEN_FILE).exists()
+    if managed_service.MODEL_ROUTE.exists():
+        assert not json.loads(managed_service.MODEL_ROUTE.read_text())["enabled"]
+
+
 def removal_phase():
     from hcm import managed_service
 
@@ -123,6 +173,7 @@ def interrupt(owner, evidence_dir):
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-dev)?", version):
         raise RuntimeError("The retained tools pointer did not identify a version.")
     before = volume_snapshot(owner, seed=True)
+    inventory = retained_inventory(owner, seed=True)
     check = run(["runuser", "-u", owner.pw_name, "--", "/usr/bin/python3", "-I", "-B", "-c", REVIEW,
                  str(tools / "releases" / version)], "Exact keep-data review", 30, capture_output=True, text=True)
     approved = check.stdout.strip()
@@ -135,7 +186,7 @@ def interrupt(owner, evidence_dir):
     phase, checkpoint, reference = removal_phase()
     if (phase, checkpoint) != ("removing", "intent") or volume_snapshot(owner) != before:
         raise RuntimeError("Interrupted uninstall changed retained data or finished the removal checkpoint.")
-    (evidence_dir / "proof.json").write_text(json.dumps({"boot": BOOT.read_text().strip(), "reference": reference, "volumes": before}))
+    (evidence_dir / "proof.json").write_text(json.dumps({"boot": BOOT.read_text().strip(), "reference": reference, "volumes": before, "inventory": inventory}))
     print("PASS: interrupted real keep-data uninstall after protected service deletion", flush=True)
 
 
@@ -145,6 +196,7 @@ def owner_review(choice, command):
     password = sys.stdin.read()
     checks = {
         "cancel": ("n", 1, "Cancelled."),
+        "blocked": ("y", 2, "Desktop cleanup is incomplete"),
         "resume": ("y", 2, None),
         "complete": (None, 1, "Managed Hermes removal is complete."),
     }
@@ -166,7 +218,7 @@ def owner_review(choice, command):
                 entered = sender.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 raise RuntimeError(f"Administrator input did not finish after {time.monotonic() - started:.1f}s (limit 5s).") from None
-            if status != 0 or (expected is not None and expected not in output) or entered != 0:
+            if status != (1 if choice == "blocked" else 0) or (expected is not None and expected not in output) or entered != 0:
                 raise RuntimeError(f"The retained command did not confirm {choice} through the owner terminal.")
         finally:
             if sender.poll() is None:
@@ -181,24 +233,41 @@ def recovery_evidence(owner, evidence_dir):
     initial = ("removing", "intent", evidence["reference"])
     if removal_phase() != initial or volume_snapshot(owner) != evidence["volumes"]:
         raise RuntimeError("The pending removal or retained data changed during reboot.")
-    return initial, evidence["volumes"]
+    confirm_retirement()
+    assert retained_inventory(owner) == evidence["inventory"]
+    return initial, evidence["volumes"], evidence["inventory"]
 
 
 def recover_through_command(owner, password, application_data, evidence, flags):
-    initial, volumes = evidence
+    from hcm.desktop_client import DESKTOP_PACKAGES
+    initial, volumes, inventory = evidence
+    packages = Path(owner.pw_dir) / ".local/state/hermes-config-manager" / DESKTOP_PACKAGES
     if not password:
         raise RuntimeError("The disposable owner terminal needs its password for the recovery check.")
     finished = None
-    for choice in ("cancel", "resume", "complete"):
-        run(["runuser", "-u", owner.pw_name, "--", "env", f"XDG_DATA_HOME={application_data}",
-             "xvfb-run", "-a", "/usr/bin/python3", __file__, choice, *flags],
-            f"Standalone {choice} through the owner terminal", 270, input=password, text=True, check=True)
+    for choice in ("cancel", "blocked", "resume", "complete"):
+        # Owner can read the reviewed receipt but cannot retire it during
+        # this attempt. Restore permissions before requesting a new review.
+        command = ["runuser", "-u", owner.pw_name, "--"]
+        if choice == "blocked":
+            assert (packages / "current.json").is_file()
+            run(command + ["chmod", "500", str(packages)], "Restrict fixture cleanup", 10, check=True)
+        try:
+            run(command + ["env", f"XDG_DATA_HOME={application_data}", "xvfb-run", "-a",
+                           "/usr/bin/python3", __file__, choice, *flags],
+                f"Standalone {choice} through the owner terminal", 270, input=password, text=True, check=True)
+        finally:
+            if choice == "blocked":
+                run(command + ["chmod", "700", str(packages)], "Restore fixture cleanup", 10, check=True)
+        assert retained_inventory(owner) == inventory
+        confirm_retirement()
+        assert (packages / "current.json").exists() == (choice in ("cancel", "blocked"))
         phase = removal_phase()
         if choice == "cancel" and phase != initial:
             raise RuntimeError("Cancelling the refreshed removal review changed the protected checkpoint.")
         if choice == "resume" and phase[:2] != ("kept", "done"):
             raise RuntimeError("The recovery command did not finish protected removal.")
-        if choice != "cancel":
+        if choice in ("resume", "complete"):
             menus = application_data / "applications"
             if any(os.path.lexists(menus / f"hcm-hermes-{role}.desktop") for role in ("local", "cloud")):
                 raise RuntimeError("Standalone recovery left a retired managed Desktop entry registered.")
@@ -240,7 +309,7 @@ def native_fixture(owner):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("interrupt", "recover", "cancel", "resume", "complete"))
+    parser.add_argument("stage", choices=("interrupt", "recover", "cancel", "blocked", "resume", "complete"))
     parser.add_argument("--native-owner")
     parser.add_argument("--extracted-command", type=Path)
     args = parser.parse_args()
@@ -279,7 +348,12 @@ if __name__ == "__main__":
             interrupt(owner, STATE)
         else:
             recover_wsl(owner)
-    elif args.stage in {"cancel", "resume", "complete"} and os.getuid() == owner.pw_uid:
-        owner_review(args.stage, home / ".local/bin/hermes-managed-remove")
+    elif args.stage in {"cancel", "blocked", "resume", "complete"} and os.getuid() == owner.pw_uid:
+        command = home / ".local/bin/hermes-managed-remove"
+        if args.stage in ("blocked", "resume"):
+            fixture = home / "hcm-fixture-deb"
+            run(["sha256sum", "--check", "--status", "candidate.sha256"], "Matching DEB", 20, cwd=fixture, check=True)
+            command = fixture / "extracted/usr/lib/hermes-container-manager/backend/packaging/hcm-managed-remove"
+        owner_review(args.stage, command)
     else:
         raise RuntimeError("The recovery test stage has the wrong fixture user.")

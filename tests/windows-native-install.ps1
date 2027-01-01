@@ -1,5 +1,5 @@
 # Operates only on a fresh GitHub-hosted Windows test registration.
-param([Parameter(Mandatory)][string]$Installer, [string]$Second, [switch]$InstallOnly)
+param([Parameter(Mandatory)][string]$Installer, [string]$Second, [switch]$InstallOnly, [switch]$Upgrade)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows') {
@@ -186,7 +186,7 @@ Invoke-FixtureWsl -d $distro --exec test -x /usr/bin/openssl
 Invoke-FixtureWsl --terminate $distro
 if (Test-Path -LiteralPath $root) { throw 'The native Windows installer check needs a fresh user installation.' }
 $registration = RegistrationId $distro
-if (!$InstallOnly) {
+if (!$InstallOnly -and !$Upgrade) {
     $replacement = 'Hcm-Replacement-Ubuntu'
     $rootfs = Join-Path $env:RUNNER_TEMP 'hcm-clean-fixture.tar'
     $replacementPath = Join-Path $env:RUNNER_TEMP $replacement
@@ -201,6 +201,8 @@ if ($InstallOnly) {
     Write-Output 'PASS: verified the installed Windows and WSL2 pair from the native EXE'
     return
 }
+& (Join-Path $root 'electron.exe') "$PSScriptRoot/installed-transfer.cjs" shell $distro | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'Installed Windows transfer and reconnect failed.' }
 # Model the durable boundary after Linux released the applied pair but before
 # the Windows transaction was cleared. Use only this fixture's fresh receipt.
 $transaction = Join-Path $state 'package-transaction.json'
@@ -225,6 +227,53 @@ foreach ($item in $before) {
 $pending.affected[0].owner = $expectedOwner
 [IO.File]::WriteAllText($transaction, ($pending | ConvertTo-Json -Depth 6), $utf8)
 Install-Pair $registration 'Resume the exact interrupted Windows pair'
+if ($Upgrade) {
+    # Move only the verified fixture registration and receipt aside to model
+    # interruption before first registration, with both trees fully applied.
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HermesContainerManager'
+    $oldKey = 'HcmFixture-' + [guid]::NewGuid().ToString('N')
+    Rename-Item -LiteralPath $key -NewName $oldKey
+    Move-Item -LiteralPath $pairFile -Destination (Join-Path $env:RUNNER_TEMP 'fixture-prior.json')
+    $pending.affected[0].owner = $expectedOwner + 1
+    [IO.File]::WriteAllText($transaction, ($pending | ConvertTo-Json -Depth 6), $utf8)
+    $before = Get-FileHash -LiteralPath @($transaction, (Join-Path $root 'host-files.json'))
+    $Installer = $Second
+    $attempt = Start-Process -FilePath $Installer -ArgumentList "/deploy=$registration" -PassThru
+    Complete-Setup $attempt 'Cross-build owner mismatch' 1
+    foreach ($item in $before) {
+        if ((Get-FileHash -LiteralPath $item.Path).Hash -cne $item.Hash) { throw 'Legacy retry mutated the pair.' }
+    }
+    $pending.affected[0].owner = $expectedOwner
+    [IO.File]::WriteAllText($transaction, ($pending | ConvertTo-Json -Depth 6), $utf8)
+    Install-Pair $registration 'Finish the applied legacy pair before the new deployment'
+    $next = Get-Content -Raw $pairFile | ConvertFrom-Json
+    if ($next.linux.manifest -ceq $pair.linux.manifest) { throw 'Expected a new signed inventory.' }
+    $source = (Invoke-FixtureWsl -d $distro --exec wslpath -a (Get-Location).Path | Out-String).Trim()
+    Invoke-FixtureWsl -d $distro -u root --cd $source --exec bash tests/wsl-release-upgrade.bash --disposable
+    Invoke-FixtureWsl --terminate $distro
+    if ((RegistrationId $distro) -cne $registration) { throw 'OS upgrade changed registration identity.' }
+    Invoke-FixtureWsl -d $distro --exec sh -ec '. /etc/os-release; test "$ID" = ubuntu; test "$VERSION_ID" = 26.04; test "$(id -un)" = hcm-launch'
+    $receipt = '/home/hcm-launch/.local/state/hcm-package/wsl-pair.json'
+    Invoke-FixtureWsl -d $distro --exec cp -p $receipt "$receipt.fixture"
+    try {
+        Invoke-FixtureWsl -d $distro --exec sed -i 's/[0-9a-f]\{64\}/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff/' $receipt
+        $before = Get-FileHash -LiteralPath $pairFile
+        $attempt = Start-Process -FilePath $Installer -ArgumentList "/deploy=$registration" -PassThru
+        Complete-Setup $attempt 'Reject foreign Ubuntu receipt after release upgrade' 1
+        if ((Get-FileHash -LiteralPath $pairFile).Hash -cne $before.Hash) { throw 'Changed the pair on refusal.' }
+    } finally {
+        Invoke-FixtureWsl -d $distro --exec mv "$receipt.fixture" $receipt
+    }
+    $repair = Start-Process -FilePath $Installer -ArgumentList '/repair' -PassThru
+    Click-SetupButton 'Continue'
+    Complete-Setup $repair 'Repair after Ubuntu LTS upgrade' 0
+    $manager = Open-InstalledManager
+    Close-InstalledManager $manager
+    $current = Get-Content -Raw $pairFile | ConvertFrom-Json
+    Remove-InstalledPair (Join-Path $state ("remove-" + $current.maintenance + ".exe")) 'Removal after Ubuntu LTS upgrade'
+    Invoke-FixtureWsl -d $distro --exec test ! -e /home/hcm-launch/.local/share/hermes-container-manager/backend
+    return
+}
 Invoke-FixtureWsl --terminate $distro
 $repair = Start-Process -FilePath $Installer -ArgumentList '/repair' -PassThru
 Click-SetupButton 'Continue'
@@ -330,12 +379,27 @@ const { windowsOutputParent } = require('./desktop/native-output.cjs');
 $source = (Invoke-FixtureWsl -d $replacement --exec wslpath -a (Get-Location).Path | Out-String).Trim()
 $backend = '/home/hcm-launch/.local/share/hermes-container-manager/backend'
 Invoke-FixtureWsl -d $replacement -u root --cd $source --exec bash tests/prepare-native-continuity.bash --disposable hcm-launch $backend desktop-package
+Invoke-FixtureWsl -d $replacement -u root --exec apt-get install -y -qq git
+Invoke-FixtureWsl -d $replacement --cd $source --exec bash tests/wsl-extracted-removal.bash --disposable
+$serviceBefore = (Invoke-FixtureWsl -d $replacement --exec systemctl show -p InvocationID --value hermes-config-manager.service | Out-String).Trim()
+Install-Pair $replacementId 'Repeat deployment without changing the protected service'
+$serviceAfter = (Invoke-FixtureWsl -d $replacement --exec systemctl show -p InvocationID --value hermes-config-manager.service | Out-String).Trim()
+if (-not $serviceBefore -or $serviceBefore -cne $serviceAfter) { throw 'The protected service changed during package deployment.' }
 $manager = Open-InstalledManager
 Wait-DesktopCondition 'Publication of independent WSL removal and role entries' 30 {
     $published = Invoke-FixtureWsl -d $replacement --exec sh -c 'if test -x ~/.local/bin/hermes-managed-remove && test -f ~/.local/share/applications/hcm-hermes-local.desktop && test -f ~/.local/share/applications/hcm-hermes-cloud.desktop; then printf ready; fi'
     if (($published | Out-String).Trim() -ceq 'ready') { $true }
 } | Out-Null
 Close-InstalledManager $manager
+Invoke-FixtureWsl -d $replacement -u root --cd $source --exec python3 tests/native-continuity-snapshot.py hcm-launch $backend --installed-roles /home/hcm-launch/.local/share
+$guardPath = '/home/hcm-launch/.local/state/hcm-package/hcm-package-guard'
+Invoke-FixtureWsl -d $replacement --cd $source --exec $guardPath --private -- /usr/bin/python3 -I -B tests/native-settlement.py $backend before
+Invoke-FixtureWsl --shutdown
+Wait-DesktopCondition 'Restart protected service for settlement' 60 {
+    $result = Invoke-FixtureWsl -d $replacement --exec sh -c 'if systemctl is-active --quiet hermes-config-manager.service; then printf ready; fi'
+    if (($result | Out-String).Trim() -ceq 'ready') { $true }
+} | Out-Null
+Invoke-FixtureWsl -d $replacement --cd $source --exec $guardPath --private -- /usr/bin/python3 -I -B tests/native-settlement.py $backend after
 $retained = (Invoke-FixtureWsl -d $replacement --cd $source --exec bash tests/wsl-retained-tools.bash --disposable installed | Out-String).Trim()
 $bootBefore = (Invoke-FixtureWsl -d $replacement --exec cat /proc/sys/kernel/random/boot_id | Out-String).Trim()
 Remove-InstalledPair (Join-Path $state ("remove-" + (Get-Content -Raw (Join-Path $state 'installed-pair.json') | ConvertFrom-Json).maintenance + ".exe")) 'Windows uninstall with a retained Ubuntu registration'
@@ -402,6 +466,27 @@ if ($both.affected.Count -ne 2 -or $both.affected.id -cnotcontains $replacementI
 Invoke-FixtureWsl -d $additional --exec sh -ec 'test ! -e ~/.local/share/hermes-managed-tools; test -f ~/.local/share/hermes-container-manager/backend/VERSION'
 $manager = Open-InstalledManager
 Confirm-Selection $manager $additional $additionalId
+# Model a stale registration binding and an incomplete guarded Linux deployment.
+$binding = [IO.File]::ReadAllBytes($pairFile)
+try {
+    $target = @($both.affected | Where-Object { $_.id -ceq $replacementId })
+    if ($target.Count -ne 1) { throw 'Expected one destination binding.' }
+    $target[0].id = [guid]::NewGuid().ToString('D')
+    [IO.File]::WriteAllText($pairFile, ($both | ConvertTo-Json -Depth 6), $utf8)
+    Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$replacementId"
+    Click-SetupButton 'OK'
+    Confirm-Selection $manager $additional $additionalId
+} finally {
+    [IO.File]::WriteAllBytes($pairFile, $binding)
+}
+Invoke-FixtureWsl -d $replacement --exec mv "$backend/VERSION" "$backend/VERSION.fixture"
+try {
+    Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$replacementId"
+    Click-SetupButton 'OK'
+    Confirm-Selection $manager $additional $additionalId
+} finally {
+    Invoke-FixtureWsl -d $replacement --exec mv "$backend/VERSION.fixture" "$backend/VERSION"
+}
 # Keep the destination's real Cloud lock across preflight, without launching
 # another graphical client or changing the service in that registration.
 $hold = @'

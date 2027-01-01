@@ -45,6 +45,7 @@ def xdotool(*args, input=None):
 
 
 def main():
+    password = os.environ.pop("HCM_FIXTURE_PASSWORD")
     home = Path.home()
     wsl = "wsl2" in os.uname().release.lower()
     if wsl:
@@ -108,12 +109,24 @@ def main():
             assert xdotool("key", "ctrl+c").returncode == 0
             assert wait_for("Interrupted xterm authentication", 25, result)["status"] in {"failed", "refused", "cancelled"}
             assert subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0
+            lost = start()
+            time.sleep(2)
+            assert observe() is None and session.api("/api/native/attention")[1]["id"] == lost["id"]
+            assert session.api("/api/native/quit-check", {})[0] == 409
+            assert session.api("/api/native/attention", {"id": lost["id"], "step": lost["step"]})[0] == 200
+            window = wait_for("Delayed xterm", 25, observe)
+            time.sleep(2)
+            assert xdotool("windowkill", window).returncode == 0
+            outcome = wait_for("Loss of the authentication terminal", 30, result)
+            assert outcome["status"] in {"interrupted", "failed", "refused", "cancelled"} and outcome["message"]
+            assert session.api("/api/native/attention", {"id": lost["id"], "step": lost["step"]})[0] == 409
+            assert subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0
             final = start()
             assert session.api("/api/native/attention", {"id": final["id"], "step": final["step"]})[0] == 200
             popup = wait_for("Real xterm for desktop privilege", 25, observe)
             time.sleep(2)
             assert xdotool("windowfocus", popup).returncode == 0
-            assert xdotool("type", "--clearmodifiers", "--file", "-", input=os.environ["HCM_FIXTURE_PASSWORD"]).returncode == 0
+            assert xdotool("type", "--clearmodifiers", "--file", "-", input=password).returncode == 0
             assert xdotool("key", "Return").returncode == 0
             assert wait_for("Reviewed xserver-xephyr installation", 420, result)["status"] == "verified"
             installed = subprocess.check_output(["dpkg-query", "-W", "-f=${db:Status-Status}", "xserver-xephyr"], text=True)
@@ -124,6 +137,8 @@ def main():
             process.stdin.close()
             process.wait(timeout=20)
 
+    from terminal_matrix import exercise
+    exercise(backend, password, wait_for, xdotool)
 
 if __name__ == "__main__":
     main()

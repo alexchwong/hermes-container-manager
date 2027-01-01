@@ -26,7 +26,7 @@ from hcm import backup_envelope, inventory, versions
 from hcm import managed_files, native_input, native_output
 from hcm import maintenance, models, services
 from hcm.cloud_boundary import NFT
-from hcm.discovery import asset, diagnostic_report, discover, pending_operations, read_private_record, verify_idle_operations, windows_status, wsl_hardening
+from hcm.discovery import asset, diagnostic_report, discover, pending_operations, publication_unconfirmed, read_private_record, verify_idle_operations, windows_status, wsl_hardening
 from hcm.privilege import writer_gate, sync_record_directory, COMBINED_BACKUP, DOCKER_REMOVAL_RETIRED, UNATTENDED_TERMINALS, code_for, current_plan, docker_plan, managed_plan, plan_change, prerequisite_plan, read_privilege_review, recovery_details_address, write_record
 from hcm.terminal_attention import TerminalAttention
 from hcm.workspace import Workspace, private_directory
@@ -824,7 +824,7 @@ class LocalServer(ThreadingHTTPServer):
                 if not match or path.suffix != ".json":
                     continue
                 entry, _ = read_private_record(path, 131072)
-                if entry.get("status") not in ("pending", "uncertain"):
+                if entry.get("status") not in ("pending", "uncertain") and not publication_unconfirmed(entry):
                     continue
                 code = match[2] or match[3]
                 plan = entry.get("plan")
@@ -1937,10 +1937,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(200, {"code": code, "count": len(review["entries"]),
                                      "bytes": sum(item["size"] for item in review["entries"])})
                 else:
-                    approved = self.server.plans.pop("desktop-cleanup", None)
+                    approved = self.server.plans.get("desktop-cleanup")
                     if (not approved or set(request) != {"code"} or request["code"] != approved[0]
                             or time.monotonic() >= approved[2]):
                         raise ValueError("The package review expired or changed. Review the unused packages again.")
+                    del self.server.plans["desktop-cleanup"]
                     self.reply(200, clean_desktop_cache(state, approved[1]))
             elif self.path in ("/api/desktop/plan", "/api/desktop/apply"):
                 from hcm.desktop_client import (DESKTOP_RECOVERY_EFFECT, check_install_receipt,

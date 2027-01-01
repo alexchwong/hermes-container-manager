@@ -181,6 +181,45 @@ def check_removed_desktops(owner, application_data, package=None, *, wsl=False, 
             activate_role(owner, "local", endpoint="stop")
 
 
+def installed_roles(owner, backend, application_data):
+    from installed_model_route import activate_role, installed_assign, ollama_fixture
+
+    home = Path(owner.pw_dir)
+    wsl = "wsl2" in os.uname().release.lower()
+    guard = home / ".local/state/hcm-package" if wsl else Path("/var/lib/hcm-package")
+
+    def launch(role):
+        command = ["runuser", "-u", owner.pw_name, "--", "env", f"XDG_DATA_HOME={application_data}",
+                   f"HCM_DISPOSABLE_NATIVE_UBUNTU={os.environ.get('HCM_DISPOSABLE_NATIVE_UBUNTU', '')}",
+                   str(guard / "hcm-package-guard"), *(["--private"] if wsl else []), "--",
+                   "/usr/bin/python3", "-I", "-B", "tests/native-tools-repair.py", backend, "--disposable-role", role]
+        started = time.monotonic()
+        try:
+            subprocess.run(command, timeout=240, check=True)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"{role} Desktop repair took {time.monotonic()-started:.1f}s (limit 240s)") from None
+
+    if wsl:
+        activate_role(owner, "cloud")
+    try:
+        launch("cloud")
+    finally:
+        activate_role(owner, "cloud", endpoint="stop")
+    key, _, _, serving = ollama_fixture(owner, "hcm-before-removal-ollama")
+    with serving():
+        installed_assign(owner, {key: "local"})
+    with serving():
+        installed_assign(owner, {key: "local"})
+        activate_role(owner, "local")
+        try:
+            launch("local")
+        finally:
+            activate_role(owner, "local", endpoint="stop")
+        installed_assign(owner, {key: "neither"})
+    if not wsl:
+        activate_role(owner, "cloud")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("owner")
@@ -188,11 +227,16 @@ if __name__ == "__main__":
     parser.add_argument("--desktop", action="store_true")
     parser.add_argument("--wait", action="store_true")
     removal = parser.add_mutually_exclusive_group()
+    removal.add_argument("--installed-roles", type=Path)
     removal.add_argument("--after-uninstall", nargs=2, type=Path, metavar=("XDG_DATA_HOME", "DEB"))
     removal.add_argument("--after-wsl-reboot", metavar="BOOT_ID")
     removal.add_argument("--after-ubuntu-reboot", nargs=2, type=Path, metavar=("XDG_DATA_HOME", "DEB"))
     args = parser.parse_args()
-    if args.after_wsl_reboot:
+    if args.installed_roles:
+        assert os.environ.get("HCM_DISPOSABLE_NATIVE_UBUNTU") == "1" or (
+            os.environ.get("WSL_DISTRO_NAME") == "Hcm-Replacement-Ubuntu" and args.owner == "hcm-launch")
+        installed_roles(pwd.getpwnam(args.owner), args.backend, args.installed_roles)
+    elif args.after_wsl_reboot:
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         owner = pwd.getpwnam(args.owner)
         if "wsl2" not in os.uname().release.lower() or owner.pw_name != "hcm-launch" or boot != args.after_wsl_reboot:
