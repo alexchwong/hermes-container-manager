@@ -53,6 +53,18 @@ mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME"
 if [[ $mode == desktop-continuity || $mode == desktop-shell ]]; then
     export XDG_STATE_HOME="$HOME/.local/state"
 fi
+if [[ $mode == desktop-shell ]]; then
+    extracted="$tmp/extracted"
+    mkdir -m 700 "$extracted"
+    dpkg-deb -x "$tmp/hermes-container-manager.deb" "$extracted"
+    command="$extracted$root/backend/packaging/hcm-managed-remove"
+    printf 'n\n' | script -qec "$command" /dev/null >"$tmp/extracted-review.log"
+    grep -q 'Remove Managed Hermes' "$tmp/extracted-review.log"
+    grep -q 'Cancelled.' "$tmp/extracted-review.log"
+    systemctl is-active --quiet hermes-config-manager.service
+    test ! -e "$HOME/.local/bin/hermes-managed-remove"
+    echo 'PASS: the extracted DEB command reviewed removal before the first HCM launch and cancelled without changes'
+fi
 node - "$tmp" <<'JS'
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');

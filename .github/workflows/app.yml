@@ -30,7 +30,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: python3 -m unittest discover -s tests -v
+      - name: Run the documented offline gate on supported Ubuntu
+        run: ./tests/offline.sh
 
   syntax:
     if: "!startsWith(github.ref, 'refs/heads/diag/') && !startsWith(github.head_ref, 'diag/')"
