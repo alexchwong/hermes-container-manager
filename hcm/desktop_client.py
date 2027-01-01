@@ -2,7 +2,7 @@
 import argparse
 import base64
 import errno
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import hmac
@@ -389,9 +389,10 @@ class DesktopBusy(PermissionError):
 
 @contextmanager
 def locked_packages(state):
-    with desktop_lock(state, "local") as local, desktop_lock(state, "cloud") as cloud:
-        if not (local and cloud):
-            raise DesktopBusy("Close managed Desktop and finish any package operation before retrying.")
+    with ExitStack() as held:
+        for role in ("local", "cloud"):
+            if not held.enter_context(desktop_lock(state, role)):
+                raise DesktopBusy(f"Close managed Desktop for the {role.title()} role or wait for its package operation to finish, then retry.")
         yield
 
 

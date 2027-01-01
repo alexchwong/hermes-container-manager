@@ -5,11 +5,13 @@ const { execFile } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const { promisify } = require('node:util');
 const { startBackend } = require('./backend-process.cjs');
 const { createDesktopWindow, keepDesktopWindow } = require('./native-window.cjs');
 const { sessionRequest } = require('./session-request.cjs');
-const { discoverRegistrations, eligibleRegistration, findRegistration, shortcutRegistration } = require('./wsl-registration.cjs');
+const { discoverRegistrations, eligibleRegistration, findRegistration, preferredRegistration,
+    shortcutRegistration } = require('./wsl-registration.cjs');
 
 const execFileAsync = promisify(execFile);
 const TITLE = 'Hermes Container Manager';
@@ -44,7 +46,11 @@ async function privateJson(filename) {
         if (!info.isFile() || info.size > 8192) {
             throw new Error('A saved HCM selection could not be verified. Review it before reopening HCM.');
         }
-        return JSON.parse((await fs.readFile(filename, 'utf8')).replace(/^\uFEFF/, ''));
+        const record = JSON.parse((await fs.readFile(filename, 'utf8')).replace(/^\uFEFF/, ''));
+        if (!record || typeof record !== 'object' || Array.isArray(record)) {
+            throw new Error('The saved HCM selection has an unexpected format.');
+        }
+        return record;
     } catch (error) {
         if (error.code === 'ENOENT') return null;
         throw new Error('A saved HCM selection could not be read. Review the Windows profile and reopen HCM.');
@@ -73,24 +79,13 @@ async function chooseWindowsDistribution({ choose = false, args = [] } = {}) {
     }
 
     const selectionFile = path.join(app.getPath('userData'), 'wsl-selection.json');
-    const remembered = await privateJson(selectionFile);
     let chosen = shortcutRegistration(args, registrations);
-    if (!choose && !chosen && remembered?.sid === sid) {
-        try {
-            const prior = findRegistration(registrations, remembered.name, remembered.id);
-            if (candidates.includes(prior)) chosen = prior;
-        } catch {
-            // An identity change requires an explicit replacement choice.
-        }
-    }
-    if (!choose && !chosen && !remembered) {
-        const legacy = [];
-        for (const candidate of candidates) {
+    if (!choose && !chosen) {
+        const remembered = await privateJson(selectionFile);
+        chosen = await preferredRegistration(registrations, sid, remembered, async (candidate) => {
             const record = await privateJson(path.join(process.env.LOCALAPPDATA, 'hermes-config-manager', 'wsl-' + candidate.name + '.json'));
-            if (record?.schema === 2) legacy.push(candidate);
-        }
-        if (legacy.length === 1) chosen = legacy[0];
-        if (legacy.length === 0 && candidates.length === 1) chosen = candidates[0];
+            return record?.schema === 2;
+        });
     }
     if (!chosen) {
         const cancel = candidates.length;
@@ -169,7 +164,8 @@ function startup() {
         try {
             const switching = switchArgs !== undefined;
             const selection = switching ? await chooseWindowsDistribution({ choose: true, args: switchArgs }) : null;
-            if (switching && (!selection || selection.chosen.name === backend?.current()?.distribution)) return;
+            if (switching && (!selection || (selection.chosen.id === activeSelection?.chosen.id &&
+                selection.chosen.name === backend?.current()?.distribution))) return;
             if (selection) await verifySelection(selection);
             if (!await stopSession(switching)) return;
             if (selection) {
@@ -203,6 +199,7 @@ function startup() {
         try {
             await launch(activeSelection, true);
         } catch (error) {
+            void backend?.closeInput();
             dialog.showErrorBox(TITLE, error.message);
         } finally {
             quitPending = false;
@@ -268,15 +265,8 @@ function startup() {
                 }
             },
         });
-        const session = backend.current();
-        if (!session) {
-            throw new Error('The private HCM backend closed during startup. Reopen HCM before continuing.');
-        }
         startupCheckpoint('private backend ready');
-        const response = await sessionRequest(session, '/api/workflow/result');
-        if (response.status !== 200 || backend.current() !== session) {
-            throw new Error('The private HCM session could not be verified. Reopen HCM before continuing.');
-        }
+        await verifyStartupSession(backend, Boolean(selection));
         startupCheckpoint('private session verified');
         if (selection) await refreshWindows(selection, true);
         if (reuseWindow) {
@@ -294,6 +284,33 @@ function startup() {
         startupCheckpoint('manager window ready');
         window.on('query-session-end', () => { ending = true; });
         keepDesktopWindow(window, () => ending);
+    }
+
+    async function verifyStartupSession(candidate, forwarded) {
+        const session = candidate.current();
+        const limit = 6000;
+        const started = performance.now();
+        while (session && candidate.current() === session) {
+            try {
+                const response = await sessionRequest(session, '/api/workflow/result');
+                if (response.status === 200 && candidate.current() === session) return;
+                startupCheckpoint('private session response refused');
+                break;
+            } catch (error) {
+                if (error.code !== 'HCM_LISTENER_UNAVAILABLE' || !forwarded) {
+                    if (error.code === 'HCM_PIN_MISMATCH') startupCheckpoint('private session pin mismatch');
+                    else if (error.code === 'HCM_HANDSHAKE_TIMEOUT') startupCheckpoint('private session handshake timed out');
+                    else startupCheckpoint('private session request failed');
+                    throw error;
+                }
+                if (performance.now() - started >= limit) {
+                    startupCheckpoint('Windows loopback listener unavailable');
+                    throw new Error('Windows could not reach the private Ubuntu listener within 6 seconds. Check that WSL localhost forwarding is available, then reopen HCM.');
+                }
+                await delay(200);
+            }
+        }
+        throw new Error('The private HCM session could not be verified. Reopen HCM before continuing.');
     }
 
     async function refreshWindows(selection, rescan) {
@@ -351,8 +368,8 @@ function startup() {
         handleQueuedShortcut();
     }).catch((error) => {
         startupCheckpoint('host startup refused');
-        dialog.showErrorBox(TITLE, error.message);
         void backend?.closeInput();
+        dialog.showErrorBox(TITLE, error.message);
         app.exit(1);
     });
 }

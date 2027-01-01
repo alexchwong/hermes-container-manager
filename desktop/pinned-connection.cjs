@@ -22,6 +22,7 @@ function connectPinned(port, certificateSha256) {
         });
         const timer = setTimeout(() => {
             const error = new Error('The private HCM connection did not start. Reopen HCM.');
+            error.code = 'HCM_HANDSHAKE_TIMEOUT';
             socket.destroy(error);
         }, HANDSHAKE_TIMEOUT_MS);
 
@@ -30,7 +31,9 @@ function connectPinned(port, certificateSha256) {
         socket.once('secureConnect', () => {
             const certificate = socket.getPeerCertificate().raw;
             if (!certificate || !crypto.timingSafeEqual(crypto.createHash('sha256').update(certificate).digest(), expected)) {
-                socket.destroy(new Error('The private HCM server could not be verified. Reopen HCM.'));
+                const mismatch = new Error('The private HCM server could not be verified. Reopen HCM.');
+                mismatch.code = 'HCM_PIN_MISMATCH';
+                socket.destroy(mismatch);
                 return;
             }
             cleanup();
@@ -45,7 +48,13 @@ function connectPinned(port, certificateSha256) {
 
         function fail(error) {
             cleanup();
-            reject(error);
+            if (error.code === 'ECONNREFUSED') {
+                const unavailable = new Error('The private HCM listener is unavailable. Reopen HCM.');
+                unavailable.code = 'HCM_LISTENER_UNAVAILABLE';
+                reject(unavailable);
+            } else {
+                reject(error);
+            }
         }
 
         function closed() {

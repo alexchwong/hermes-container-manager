@@ -52,7 +52,7 @@ class DesktopSessionTest(unittest.TestCase):
             self.fail(f"Desktop pipe shutdown timed out after {time.monotonic() - started:.2f}s (limit 5s)")
         self.assertEqual(self.backend.stdout.read(2048), b"")
 
-    def request(self, request):
+    def request(self, request, *, with_body=False):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
@@ -62,7 +62,12 @@ class DesktopSessionTest(unittest.TestCase):
                 self.assertEqual(digest, self.ready["certificateSha256"])
                 peer.sendall(request.encode("ascii"))
                 with peer.makefile("rb") as response:
-                    return int(response.readline().split()[1])
+                    status = int(response.readline().split()[1])
+                    if not with_body:
+                        return status
+                    while response.readline() not in (b"\r\n", b""):
+                        pass
+                    return status, json.load(response)
 
     def test_native_api_requires_origin_and_token_and_never_serves_browser_assets(self):
         path = "/api/workflow/result"
@@ -97,7 +102,9 @@ class DesktopSessionTest(unittest.TestCase):
             lock.touch(mode=0o600, exist_ok=True)
             with lock.open("rb") as holder:
                 fcntl.flock(holder, fcntl.LOCK_EX)
-                self.assertEqual(self.request(request), 409)
+                status, body = self.request(request, with_body=True)
+                self.assertEqual(status, 409)
+                self.assertIn(role.title(), body["error"])
                 self.assertIsNone(self.backend.poll())
         self.assertEqual(self.request(request), 200)
         started = time.monotonic()
@@ -140,7 +147,7 @@ async function check() {
     const refused = await sessionRequest(ready, '/api/workflow/plan', {});
     process.stdout.write(JSON.stringify([get.status, refused.status]));
 }
-check().catch(() => { process.exitCode = 1; });
+check().catch((error) => { process.stderr.write(error.code || 'unknown'); process.exitCode = 1; });
 """
         correct = subprocess.run(["node", "-e", probe], input=json.dumps(self.ready),
                                  capture_output=True, text=True, timeout=15)
@@ -151,3 +158,12 @@ check().catch(() => { process.exitCode = 1; });
                                capture_output=True, text=True, timeout=15)
         self.assertEqual(wrong.returncode, 1)
         self.assertEqual(wrong.stdout, "")
+        self.assertEqual(wrong.stderr, "HCM_PIN_MISMATCH")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as unavailable:
+            unavailable.bind(("127.0.0.1", 0))
+            refused = subprocess.run(["node", "-e", probe],
+                                     input=json.dumps({**self.ready, "port": unavailable.getsockname()[1]}),
+                                     capture_output=True, text=True, timeout=15)
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(refused.stdout, "")
+        self.assertEqual(refused.stderr, "HCM_LISTENER_UNAVAILABLE")

@@ -138,4 +138,24 @@ function shortcutRegistration(args, registrations) {
     return chosen;
 }
 
-module.exports = { discoverRegistrations, eligibleRegistration, findRegistration, parseRegistrations, shortcutRegistration };
+async function preferredRegistration(registrations, sid, remembered, hasLegacyRecord) {
+    if (remembered !== null) {
+        if (remembered.sid !== sid || typeof remembered.id !== 'string') return null;
+        try {
+            const match = findRegistration(registrations, remembered.name, remembered.id);
+            return match && eligibleRegistration(match) ? match : null;
+        } catch {
+            return null;
+        }
+    }
+    const candidates = registrations.filter(eligibleRegistration);
+    const legacy = [];
+    for (const candidate of candidates) {
+        if (await hasLegacyRecord(candidate)) legacy.push(candidate);
+    }
+    if (legacy.length === 1) return legacy[0];
+    return legacy.length === 0 && candidates.length === 1 ? candidates[0] : null;
+}
+
+module.exports = { discoverRegistrations, eligibleRegistration, findRegistration, parseRegistrations,
+    preferredRegistration, shortcutRegistration };

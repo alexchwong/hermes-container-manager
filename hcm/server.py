@@ -1064,7 +1064,7 @@ class Handler(BaseHTTPRequestHandler):
                 "pending": pending_operations(self.server.workspace.state),
             })
         else:
-            self.reply(404, {"error": "Unknown route. Reload the page from the current HCM launch URL."})
+            self.reply(404, {"error": "Unknown request. Rescan from the installed HCM window."})
 
     def check_managed_review(self):
         if time.monotonic() >= self.server.managed_deadline:
@@ -1724,7 +1724,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.popup_display = (record, display)
                 self.reply(202, {"status": "pending", **display})
             else:
-                self.reply(404, {"error": "Unknown route. Reload the page from the current HCM launch URL."})
+                self.reply(404, {"error": "Unknown request. Rescan from the installed HCM window."})
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
             # A managed apply 409 guarantees no launch. Never convert a lost acknowledgement to refusal.
             if managed_started:

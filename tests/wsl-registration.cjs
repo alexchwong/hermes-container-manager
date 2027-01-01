@@ -4,13 +4,31 @@ const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
 const test = require('node:test');
-const { discoverRegistrations, findRegistration, parseRegistrations, shortcutRegistration } = require('../desktop/wsl-registration.cjs');
+const { discoverRegistrations, findRegistration, parseRegistrations, preferredRegistration,
+    shortcutRegistration } = require('../desktop/wsl-registration.cjs');
 
 const sid = 'S-1-5-21-11-22-33-1001';
 const ubuntu = { id: '11111111-aaaa-4444-8888-111111111111', name: 'Ubuntu-24.04', version: 2 };
 const legacy = { id: '22222222-aaaa-4444-8888-222222222222', name: 'Imported Legacy WSL', version: 1 };
 const unknown = { id: '33333333-aaaa-4444-8888-333333333333', name: 'Unknown version', version: null };
 const encode = (registrations, owner = sid) => JSON.stringify({ schema: 1, sid: owner, registrations });
+
+test('defaults only to an unchanged choice, a sole legacy match or a sole eligible registration', async () => {
+    const second = { id: '44444444-aaaa-4444-8888-444444444444', name: 'Ubuntu-26.04', version: 2 };
+    const entries = parseRegistrations(encode([ubuntu, second, legacy]), sid);
+    const none = () => false;
+    const mustNotReadLegacy = () => assert.fail('A saved choice requires revalidation or explicit replacement');
+    assert.equal(await preferredRegistration([], sid, null, none), null);
+    assert.deepEqual(await preferredRegistration([legacy, ubuntu], sid, null, none), ubuntu);
+    assert.equal(await preferredRegistration(entries, sid, null, none), null);
+    assert.deepEqual(await preferredRegistration(entries, sid, null, (entry) => entry.id === second.id), second);
+    assert.equal(await preferredRegistration(entries, sid, null, () => true), null);
+    assert.deepEqual(await preferredRegistration(entries, sid, { ...ubuntu, sid }, mustNotReadLegacy), ubuntu);
+    assert.equal(await preferredRegistration(entries, sid, { name: ubuntu.name, sid }, mustNotReadLegacy), null);
+    assert.equal(await preferredRegistration([second], sid, { ...ubuntu, sid }, mustNotReadLegacy), null);
+    assert.equal(await preferredRegistration([second], sid, { ...second, sid: sid + '0' }, mustNotReadLegacy), null);
+    assert.equal(await preferredRegistration([second], sid, { ...second, id: ubuntu.id, sid }, mustNotReadLegacy), null);
+});
 
 test('a shortcut resolves its exact WSL2 registration or refuses without falling back', () => {
     const entries = parseRegistrations(encode([ubuntu, legacy]), sid);
