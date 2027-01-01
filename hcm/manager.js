@@ -775,6 +775,22 @@
   async function request(spec) {
     const { family, body, current, guard } = spec;
     if (spec.chooseDesktop) {
+      if (nativeSession) {
+        choosingDesktopFile = true;
+        let selected;
+        try {
+          selected = await nativeSession.pickAppImage(body.operation);
+        } finally {
+          choosingDesktopFile = false;
+        }
+        if (selected.status === "cancelled") return;
+        if (selected.status !== "selected") throw Error(selected.message || "Choose a matching official AppImage.");
+        try {
+          return await request({ ...spec, chooseDesktop: false, body: { ...body, source: selected.id } });
+        } finally {
+          await nativeSession.discardAppImage(selected.id);
+        }
+      }
       choosingDesktopFile = true;
       try {
         const {source} = await api("desktop/choose", {});

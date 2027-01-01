@@ -17,6 +17,8 @@ window.addEventListener('drop', (event) => {
 contextBridge.exposeInMainWorld('hcmDesktop', Object.freeze({
     read: (route) => ipcRenderer.invoke('hcm:read-session', route),
     change: (route, body) => ipcRenderer.invoke('hcm:reviewed-change', route, body),
+    pickAppImage: (operation) => ipcRenderer.invoke('hcm:pick-appimage', operation),
+    discardAppImage: (id) => ipcRenderer.invoke('hcm:discard-appimage', id),
     readStore: (action, store, path) => ipcRenderer.invoke('hcm:read-store', action, store, path),
     changeStore: (action, store, path, body) => ipcRenderer.invoke('hcm:change-store', action, store, path, body),
     saveStoreFile: (store, path, source) => ipcRenderer.invoke('hcm:save-store-file', store, path, source),

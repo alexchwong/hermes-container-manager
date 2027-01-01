@@ -47,13 +47,15 @@ async function smoke() {
             scopedList: (await window.hcmDesktop.readStore('list', 'library', 'Research & notes')).status,
             refusedDownload: (await window.hcmDesktop.readStore('download', 'imports', 'fixture.txt')).status,
             refusedLibraryWrite: (await window.hcmDesktop.changeStore('move', 'library', 'folder', {items: []})).status,
+            refusedTransfer: (await window.hcmDesktop.change('transfers/import', {path: '/tmp/canary'})).status,
+            refusedDesktopPath: (await window.hcmDesktop.change('desktop/plan', {operation: 'install', source: '/tmp/canary'})).status,
             scopedMove: (await window.hcmDesktop.changeStore('move', 'safe', 'folder', {items: []})).status,
             refusedUpgrade: (await window.hcmDesktop.change('workflow/plan', {operation: 'upgrade'})).status,
             unreviewedApply: (await window.hcmDesktop.change('docker/apply', {code: 'a'.repeat(64)})).status,
         }))()`);
         assert.deepEqual(reported, { isolated: true, loaded: true, accepted: 200, refused: 403,
             absentService: 503, refusedPath: 403, refusedTraversal: 403, scopedList: 503, refusedDownload: 403,
-            refusedLibraryWrite: 403, scopedMove: 503,
+            refusedLibraryWrite: 403, refusedTransfer: 403, refusedDesktopPath: 403, scopedMove: 503,
             refusedUpgrade: 403, unreviewedApply: 409 });
         simulateReplacement = true;
         assert.equal(await window.webContents.executeJavaScript(
@@ -79,6 +81,21 @@ async function smoke() {
             assert.deepEqual(Object.keys(choice.files[0]).sort(), ['id', 'name']);
             assert.equal(window.hasPendingFileSelection(), true);
             await window.webContents.executeJavaScript(`window.hcmDesktop.discardStoreFiles([${JSON.stringify(choice.files[0].id)}])`);
+            assert.equal(window.hasPendingFileSelection(), false);
+        } finally {
+            dialog.showOpenDialog = openDialog;
+        }
+        const officialName = 'HermesBundled-1.10.0-linux-x86_64.AppImage';
+        const appimage = path.join(home, officialName);
+        fs.writeFileSync(appimage, 'synthetic AppImage');
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [appimage] });
+        try {
+            const choice = await window.webContents.executeJavaScript("window.hcmDesktop.pickAppImage('install')");
+            assert.equal(choice.status, 'selected');
+            assert.equal(choice.name, officialName);
+            assert.deepEqual(Object.keys(choice).sort(), ['id', 'name', 'status']);
+            assert.equal(window.hasPendingFileSelection(), true);
+            await window.webContents.executeJavaScript(`window.hcmDesktop.discardAppImage(${JSON.stringify(choice.id)})`);
             assert.equal(window.hasPendingFileSelection(), false);
         } finally {
             dialog.showOpenDialog = openDialog;

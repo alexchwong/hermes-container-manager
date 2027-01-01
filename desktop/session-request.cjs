@@ -1,6 +1,7 @@
 'use strict';
 
 const { connectPinned } = require('./pinned-connection.cjs');
+const { createHash } = require('node:crypto');
 const { archiveDigest, archiveRoute, downloadRoute, isStoreRoute, uploadRoute } = require('./store-routes.cjs');
 const { readSelectedFile } = require('./store-selection.cjs');
 
@@ -105,7 +106,7 @@ async function sessionRequest(session, route, payload, isCurrent) {
     return exchange(session, route, body, isCurrent);
 }
 
-async function exchange(session, route, body, isCurrent, transfer, upload) {
+async function exchange(session, route, body, isCurrent, transfer, upload, input) {
     if (typeof session.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(session.token)) {
         throw new Error('The private HCM session is invalid. Reopen HCM.');
     }
@@ -120,10 +121,10 @@ async function exchange(session, route, body, isCurrent, transfer, upload) {
     const socket = await connectPinned(session.port, session.certificateSha256);
     const deadline = setTimeout(() => {
         socket.destroy(new Error('The private HCM request did not finish. Check Activity before retrying.'));
-    }, transfer || upload ? 30 * 60 * 1000 : RESPONSE_TIMEOUT_MS);
+    }, transfer || upload || input ? 30 * 60 * 1000 : RESPONSE_TIMEOUT_MS);
     try {
         verifyCurrent();
-        const method = body || upload ? 'POST' : 'GET';
+        const method = body || upload || input ? 'POST' : 'GET';
         const envelope = [
             method + ' ' + route + ' HTTP/1.0',
             'Host: 127.0.0.1:' + session.port,
@@ -136,6 +137,14 @@ async function exchange(session, route, body, isCurrent, transfer, upload) {
         if (upload) {
             envelope.push('Content-Type: application/octet-stream', 'Content-Length: ' + upload.size,
                 'X-HCM-Upload-Approval: ' + upload.approval, 'X-HCM-Source-SHA256: ' + upload.digest);
+        }
+        if (input) {
+            envelope.push('X-HCM-Transfer-Reference: ' + input.reference, 'X-HCM-Transfer-Direction: import',
+                'X-HCM-Transfer-Consumer: appimage', 'X-HCM-Transfer-Operation: ' + input.operation);
+            if (input.handle) {
+                envelope.push('Content-Type: application/octet-stream', 'Content-Length: ' + (input.size + 65),
+                    'X-HCM-Transfer-Length: ' + input.size, 'X-HCM-Transfer-Name: ' + input.encodedName);
+            }
         }
         socket.write(envelope.join('\r\n') + '\r\n\r\n');
         if (body) {
@@ -150,11 +159,39 @@ async function exchange(session, route, body, isCurrent, transfer, upload) {
             }
             if (sent !== upload.size) throw new Error('The exact selected file could not be read.');
         }
+        if (input?.handle) {
+            const digest = createHash('sha256');
+            let sent = 0;
+            for await (const bytes of readSelectedFile(input.handle, input.size)) {
+                verifyCurrent();
+                await new Promise((resolve, reject) => socket.write(bytes, (error) => error ? reject(error) : resolve()));
+                digest.update(bytes);
+                sent += bytes.length;
+            }
+            if (sent !== input.size || !await input.unchanged()) throw new Error('The selected AppImage changed.');
+            verifyCurrent();
+            socket.end(digest.digest('hex') + '\n');
+        } else if (input) {
+            socket.end();
+        }
         return await readResponse(socket, transfer ? { ...transfer, verify: verifyCurrent } : undefined);
     } finally {
         clearTimeout(deadline);
         socket.destroy();
     }
+}
+
+async function importAppImage(session, reference, operation, name, selection, isCurrent) {
+    if (!/^[a-f0-9]{64}$/.test(reference) || !['install', 'update', 'repair'].includes(operation) ||
+        typeof name !== 'string' || !/^HermesBundled-[0-9A-Za-z_.-]+-linux-(?:x86_64|arm64)\.AppImage$/.test(name)) {
+        throw new Error('Choose the official Linux AppImage from the reviewed release.');
+    }
+    const body = selection.handle ? null : Buffer.from(JSON.stringify({
+        name, path: selection.path, size: String(selection.size), identity: selection.identity,
+    }), 'utf8');
+    return exchange(session, '/api/transfers/import', body, isCurrent, undefined, undefined, {
+        ...selection, reference, operation, encodedName: Buffer.from(name, 'utf8').toString('base64'),
+    });
 }
 
 async function receiveStoreDownload(session, store, relative, source, createOutput, isCurrent) {
@@ -212,4 +249,4 @@ async function uploadStoreFile(session, store, relative, approval, selected, isC
     return exchange(session, route, null, isCurrent, undefined, { ...selected, approval });
 }
 
-module.exports = { receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile };
+module.exports = { importAppImage, receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile };

@@ -1,7 +1,9 @@
 """Protected workspace operations and Linux command-line diagnostics."""
 import argparse
+import base64
 from contextlib import ExitStack
 import errno
+import hashlib
 import hmac
 import json
 import os
@@ -19,7 +21,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from hcm import backup_envelope, inventory, versions
-from hcm import managed_files
+from hcm import managed_files, native_input
 from hcm import maintenance, models, services
 from hcm.cloud_boundary import NFT
 from hcm.discovery import asset, diagnostic_report, discover, pending_operations, read_private_record, verify_idle_operations, windows_status, wsl_hardening
@@ -637,6 +639,9 @@ class LocalServer(ThreadingHTTPServer):
         self.native_connections = 0
         self.native_stopping = False
         self.native_exit_locks = ExitStack()
+        self.native_inputs = {}
+        self.native_input_references = set()
+        self.native_input_timer = None
         self.terminal_attention = TerminalAttention()
         self.desktop_processes = {}
         self.file_client = managed_files.FileClient(state)
@@ -671,6 +676,23 @@ class LocalServer(ThreadingHTTPServer):
             except (OSError, ValueError):
                 pass
         return {**attention, "busy": busy, "needsOwner": needs_owner}
+
+    def discard_native_input(self, reference):
+        entry = self.native_inputs.pop(reference, None)
+        if entry:
+            entry[1].close()
+            if self.native_input_timer:
+                self.native_input_timer.cancel()
+                self.native_input_timer = None
+        saved = self.plans.get("desktop")
+        if saved and saved[1].get("source") == reference:
+            del self.plans["desktop"]
+
+    def reviewed_native_input(self, reference, operation):
+        entry = self.native_inputs.get(reference) if isinstance(reference, str) else None
+        if not entry or entry[0] != operation or entry[1].expires <= time.monotonic():
+            raise ValueError("The AppImage selection expired or changed. Choose it again.")
+        return entry[1]
 
     def process_request_thread(self, request, address):
         if self.desktop_tls is None:
@@ -710,7 +732,7 @@ class LocalServer(ThreadingHTTPServer):
                     current = json.loads(current.read_text())
                 except (OSError, ValueError):
                     current = None
-            if (self.plans or
+            if (self.plans or any(item.expires > time.monotonic() for _, item in self.native_inputs.values()) or
                     not isinstance(current, dict) or current.get("status") in {"pending", "interrupted", "uncertain"}):
                 raise ValueError("A review or unverified operation is still open. Check Activity and resolve it before quitting.")
             with ExitStack() as held:
@@ -766,6 +788,11 @@ class LocalServer(ThreadingHTTPServer):
             self.open_recovery_details(None)
             super().server_close()
         finally:
+            if self.native_input_timer:
+                self.native_input_timer.cancel()
+            for _, item in self.native_inputs.values():
+                item.close()
+            self.native_inputs.clear()
             self.native_exit_locks.close()
 
 
@@ -1218,6 +1245,50 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as error:
             self.reply(409, {"error": str(error)})
 
+    def appimage_input(self):
+        def field(name, pattern):
+            values = self.headers.get_all("X-HCM-Transfer-" + name, [])
+            if len(values) != 1 or not re.fullmatch(pattern, values[0]):
+                raise ValueError("The private transfer selection is invalid.")
+            return values[0]
+
+        reference = field("Reference", r"[a-f0-9]{64}")
+        field("Direction", "import")
+        field("Consumer", "appimage")
+        operation = field("Operation", "install|update|repair")
+        if reference in self.server.native_input_references or len(self.server.native_input_references) >= 1024:
+            raise ValueError("Choose a new file for this review.")
+        self.server.native_input_references.add(reference)
+        for old in list(self.server.native_inputs):
+            self.server.discard_native_input(old)
+        if "WSL2" in self.server.platform:
+            size = field("Length", r"[1-9][0-9]{0,9}")
+            length = native_input.input_length(size, "appimage")
+            if (self.headers.get_all("Content-Type") != ["application/octet-stream"] or
+                    self.headers.get_all("Content-Length") != [str(length + 65)]):
+                raise ValueError("The selected AppImage framing is invalid.")
+            name = base64.b64decode(field("Name", r"[A-Za-z0-9+/=]{1,344}"), validate=True).decode("utf-8")
+            state = self.server.workspace.state
+            item = native_input.streamed_input("appimage", name, size, self.rfile, state,
+                                               required_space=2 * length + 64 * 1024**2)
+        else:
+            request = self.json_request()
+            if set(request) != {"name", "path", "size", "identity"} or self.rfile.read(1):
+                raise ValueError("The private AppImage selection is invalid.")
+            item = native_input.local_input("appimage", request["name"], request["size"],
+                                            request["path"], request["identity"])
+        self.server.native_inputs[reference] = (operation, item)
+
+        def expire():
+            with self.server.lock:
+                self.server.discard_native_input(reference)
+
+        timer = threading.Timer(native_input.SELECTION_LIFETIME, expire)
+        timer.daemon = True
+        self.server.native_input_timer = timer
+        timer.start()
+        self.reply(201, {"status": "selected"})
+
     def do_POST(self):
         if not self.allowed(api=True):
             self.reply(403, {"error": "Request refused. Reopen HCM from its installed desktop entry."})
@@ -1247,6 +1318,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.vendor_job and self.server.vendor_job[0].is_alive():
                 self.reply(409, {"error": "A user operation is in progress. Wait for the current operation to finish before starting another."})
                 return
+            if self.path == "/api/transfers/import" and self.server.desktop_tls is not None:
+                try:
+                    self.appimage_input()
+                except (ValueError, OSError, HTTPException):
+                    self.reply(409, {"error": "The selected AppImage could not be verified. Choose it again and check available space."})
+                return
             request = self.json_request()
             if self.path in ("/api/native/quit", "/api/native/quit-check") and self.server.desktop_tls is not None:
                 if request:
@@ -1260,6 +1337,12 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(200, {"status": "stopping"})
                     finally:
                         self.server.shutdown()
+            elif self.path == "/api/transfers/discard" and self.server.desktop_tls is not None:
+                reference = request.get("reference")
+                if set(request) != {"reference"} or not isinstance(reference, str) or not re.fullmatch(r"[a-f0-9]{64}", reference):
+                    raise ValueError("The private transfer reference is invalid.")
+                self.server.discard_native_input(reference)
+                self.reply(200, {"status": "discarded"})
             elif self.path == "/api/workflow/plan":
                 if set(request) != {"operation"} or request["operation"] not in ("setup", "upgrade"):
                     raise ValueError("Choose setup or upgrade.")
@@ -1418,6 +1501,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Open the helper from HCM in Ubuntu on WSL2.")
                 self.reply(200, windows_helper(start=True))
             elif self.path == "/api/desktop/choose":
+                if self.server.desktop_tls is not None:
+                    raise ValueError("Choose the AppImage in the native desktop picker.")
                 self.reply(200, {"source": choose_desktop_appimage()})
             elif self.path == "/api/backup/choose":
                 if request:
@@ -1512,9 +1597,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(200, {"code": code, **plan})
                 elif self.path.endswith("/plan"):
                     source = request.get("source")
-                    if request.keys() - {"source", "operation"} or (source and (not isinstance(source, str) or
-                            len(source) > 4096 or not Path(source).is_absolute())):
+                    selected = None
+                    if source and self.server.desktop_tls is not None:
+                        selected = self.server.reviewed_native_input(source, request.get("operation"))
+                    elif source and (not isinstance(source, str) or len(source) > 4096 or not Path(source).is_absolute()):
                         raise ValueError("Supply an absolute path to a matching official AppImage, or leave it empty to download.")
+                    if request.keys() - {"source", "operation"}:
+                        raise ValueError("Choose a matching official AppImage or review the official download.")
                     reviewed = installed_review(state)
                     desktop = installed_package_evidence(state)
                     if not reviewed:
@@ -1541,6 +1630,15 @@ class Handler(BaseHTTPRequestHandler):
                                          "Check official Linux release; use Upgrade only if a newer package is offered.")
                     if request.get("operation", operation) != operation:
                         raise ValueError("This operation does not match the current versions. Use System status → Check again, then review the offered version.")
+                    if selected:
+                        from hcm.desktop_client import package_name
+                        package_name(release)
+                        if selected.name != release["url"].rsplit("/", 1)[1] or selected.size != release["size"]:
+                            raise ValueError("The selected AppImage name or length does not match the official release.")
+                        with selected.open() as package:
+                            digest = hashlib.file_digest(package, "sha512").digest()
+                        if not hmac.compare_digest(digest, base64.b64decode(release["sha512"], validate=True)):
+                            raise ValueError("The selected AppImage bytes do not match the official release.")
                     effect = "Verify and install the packaged Desktop."
                     if operation == "repair":
                         effect = f"Repair the same Desktop version ({release['version']})."
@@ -1553,18 +1651,31 @@ class Handler(BaseHTTPRequestHandler):
                             "effect": effect + " Keep the previous package and both Hermes environments."}
                     check_install_receipt(state, plan)
                     code = code_for(plan)
+                    if selected:
+                        selected.review = code
                     self.server.plans.clear()
                     self.server.plans["desktop"] = (code, plan)
                     self.reply(200, {"code": code, **plan})
                 else:
                     approved = self.server.plans.get("desktop")
-                    if not approved or request.get("code") != approved[0]:
+                    if not approved or request != {"code": approved[0]}:
                         raise ValueError("Review the exact Desktop package before installing.")
                     code, plan = self.server.plans.pop("desktop")
                     check_install_receipt(state, plan)
                     record = state / f"desktop-{code}.json"
+                    selected = None
+                    if self.server.desktop_tls is not None and plan.get("source"):
+                        selected = self.server.reviewed_native_input(plan["source"], plan["operation"])
+                        if selected.review != code:
+                            raise ValueError("Review the exact AppImage selection before installing.")
                     write_record(record, {"status": "pending", "message": "Checking the official Desktop release."})
-                    worker = threading.Thread(target=install_package, args=(state, plan, record))
+                    arguments = (state, plan, record)
+                    if selected:
+                        del self.server.native_inputs[plan["source"]]
+                        self.server.native_input_timer.cancel()
+                        self.server.native_input_timer = None
+                        arguments += (selected,)
+                    worker = threading.Thread(target=install_package, args=arguments)
                     self.server.vendor_job = (worker, record)
                     worker.start()
                     self.reply(202, {"status": "pending"})

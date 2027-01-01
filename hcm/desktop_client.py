@@ -274,7 +274,7 @@ def stage_cached_package(directory, filename, staged, release, record):
         return False
 
 
-def install_package(state, plan, record):
+def install_package(state, plan, record, selected=None):
     try:
         if plan.get("operation") == "recover":
             retire_desktop(state, plan["desktopTarget"])
@@ -295,6 +295,10 @@ def install_package(state, plan, record):
             with package_directory(directory) as parent:
                 original = os.fstat(parent)
                 directory_id = [original.st_dev, original.st_ino]
+                if selected:
+                    capacity = os.fstatvfs(parent)
+                    if capacity.f_bavail * capacity.f_frsize < 2 * release["size"] + 64 * 1024**2:
+                        raise ValueError("Free space for the reviewed AppImage and extraction before retrying.")
                 target = desktop_receipt(parent)
                 if target is not None and target[-1] is None:
                     raise ValueError("Review Desktop receipt recovery before installing the official package.")
@@ -302,7 +306,10 @@ def install_package(state, plan, record):
             with tempfile.TemporaryDirectory(prefix="stage-", dir=directory) as temporary:
                 staged = Path(temporary) / "Hermes.AppImage"
                 progress(record, "Preparing the Desktop package…")
-                if plan.get("source"):
+                if selected:
+                    with selected.open() as package:
+                        verify_package_bytes(package, staged, release, record)
+                elif plan.get("source"):
                     stage_application(Path(plan["source"]), staged, release, record)
                 elif not stage_cached_package(directory, filename, staged, release, record):
                     connection = HTTPSConnection(HERMES_ASSETS, timeout=35)
@@ -336,6 +343,9 @@ def install_package(state, plan, record):
     except (OSError, HTTPException, subprocess.SubprocessError):
         write_record(record, {"status": "failed",
                               "message": "Desktop setup stopped. Check disk space, the official download and bubblewrap before trying again."})
+    finally:
+        if selected:
+            selected.close()
 
 
 def open_gateway(role, operation, key, *, confined=False, action=None):

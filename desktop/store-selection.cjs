@@ -15,12 +15,12 @@ function sameFile(before, after) {
         before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
 }
 
-async function openSelection(filename, expected) {
+async function openSelection(filename, expected, maximum = MAX_UPLOAD) {
     const resolved = await fs.realpath(filename);
     const canonical = process.platform === 'win32' ? resolved.toUpperCase() === filename.toUpperCase() : resolved === filename;
     if (!canonical) throw new Error('Choose a regular file without links in its path.');
     const before = await fs.lstat(filename, { bigint: true });
-    if (!before.isFile() || before.size > MAX_UPLOAD) throw new Error('Choose a regular file of at most 256 MiB.');
+    if (!before.isFile() || before.size > maximum) throw new Error('Choose a regular file within the size limit.');
     const handle = await fs.open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
     try {
         const stat = await handle.stat({ bigint: true });
@@ -115,4 +115,4 @@ class StoreSelections {
     }
 }
 
-module.exports = { readSelectedFile, StoreSelections };
+module.exports = { openSelection, readSelectedFile, sameFile, StoreSelections };

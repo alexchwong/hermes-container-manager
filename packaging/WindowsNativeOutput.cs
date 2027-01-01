@@ -176,28 +176,32 @@ namespace Hcm.Packaging
                     if (handle.IsInvalid) Trace(stage, Marshal.GetLastWin32Error());
                     stageId = Identify(handle, false);
                     WindowsPackageGuard.VerifyOwner(handle, owner);
-                    stage = "copy-bytes";
+                    stage = "open-stream";
                     using (var file = new FileStream(handle, FileAccess.ReadWrite, 65536, false))
-                    using (SHA256 hash = SHA256.Create())
                     {
-                        var buffer = new byte[65536];
-                        long remaining = length;
-                        while (remaining > 0)
+                        stage = "initialize-digest";
+                        using (SHA256 hash = SHA256.Create())
                         {
-                            int count = input.Read(buffer, 0, (int)Math.Min(remaining, buffer.Length));
-                            if (count == 0) throw new IOException();
-                            file.Write(buffer, 0, count);
-                            hash.TransformBlock(buffer, 0, count, buffer, 0);
-                            remaining -= count;
+                            stage = "copy-bytes";
+                            var buffer = new byte[65536];
+                            long remaining = length;
+                            while (remaining > 0)
+                            {
+                                int count = input.Read(buffer, 0, (int)Math.Min(remaining, buffer.Length));
+                                if (count == 0) throw new IOException();
+                                file.Write(buffer, 0, count);
+                                hash.TransformBlock(buffer, 0, count, buffer, 0);
+                                remaining -= count;
+                            }
+                            hash.TransformFinalBlock(new byte[0], 0, 0);
+                            digest = Hex(hash.Hash);
+                            if (ReadLine(input, 65) != digest || input.ReadByte() != -1) throw new IOException();
+                            stage = "verify-bytes";
+                            file.Flush(true);
+                            file.Position = 0;
+                            if (file.Length != length || Hex(hash.ComputeHash(file)) != digest ||
+                                Identify(handle, false) != stageId || Identify(parent.Handle, true) != parent.Id) throw new IOException();
                         }
-                        hash.TransformFinalBlock(new byte[0], 0, 0);
-                        digest = Hex(hash.Hash);
-                        if (ReadLine(input, 65) != digest || input.ReadByte() != -1) throw new IOException();
-                        stage = "verify-bytes";
-                        file.Flush(true);
-                        file.Position = 0;
-                        if (file.Length != length || Hex(hash.ComputeHash(file)) != digest ||
-                            Identify(handle, false) != stageId || Identify(parent.Handle, true) != parent.Id) throw new IOException();
                         stage = "reveal-stage";
                         Reveal(handle);
                         stage = "rename-stage";
@@ -229,6 +233,9 @@ namespace Hcm.Packaging
             }
             catch (IOException error) { Trace(stage, error.HResult & 0xffff); return published ? "uncertain" : "refused"; }
             catch (UnauthorizedAccessException error) { Trace(stage, error.HResult & 0xffff); return published ? "uncertain" : "refused"; }
+            catch (CryptographicException error) { Trace(stage, error.HResult & 0xffff); return published ? "uncertain" : "refused"; }
+            catch (ArgumentException error) { Trace(stage, error.HResult & 0xffff); return published ? "uncertain" : "refused"; }
+            catch (NotSupportedException error) { Trace(stage, error.HResult & 0xffff); return published ? "uncertain" : "refused"; }
             finally
             {
                 if (!published && stageId != null) RemoveStage(temporary, stageId);
