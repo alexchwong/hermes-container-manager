@@ -766,7 +766,7 @@ class LifecyclePlanTest(unittest.TestCase):
     def plan(self, operation, reference="a" * 64, **options):
         from hcm.privilege import current_plan, managed_plan
         plan = managed_plan(self.state, "nonce", operation, reference, **options)
-        self.assertEqual(plan, current_plan(self.state, plan))
+        self.assertEqual(plan, current_plan(self.state, plan, options.get("selected_source")))
         return plan
 
     def test_maintenance_prompts_describe_the_approved_effect(self):
@@ -1010,6 +1010,24 @@ class LifecyclePlanTest(unittest.TestCase):
         self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
         with self.assertRaises(FileExistsError):
             export_portable([sys.executable, "-c", script], dest)
+
+    def test_native_portable_review_rechecks_bytes_on_the_passed_descriptor(self):
+        source = self.state / "selected-private.zip"
+        self.make_reviewed_zip(source)
+        reference = "a" * 64
+        with source.open("rb") as stream:
+            plan = self.plan("portable-inspect", reference=None, source=reference, selected_source=stream)
+            self.assertEqual(plan, privilege.current_plan(self.state, plan, stream))
+        self.assertTrue(plan["nativeSource"])
+        self.assertNotIn(str(source), json.dumps(plan))
+        self.assertNotIn(reference, " ".join(plan["actions"][0]))
+        with self.assertRaises(ValueError):
+            privilege.current_plan(self.state, plan)
+        with ZipFile(source, "w") as archive:
+            archive.writestr("about.json", json.dumps(CombinedBackupTest.summary))
+            archive.writestr("data.zip.gpg", b"different bytes")
+        with source.open("rb") as changed:
+            self.assertNotEqual(plan, privilege.current_plan(self.state, plan, changed))
 
     def test_modes_are_explicit_and_paths_are_never_accepted(self):
         from hcm.managed_service import CODE

@@ -499,28 +499,36 @@ def reserve_native_terminal(server, plan, record, family, step, deadline):
     return request, job, identity, saved
 
 
-def dispatch_native_terminal(server, reservation, record, plan, terminal, recheck):
+def dispatch_native_terminal(server, reservation, record, plan, terminal, recheck, selected=None):
     request, job, identity, saved = reservation
     try:
         if not server.terminal_attention.wait(request):
             raise ValueError("HCM could not confirm attention for the administrator terminal. Bring HCM to the foreground and review the operation again.")
-        with server.lock:
-            current = recheck()
-            if current != plan:
-                raise ValueError(plan_change(plan, current))
-            if privileged_terminal(server) != terminal:
-                raise ValueError("The administrator terminal changed. Rescan and review the operation again.")
-            code = code_for(plan)
-            current_identity, current_record = read_privilege_review(record)
-            if not os.path.samestat(identity, current_identity) or saved != current_record:
-                raise ValueError("The terminal review changed. Rescan and review the operation again.")
-            with server.native_admission:
-                if server.native_stopping or not server.terminal_attention.begin(request):
-                    raise ValueError("The terminal reservation ended. Review the operation again.")
-                inspect = plan.get("operation") == "inspect-recovery"
-                server.open_recovery_details(record, code if inspect else None)
-                job.process = subprocess.Popen(lifecycle_command(server, server.workspace.state, code, terminal))
-        job.process.wait()
+        with ExitStack() as transfer:
+            with server.lock:
+                current = recheck()
+                if current != plan:
+                    raise ValueError(plan_change(plan, current))
+                if privileged_terminal(server) != terminal:
+                    raise ValueError("The administrator terminal changed. Rescan and review the operation again.")
+                code = code_for(plan)
+                current_identity, current_record = read_privilege_review(record)
+                if not os.path.samestat(identity, current_identity) or saved != current_record:
+                    raise ValueError("The terminal review changed. Rescan and review the operation again.")
+                if selected:
+                    source = transfer.enter_context(selected.open())
+                    listener = transfer.enter_context(native_input.transfer_listener(code))
+                with server.native_admission:
+                    if server.native_stopping or not server.terminal_attention.begin(request):
+                        raise ValueError("The terminal reservation ended. Review the operation again.")
+                    inspect = plan.get("operation") == "inspect-recovery"
+                    server.open_recovery_details(record, code if inspect else None)
+                    job.process = subprocess.Popen(lifecycle_command(server, server.workspace.state, code, terminal))
+            try:
+                if selected:
+                    native_input.send_input(listener, source)
+            finally:
+                job.process.wait()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         if job.process is None:
             server.open_recovery_details(None)
@@ -534,6 +542,8 @@ def dispatch_native_terminal(server, reservation, record, plan, terminal, rechec
             except (OSError, ValueError):
                 pass  # The original evidence still requires review.
     finally:
+        if selected:
+            selected.close()
         job.finished = True
         server.terminal_attention.finish(request)
 
@@ -684,15 +694,23 @@ class LocalServer(ThreadingHTTPServer):
             if self.native_input_timer:
                 self.native_input_timer.cancel()
                 self.native_input_timer = None
-        saved = self.plans.get("desktop")
-        if saved and saved[1].get("source") == reference:
-            del self.plans["desktop"]
+        for family in ("desktop", "managed"):
+            saved = self.plans.get(family)
+            if saved and saved[1].get("source") == reference:
+                del self.plans[family]
 
-    def reviewed_native_input(self, reference, operation):
+    def reviewed_native_input(self, reference, operation, consumer="appimage"):
         entry = self.native_inputs.get(reference) if isinstance(reference, str) else None
-        if not entry or entry[0] != operation or entry[1].expires <= time.monotonic():
-            raise ValueError("The AppImage selection expired or changed. Choose it again.")
+        if not entry or entry[0] != operation or entry[1].consumer != consumer or entry[1].expires <= time.monotonic():
+            raise ValueError("The file selection expired or changed. Choose it again.")
         return entry[1]
+
+    def consume_native_input(self, reference):
+        _, entry = self.native_inputs.pop(reference)
+        if self.native_input_timer:
+            self.native_input_timer.cancel()
+            self.native_input_timer = None
+        return entry
 
     def process_request_thread(self, request, address):
         if self.desktop_tls is None:
@@ -885,8 +903,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and lengths not in ([], ["0"]):
                 return False
             if self.command == "POST":
-                allow_empty = self.path.partition("?")[0] in ("/api/files/review", "/api/files/upload")
-                if len(lengths) != 1 or not (re.fullmatch(r"[1-9][0-9]{0,11}", lengths[0]) or allow_empty and lengths == ["0"]):
+                route = self.path.partition("?")[0]
+                allow_empty = route in ("/api/files/review", "/api/files/upload")
+                pattern = r"[1-9][0-9]{0,18}" if route == "/api/transfers/import" else r"[1-9][0-9]{0,11}"
+                if len(lengths) != 1 or not (re.fullmatch(pattern, lengths[0]) or allow_empty and lengths == ["0"]):
                     return False
             api = True
         elif origins and origins != [f"http://{self.server.authority}"]:
@@ -1245,7 +1265,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as error:
             self.reply(409, {"error": str(error)})
 
-    def appimage_input(self):
+    def import_native_input(self):
         def field(name, pattern):
             values = self.headers.get_all("X-HCM-Transfer-" + name, [])
             if len(values) != 1 or not re.fullmatch(pattern, values[0]):
@@ -1254,29 +1274,32 @@ class Handler(BaseHTTPRequestHandler):
 
         reference = field("Reference", r"[a-f0-9]{64}")
         field("Direction", "import")
-        field("Consumer", "appimage")
-        operation = field("Operation", "install|update|repair")
+        consumer = field("Consumer", "appimage|portable-zip")
+        operation = field("Operation", "install|update|repair" if consumer == "appimage" else "portable-inspect|portable-restore")
         if reference in self.server.native_input_references or len(self.server.native_input_references) >= 1024:
             raise ValueError("Choose a new file for this review.")
         self.server.native_input_references.add(reference)
         for old in list(self.server.native_inputs):
             self.server.discard_native_input(old)
         if "WSL2" in self.server.platform:
-            size = field("Length", r"[1-9][0-9]{0,9}")
-            length = native_input.input_length(size, "appimage")
+            size = field("Length", r"[1-9][0-9]{0,18}")
+            length = native_input.input_length(size, consumer)
             if (self.headers.get_all("Content-Type") != ["application/octet-stream"] or
                     self.headers.get_all("Content-Length") != [str(length + 65)]):
-                raise ValueError("The selected AppImage framing is invalid.")
+                raise ValueError("The selected file framing is invalid.")
             name = base64.b64decode(field("Name", r"[A-Za-z0-9+/=]{1,344}"), validate=True).decode("utf-8")
             state = self.server.workspace.state
-            item = native_input.streamed_input("appimage", name, size, self.rfile, state,
-                                               required_space=2 * length + 64 * 1024**2)
+            required_space = (2 if consumer == "appimage" else 1) * length + 64 * 1024**2
+            item = native_input.streamed_input(consumer, name, size, self.rfile, state, required_space=required_space)
         else:
             request = self.json_request()
             if set(request) != {"name", "path", "size", "identity"} or self.rfile.read(1):
-                raise ValueError("The private AppImage selection is invalid.")
-            item = native_input.local_input("appimage", request["name"], request["size"],
+                raise ValueError("The private file selection is invalid.")
+            item = native_input.local_input(consumer, request["name"], request["size"],
                                             request["path"], request["identity"])
+        if consumer == "portable-zip" and not item.name.lower().endswith(".zip"):
+            item.close()
+            raise ValueError("Choose a portable ZIP file.")
         self.server.native_inputs[reference] = (operation, item)
 
         def expire():
@@ -1320,9 +1343,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == "/api/transfers/import" and self.server.desktop_tls is not None:
                 try:
-                    self.appimage_input()
+                    self.import_native_input()
                 except (ValueError, OSError, HTTPException):
-                    self.reply(409, {"error": "The selected AppImage could not be verified. Choose it again and check available space."})
+                    self.reply(409, {"error": "The selected file could not be verified. Choose it again and check available space."})
                 return
             request = self.json_request()
             if self.path in ("/api/native/quit", "/api/native/quit-check") and self.server.desktop_tls is not None:
@@ -1505,6 +1528,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Choose the AppImage in the native desktop picker.")
                 self.reply(200, {"source": choose_desktop_appimage()})
             elif self.path == "/api/backup/choose":
+                if self.server.desktop_tls is not None:
+                    raise ValueError("Choose the portable ZIP in the native desktop picker.")
                 if request:
                     raise ValueError("Open the file chooser and select one backup.")
                 self.reply(200, {"source": choose_local_file("HCM backup", "ZIP backups | *.zip *.ZIP",
@@ -1671,9 +1696,7 @@ class Handler(BaseHTTPRequestHandler):
                     write_record(record, {"status": "pending", "message": "Checking the official Desktop release."})
                     arguments = (state, plan, record)
                     if selected:
-                        del self.server.native_inputs[plan["source"]]
-                        self.server.native_input_timer.cancel()
-                        self.server.native_input_timer = None
+                        self.server.consume_native_input(plan["source"])
                         arguments += (selected,)
                     worker = threading.Thread(target=install_package, args=arguments)
                     self.server.vendor_job = (worker, record)
@@ -1897,13 +1920,20 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError("Review setup without supplying private evidence.")
                         plan = setup_plan(self.server, nonce, setup_decision(self.server, inventory.managed_installation()))
                     else:
-                        plan = managed_plan(self.server.workspace.state, nonce, request.get("operation", "install"),
-                                            request.get("reference"), request.get("environment"), request.get("profiles"),
-                                            request.get("profile"), request.get("keys"), request.get("backup"),
-                                            model=request.get("model"), generation=request.get("generation"),
-                                            model_vendor=vendor, mode=request.get("removalMode"), choice=request.get("choice"),
-                                            assignments=request.get("assignments"), agent=request.get("agent"),
-                                            source=request.get("source"), destination_reference=request.get("destinationReference"))
+                        source = request.get("source")
+                        operation = request.get("operation")
+                        selected = None
+                        if self.server.desktop_tls is not None and source:
+                            selected = self.server.reviewed_native_input(source, operation, "portable-zip")
+                        with ExitStack() as inputs:
+                            stream = inputs.enter_context(selected.open()) if selected else None
+                            plan = managed_plan(self.server.workspace.state, nonce, operation,
+                                                request.get("reference"), request.get("environment"), request.get("profiles"),
+                                                request.get("profile"), request.get("keys"), request.get("backup"),
+                                                model=request.get("model"), generation=request.get("generation"),
+                                                model_vendor=vendor, mode=request.get("removalMode"), choice=request.get("choice"),
+                                                assignments=request.get("assignments"), agent=request.get("agent"), source=source,
+                                                destination_reference=request.get("destinationReference"), selected_source=stream)
                 elif kind == "docker":
                     plan = {**docker_plan(), "nonce": nonce}
                 else:
@@ -1912,6 +1942,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("Choose a prerequisite.")
                     plan = {**prerequisite_plan(requested), "nonce": nonce}
                 code = code_for(plan)
+                if plan.get("nativeSource"):
+                    selected.review = code
                 self.server.plans.clear()
                 self.server.plans[kind] = (code, plan)
                 self.server.managed_deadline = review_deadline(plan)
@@ -1936,9 +1968,20 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.plans.pop(kind)
                     raise ValueError("This maintenance operation has retired. Use Storage & Backups to review a portable restore.")
                 del self.server.plans[kind]
+                selected = None
+                if plan.get("nativeSource"):
+                    selected = self.server.reviewed_native_input(plan["source"], plan["operation"], "portable-zip")
+                    if selected.review != code:
+                        raise ValueError("Choose and review the exact portable ZIP again.")
+
                 def recheck():
                     if plan.get("setup"):
                         return setup_plan(self.server, plan["nonce"], setup_decision(self.server, inventory.managed_installation()))
+                    if selected:
+                        if selected.expires <= time.monotonic():
+                            raise ValueError("The portable ZIP review expired. Choose the backup again.")
+                        with selected.open() as stream:
+                            return current_plan(self.server.workspace.state, plan, stream)
                     return current_plan(self.server.workspace.state, plan)
 
                 current = recheck()
@@ -1950,8 +1993,10 @@ class Handler(BaseHTTPRequestHandler):
                 write_record(record, {"status": "pending", "plan": plan})
                 if self.server.desktop_tls is not None:
                     reserved = reserve_native_terminal(self.server, plan, record, kind, 1, self.server.managed_deadline)
+                    if selected:
+                        self.server.consume_native_input(plan["source"])
                     worker = threading.Thread(target=dispatch_native_terminal,
-                                              args=(self.server, reserved, record, plan, terminal, recheck))
+                                              args=(self.server, reserved, record, plan, terminal, recheck, selected))
                     self.server.vendor_job = (worker, record)
                     worker.start()
                     managed_started = True

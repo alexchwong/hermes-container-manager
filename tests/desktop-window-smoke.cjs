@@ -95,7 +95,7 @@ async function smoke() {
             assert.equal(choice.name, officialName);
             assert.deepEqual(Object.keys(choice).sort(), ['id', 'name', 'status']);
             assert.equal(window.hasPendingFileSelection(), true);
-            await window.webContents.executeJavaScript(`window.hcmDesktop.discardAppImage(${JSON.stringify(choice.id)})`);
+            await window.webContents.executeJavaScript(`window.hcmDesktop.discardPathInput(${JSON.stringify(choice.id)})`);
             assert.equal(window.hasPendingFileSelection(), false);
         } finally {
             dialog.showOpenDialog = openDialog;

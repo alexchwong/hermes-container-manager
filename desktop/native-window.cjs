@@ -4,7 +4,7 @@ const { BrowserWindow, dialog, ipcMain, protocol, session } = require('electron'
 const { randomBytes } = require('node:crypto');
 const { lstat, readFile } = require('node:fs/promises');
 const path = require('node:path');
-const { importAppImage, receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile } = require('./session-request.cjs');
+const { importAppImage, importPortableZip, receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile } = require('./session-request.cjs');
 const { archiveRoute, downloadRoute, storeRoute } = require('./store-routes.cjs');
 const { linuxOutput, windowsOutput, windowsOutputParent } = require('./native-output.cjs');
 const { openSelection, sameFile, StoreSelections } = require('./store-selection.cjs');
@@ -20,9 +20,10 @@ const STORE_PICK = 'hcm:pick-store-files';
 const STORE_REVIEW_UPLOAD = 'hcm:review-store-upload';
 const STORE_UPLOAD = 'hcm:upload-store-file';
 const STORE_DISCARD = 'hcm:discard-store-files';
-const APPIMAGE_PICK = 'hcm:pick-appimage';
-const APPIMAGE_DISCARD = 'hcm:discard-appimage';
+const INPUT_PICK = 'hcm:pick-path-input';
+const INPUT_DISCARD = 'hcm:discard-path-input';
 const DESKTOP_OPERATIONS = ['install', 'update', 'repair', 'recover'];
+const ZIP_OPERATIONS = ['portable-inspect', 'portable-restore'];
 const ASSETS = new Map([
     ['/', ['manager.html', 'text/html; charset=utf-8']],
     ['/manager.js', ['manager.js', 'text/javascript; charset=utf-8']],
@@ -38,12 +39,16 @@ const STATUS_ROUTES = new Set([
     'managed/result', 'managed/desktop/cloud',
     'managed/desktop/local', 'prerequisite/result', 'docker/result',
 ]);
-const APPROVAL_ROUTES = new Set(['workflow/apply', 'workflow/cancel', 'docker/apply', 'prerequisite/apply', 'desktop/apply']);
+const APPROVAL_ROUTES = new Set(['workflow/apply', 'workflow/cancel', 'docker/apply', 'prerequisite/apply', 'desktop/apply', 'managed/apply']);
 
 function allowedChange(route, body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
     const keys = Object.keys(body);
-    if (route === 'docker/plan') return keys.length === 0;
+    if (['docker/plan', 'backup/restore-agent', 'backup/restore-review'].includes(route)) return keys.length === 0;
+    if (route === 'managed/plan') {
+        return ZIP_OPERATIONS.includes(body.operation) && typeof body.source === 'string' && /^[a-f0-9]{48}$/.test(body.source) &&
+            keys.every(key => ['operation', 'source', 'reference', 'destinationReference', 'agent'].includes(key));
+    }
     if (route === 'desktop/plan') {
         return DESKTOP_OPERATIONS.includes(body.operation) && keys.includes('operation') &&
             (keys.length === 1 || (keys.length === 2 && body.operation !== 'recover' &&
@@ -62,8 +67,8 @@ protocol.registerSchemesAsPrivileged([{
 
 async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startTerminalRequest, startFileActivity) {
     const selections = new StoreSelections();
-    let appimage;
-    let choosingAppImage = false;
+    let pathInput;
+    let choosingPathInput = false;
     const isolated = session.fromPartition('hcm-desktop');
     isolated.setPermissionCheckHandler(() => false);
     isolated.setPermissionRequestHandler((_contents, _permission, accept) => accept(false));
@@ -109,7 +114,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         },
     });
     window.hasPendingFileSelection = () => selections.hasPending(getSession()) ||
-        (appimage?.session === getSession() && appimage?.expires > Date.now());
+        (pathInput?.session === getSession() && pathInput?.expires > Date.now());
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event) => event.preventDefault());
     window.webContents.on('will-attach-webview', (event) => event.preventDefault());
@@ -157,11 +162,12 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         const current = getSession();
         if (!current) return { status: 503, payload: { error: 'The private HCM backend is unavailable. Reopen HCM.' } };
         let localSource;
-        if (route === 'desktop/plan' && body.source) {
-            localSource = appimage;
+        if (['desktop/plan', 'managed/plan'].includes(route) && body.source) {
+            localSource = pathInput;
+            const consumer = route === 'desktop/plan' ? 'appimage' : 'portable-zip';
             if (localSource?.id !== body.source || localSource.session !== current ||
-                localSource.operation !== body.operation || localSource.expires <= Date.now()) {
-                return { status: 409, payload: { error: 'Choose the matching AppImage again before reviewing.' } };
+                localSource.consumer !== consumer || localSource.operation !== body.operation || localSource.expires <= Date.now()) {
+                return { status: 409, payload: { error: 'Choose the original file again before reviewing.' } };
             }
             body = { ...body, source: localSource.reference };
         }
@@ -170,8 +176,8 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             const result = await sessionRequest(current, '/api/' + route, body,
                 () => getSession() === current && !window.isDestroyed() && trustedFrame(event));
             if (localSource && result.status === 200) {
-                if (result.payload.source !== localSource.reference || appimage !== localSource) {
-                    return { status: 409, payload: { error: 'The selected AppImage changed. Review it again.' } };
+                if (result.payload.source !== localSource.reference || pathInput !== localSource) {
+                    return { status: 409, payload: { error: 'The selected file changed. Review it again.' } };
                 }
                 result.payload.source = localSource.id;
             }
@@ -182,59 +188,64 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             complete?.();
         }
     });
-    ipcMain.handle(APPIMAGE_PICK, async (event, operation) => {
+    ipcMain.handle(INPUT_PICK, async (event, consumer, operation) => {
         const current = getSession();
         const isCurrent = () => current && getSession() === current && trustedFrame(event);
-        if (!isCurrent() || choosingAppImage || operation === 'recover' || !DESKTOP_OPERATIONS.includes(operation)) return { status: 'refused' };
+        const appimage = consumer === 'appimage';
+        const supported = appimage ? operation !== 'recover' && DESKTOP_OPERATIONS.includes(operation) :
+            consumer === 'portable-zip' && ZIP_OPERATIONS.includes(operation);
+        if (!isCurrent() || choosingPathInput || !supported) return { status: 'refused' };
         const complete = startFileActivity?.();
         if (startFileActivity && !complete) return { status: 'refused', message: 'Finish the pending session change first.' };
-        choosingAppImage = true;
+        choosingPathInput = true;
         let handle;
         try {
             const selected = await dialog.showOpenDialog(window, {
-                properties: ['openFile'], filters: [{ name: 'Official Linux AppImage', extensions: ['AppImage'] }],
+                properties: ['openFile'], filters: appimage ?
+                    [{ name: 'Official Linux AppImage', extensions: ['AppImage'] }] : [{ name: 'Portable backup', extensions: ['zip'] }],
             });
             if (selected.canceled) return { status: 'cancelled' };
             const filename = selected.filePaths[0];
             if (!isCurrent() || !filename || !path.isAbsolute(filename)) return { status: 'refused' };
             const name = path.basename(filename);
-            const maximum = 2 * 1024 ** 3;
+            const maximum = appimage ? 2n * 1024n ** 3n : (1n << 63n) - 1n;
             let selection;
             if (process.platform === 'win32') {
                 const opened = await openSelection(filename, null, maximum);
                 handle = opened.handle;
-                selection = { handle, size: Number(opened.stat.size),
+                selection = { handle, size: opened.stat.size,
                     unchanged: async () => sameFile(opened.stat, await handle.stat({ bigint: true })) &&
                         sameFile(opened.stat, await lstat(filename, { bigint: true })) };
             } else {
                 const info = await lstat(filename, { bigint: true });
-                if (!info.isFile()) return { status: 'refused', message: 'Choose a regular AppImage file.' };
-                selection = { path: filename, size: Number(info.size),
+                if (!info.isFile()) return { status: 'refused', message: 'Choose a regular file.' };
+                selection = { path: filename, size: info.size,
                     identity: [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].map(String) };
             }
-            if (selection.size <= 0 || selection.size > maximum) {
-                return { status: 'refused', message: 'Choose an official AppImage of at most 2 GiB.' };
+            if (selection.size <= 0n || selection.size > maximum) {
+                return { status: 'refused', message: 'Choose a nonempty file within the supported size.' };
             }
             const reference = randomBytes(32).toString('hex');
-            const result = await importAppImage(current, reference, operation, name, selection, isCurrent);
+            const receive = appimage ? importAppImage : importPortableZip;
+            const result = await receive(current, reference, operation, name, selection, isCurrent);
             if (result.status !== 201 || result.payload.status !== 'selected' || !isCurrent()) {
-                return { status: 'refused', message: 'The selected AppImage could not be verified. Check available space and choose it again.' };
+                return { status: 'refused', message: 'The selected file could not be verified. Check available space and choose it again.' };
             }
-            appimage = { id: randomBytes(24).toString('hex'), reference, session: current, operation, expires: Date.now() + 600000 };
-            return { status: 'selected', id: appimage.id, name };
+            pathInput = { id: randomBytes(24).toString('hex'), reference, session: current, consumer, operation, expires: Date.now() + 600000 };
+            return { status: 'selected', id: pathInput.id, name };
         } catch {
-            return { status: 'refused', message: 'Choose the matching official AppImage from a normal local folder.' };
+            return { status: 'refused', message: 'Choose a matching regular file from a normal local folder.' };
         } finally {
             if (handle) await handle.close().catch(() => {});
-            choosingAppImage = false;
+            choosingPathInput = false;
             complete?.();
         }
     });
-    ipcMain.handle(APPIMAGE_DISCARD, async (event, id) => {
+    ipcMain.handle(INPUT_DISCARD, async (event, id) => {
         const current = getSession();
-        if (!trustedFrame(event) || !appimage || id !== appimage.id || current !== appimage.session) return;
-        const entry = appimage;
-        appimage = undefined;
+        if (!trustedFrame(event) || !pathInput || id !== pathInput.id || current !== pathInput.session) return;
+        const entry = pathInput;
+        pathInput = undefined;
         try {
             await sessionRequest(current, '/api/transfers/discard', { reference: entry.reference },
                 () => getSession() === current && trustedFrame(event));

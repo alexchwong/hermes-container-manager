@@ -375,6 +375,7 @@
   }
   function closeReview() {
     clearTimeout(review.timer);
+    if (review.selectedInput) void nativeSession?.discardPathInput(review.selectedInput);
     review.dialog.close();
     review.dialog.remove();
     if (review.focusKey)
@@ -788,7 +789,7 @@
         try {
           return await request({ ...spec, chooseDesktop: false, body: { ...body, source: selected.id } });
         } finally {
-          await nativeSession.discardAppImage(selected.id);
+          await nativeSession.discardPathInput(selected.id);
         }
       }
       choosingDesktopFile = true;
@@ -801,6 +802,16 @@
       }
     }
     if (spec.chooseBackup) {
+      if (nativeSession) {
+        const selected = await nativeSession.pickPortableZip(body.operation);
+        if (selected.status === "cancelled") return;
+        if (selected.status !== "selected") throw Error(selected.message || "Choose a portable ZIP.");
+        try {
+          return await request({ ...spec, chooseBackup: false, selectedInput: selected.id, body: { ...body, source: selected.id } });
+        } finally {
+          if (review?.selectedInput !== selected.id) await nativeSession.discardPathInput(selected.id);
+        }
+      }
       const { source } = await api("backup/choose", {});
       if (!source) return;
       body.source = source;

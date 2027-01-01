@@ -139,11 +139,12 @@ async function exchange(session, route, body, isCurrent, transfer, upload, input
                 'X-HCM-Upload-Approval: ' + upload.approval, 'X-HCM-Source-SHA256: ' + upload.digest);
         }
         if (input) {
+            const length = input.handle ? BigInt(input.size) : null;
             envelope.push('X-HCM-Transfer-Reference: ' + input.reference, 'X-HCM-Transfer-Direction: import',
-                'X-HCM-Transfer-Consumer: appimage', 'X-HCM-Transfer-Operation: ' + input.operation);
+                'X-HCM-Transfer-Consumer: ' + input.consumer, 'X-HCM-Transfer-Operation: ' + input.operation);
             if (input.handle) {
-                envelope.push('Content-Type: application/octet-stream', 'Content-Length: ' + (input.size + 65),
-                    'X-HCM-Transfer-Length: ' + input.size, 'X-HCM-Transfer-Name: ' + input.encodedName);
+                envelope.push('Content-Type: application/octet-stream', 'Content-Length: ' + (length + 65n),
+                    'X-HCM-Transfer-Length: ' + length, 'X-HCM-Transfer-Name: ' + input.encodedName);
             }
         }
         socket.write(envelope.join('\r\n') + '\r\n\r\n');
@@ -161,14 +162,16 @@ async function exchange(session, route, body, isCurrent, transfer, upload, input
         }
         if (input?.handle) {
             const digest = createHash('sha256');
-            let sent = 0;
-            for await (const bytes of readSelectedFile(input.handle, input.size)) {
+            const length = BigInt(input.size);
+            let sent = 0n;
+            for await (const bytes of input.handle.createReadStream({ start: 0, autoClose: false })) {
                 verifyCurrent();
+                sent += BigInt(bytes.length);
+                if (sent > length) throw new Error('The selected file grew during transfer.');
                 await new Promise((resolve, reject) => socket.write(bytes, (error) => error ? reject(error) : resolve()));
                 digest.update(bytes);
-                sent += bytes.length;
             }
-            if (sent !== input.size || !await input.unchanged()) throw new Error('The selected AppImage changed.');
+            if (sent !== length || !await input.unchanged()) throw new Error('The selected file changed.');
             verifyCurrent();
             socket.end(digest.digest('hex') + '\n');
         } else if (input) {
@@ -186,11 +189,23 @@ async function importAppImage(session, reference, operation, name, selection, is
         typeof name !== 'string' || !/^HermesBundled-[0-9A-Za-z_.-]+-linux-(?:x86_64|arm64)\.AppImage$/.test(name)) {
         throw new Error('Choose the official Linux AppImage from the reviewed release.');
     }
+    return importPathInput(session, reference, 'appimage', operation, name, selection, isCurrent);
+}
+
+async function importPortableZip(session, reference, operation, name, selection, isCurrent) {
+    if (!/^[a-f0-9]{64}$/.test(reference) || !['portable-inspect', 'portable-restore'].includes(operation) ||
+        typeof name !== 'string' || !/^.+\.zip$/i.test(name) || /[\\/:\p{C}]/u.test(name) || Buffer.byteLength(name) > 255) {
+        throw new Error('Choose a portable ZIP from the native file picker.');
+    }
+    return importPathInput(session, reference, 'portable-zip', operation, name, selection, isCurrent);
+}
+
+function importPathInput(session, reference, consumer, operation, name, selection, isCurrent) {
     const body = selection.handle ? null : Buffer.from(JSON.stringify({
         name, path: selection.path, size: String(selection.size), identity: selection.identity,
     }), 'utf8');
     return exchange(session, '/api/transfers/import', body, isCurrent, undefined, undefined, {
-        ...selection, reference, operation, encodedName: Buffer.from(name, 'utf8').toString('base64'),
+        ...selection, reference, consumer, operation, encodedName: Buffer.from(name, 'utf8').toString('base64'),
     });
 }
 
@@ -249,4 +264,4 @@ async function uploadStoreFile(session, store, relative, approval, selected, isC
     return exchange(session, route, null, isCurrent, undefined, { ...selected, approval });
 }
 
-module.exports = { importAppImage, receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile };
+module.exports = { importAppImage, importPortableZip, receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile };

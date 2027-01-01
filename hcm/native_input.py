@@ -6,7 +6,9 @@ import hmac
 import os
 from pathlib import Path
 import re
+import socket
 import stat
+import struct
 import tempfile
 import time
 
@@ -76,8 +78,11 @@ class SelectedInput:
     @contextmanager
     def open(self):
         if self.spool is not None:
-            self.spool.seek(0)
-            yield self.spool
+            descriptor = os.open(f"/proc/self/fd/{self.spool.fileno()}", os.O_RDONLY | os.O_CLOEXEC)
+            with os.fdopen(descriptor, "rb") as source:
+                if not os.path.samestat(os.fstat(descriptor), os.fstat(self.spool.fileno())):
+                    raise ValueError("The private staged input changed.")
+                yield source
         else:
             with open_selected(self.path, self.size, self.identity, owner_only=self.consumer == "backup-key") as source:
                 yield source
@@ -134,3 +139,63 @@ def streamed_input(consumer, name, length, body, state, required_space=0):
     except BaseException:
         spool.close()
         raise
+
+
+def portable_review(source):
+    from hashlib import file_digest
+    from hcm.backup_envelope import read_summary
+
+    source.seek(0)
+    summary = read_summary(source)
+    source.seek(0)
+    digest = file_digest(source, "sha256").hexdigest()
+    source.seek(0)
+    return {"summary": summary, "digest": digest}
+
+
+def transfer_address(code):
+    if not isinstance(code, str) or not re.fullmatch(r"[a-f0-9]{64}", code):
+        raise ValueError("The private terminal transfer reference is invalid.")
+    return f"\0hcm-transfer-{os.getuid()}-{code}"
+
+
+def peer_owner(connection):
+    _, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if uid != os.getuid():
+        raise ValueError("The private terminal transfer service belongs to a different owner.")
+
+
+@contextmanager
+def transfer_listener(code):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.bind(transfer_address(code))
+        listener.listen(1)
+        listener.settimeout(30)
+        yield listener
+
+
+def send_input(listener, source):
+    with listener.accept()[0] as connection:
+        peer_owner(connection)
+        if socket.send_fds(connection, [b"portable-zip"], [source.fileno()]) != 12:
+            raise ValueError("The private portable ZIP transfer did not complete.")
+
+
+@contextmanager
+def terminal_input(code):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
+        connection.settimeout(15)
+        connection.connect(transfer_address(code))
+        peer_owner(connection)
+        message, descriptors, flags, _ = socket.recv_fds(connection, 32, 1, socket.MSG_CMSG_CLOEXEC)
+    try:
+        if message != b"portable-zip" or len(descriptors) != 1 or flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC):
+            raise ValueError("The private terminal did not receive the reviewed portable ZIP.")
+        descriptor = descriptors.pop()
+        with os.fdopen(descriptor, "rb") as source:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError("The private terminal did not receive an ordinary portable ZIP.")
+            yield source
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)

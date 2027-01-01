@@ -1,6 +1,6 @@
 """Closed privileged action list and terminal-only execution."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-from hcm import backup_envelope, protected_engine
+from hcm import backup_envelope, native_input, protected_engine
 from hcm.workspace import private_directory
 
 UPDATE_CLEANUP_EXIT = 45
@@ -165,15 +165,17 @@ def plan_change(plan, current):
     return "Target state changed. Review a new plan."
 
 
-def current_plan(state, plan):
+def current_plan(state, plan, selected_source=None):
     if plan.get("kind") == "managed":
+        if plan.get("nativeSource") and selected_source is None:
+            raise ValueError("Choose and review the portable ZIP in the active desktop session.")
         current = managed_plan(state, plan.get("nonce"), plan.get("operation", "install"), plan.get("reference"),
                             plan.get("environment"), plan.get("profiles"), plan.get("profile"), plan.get("keys"),
                             plan.get("backup"), model=plan.get("model"), generation=plan.get("generation"),
                             model_vendor=plan.get("modelVendor"), mode=plan.get("removalMode"), choice=plan.get("choice"),
                             assignments=plan.get("assignments"), review_until=plan.get("reviewUntil"),
                             setup=plan.get("setup"), agent=plan.get("agent"), source=plan.get("source"),
-                            destination_reference=plan.get("destinationReference"))
+                            destination_reference=plan.get("destinationReference"), selected_source=selected_source)
         return current
     if plan.get("kind") == "docker":
         return {**docker_plan(), "nonce": plan.get("nonce")}
@@ -389,10 +391,13 @@ def open_external_backup(source):
 
 def managed_plan(state, nonce, operation="install", reference=None, environment=None, profiles=None,
                  profile=None, keys=None, backup=None, *, model=None, generation=None, model_vendor=None, mode=None, choice=None,
-                 assignments=None, review_until=None, setup=None, agent=None, source=None, destination_reference=None):
+                 assignments=None, review_until=None, setup=None, agent=None, source=None, destination_reference=None,
+                 selected_source=None):
     if source is not None and (operation not in {"portable-inspect", "portable-restore"} or backup is not None
                                or not isinstance(source, str) or not 0 < len(source) <= 4096):
         raise ValueError("Choose a single external ZIP backup.")
+    if selected_source is not None and (not isinstance(source, str) or not re.fullmatch(r"[a-f0-9]{64}", source)):
+        raise ValueError("Choose a portable ZIP in the native desktop picker.")
     if destination_reference is not None and (operation != "portable-restore" or reference is not None
             or not isinstance(destination_reference, str) or not re.fullmatch(r"(?:backups-only:)?[a-f0-9]{64}", destination_reference)):
         raise ValueError("Review the destination again before restoring.")
@@ -535,11 +540,11 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         if backup:
             args.extend(["--backup", backup])
             review = backup_envelope.summary_record(state, backup)
+        elif selected_source is not None:
+            review = native_input.portable_review(selected_source)
         elif source:
             with open_external_backup(source) as stream:
-                summary = backup_envelope.read_summary(stream)
-                stream.seek(0)
-                review = {"summary": summary, "digest": hashlib.file_digest(stream, "sha256").hexdigest()}
+                review = native_input.portable_review(stream)
         elif operation == "portable-restore":
             raise ValueError("Choose the ZIP and review its summary before restoring.")
         if review:
@@ -562,6 +567,7 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         return {**with_sudo([args], effect), "kind": "managed", "operation": operation,
                 "nonce": nonce, "target": "Portable restore", "backup": backup, "reference": reference, "choice": choice,
                 **({"source": source} if source else {}), **({"backupReview": review} if review else {}),
+                **({"nativeSource": True} if selected_source is not None else {}),
                 **({"destinationReference": destination_reference} if destination_reference else {}),
                 **({"agent": agent} if agent is not None else {}),
                 "settings": [runtime],
@@ -1186,6 +1192,11 @@ def read_privilege_review(record):
 
 
 def run(state, code):
+    with ExitStack() as transfers:
+        return run_claimed(state, code, transfers)
+
+
+def run_claimed(state, code, transfers):
     if os.getuid() == 0 or not sys.stdin.isatty() or not sys.stdout.isatty():
         return 1
     private_directory(state)
@@ -1222,13 +1233,15 @@ def run(state, code):
     if not matches_review():
         return 1
     try:
-        plan = current_plan(state, reviewed)
+        selected_source = transfers.enter_context(native_input.terminal_input(code)) if reviewed.get("nativeSource") else None
+        plan = current_plan(state, reviewed, selected_source) if selected_source else current_plan(state, reviewed)
         if plan != reviewed:
             raise ValueError(plan_change(reviewed, plan))
-    except ValueError as error:
+    except (ValueError, OSError) as error:
         if matches_review():
             write_record(record, {"status": "refused", "plan": reviewed, "completed": [],
-                                  "message": str(error)}, durable=True)
+                                  "message": str(error) if isinstance(error, ValueError) else
+                                  "The reviewed terminal input could not be received. Choose the backup again."}, durable=True)
         return 1
     if not matches_review():
         return 1
@@ -1256,6 +1269,8 @@ def run(state, code):
             except (FileNotFoundError, backup_envelope.BackupKeyError):
                 key = None
             if key is None or key["id"] != key_id:
+                if selected_source:
+                    raise ValueError("The original backup key is missing. Restore it to the original owner's private backup key location before reviewing the ZIP again.")
                 answer = input(f"Absolute path to backup key {key_id} (Enter cancels): ")
                 if not answer:
                     result["status"] = "cancelled"
@@ -1266,7 +1281,7 @@ def run(state, code):
                 backup_key_selection = state / f"backup-key-{plan['nonce']}.json"
                 write_record(backup_key_selection, str(selected))
         verify_policy(plan)
-        current = current_plan(state, plan)
+        current = current_plan(state, plan, selected_source) if selected_source else current_plan(state, plan)
         if current != plan:
             raise ValueError(plan_change(plan, current))
         if operation in UNATTENDED_TERMINALS and plan.get("choice") != "keep":
@@ -1300,8 +1315,11 @@ def run(state, code):
             if stream_install or stream_managed:
                 print("Installation output follows. Closing this window can interrupt the installation.", flush=True)
             if operation in {"portable-inspect", "portable-restore"} and not plan.get("backup"):
-                path = plan.get("source") or input("Absolute path to the trusted portable ZIP: ")
-                with open_external_backup(path) as source:
+                with ExitStack() as opened:
+                    source = selected_source
+                    if source is None:
+                        path = plan.get("source") or input("Absolute path to the trusted portable ZIP: ")
+                        source = opened.enter_context(open_external_backup(path))
                     process = subprocess.run([SUDO, "-n", "--", *action], env=ENV, stdin=source,
                                              stderr=subprocess.PIPE, text=True, timeout=7200)
             elif operation == "portable-export":

@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from hcm.desktop_client import HERMES_ASSETS
 from hcm.desktop_session import session_tls
-from hcm.native_input import file_identity, input_length, local_input
+from hcm.native_input import file_identity, input_length, local_input, send_input, terminal_input, transfer_listener
 from hcm.server import LocalServer
 
 
@@ -44,6 +44,24 @@ class NativeInputTest(unittest.TestCase):
         linked.symlink_to(self.root, target_is_directory=True)
         with self.assertRaises(OSError):
             local_input("backup-key", key.name, "7", str(linked / key.name), file_identity(key.stat()))
+
+    def test_terminal_receives_a_read_only_descriptor_for_the_selected_zip(self):
+        path = self.root / "external.zip"
+        path.write_bytes(b"private fixture")
+        selected = local_input("portable-zip", path.name, str(path.stat().st_size), str(path),
+                               file_identity(path.stat()))
+        code = "e" * 64
+        with transfer_listener(code) as listener, selected.open() as source:
+            thread = threading.Thread(target=send_input, args=(listener, source))
+            thread.start()
+            try:
+                with terminal_input(code) as reviewed:
+                    self.assertEqual(reviewed.read(), b"private fixture")
+                    with self.assertRaises(OSError):
+                        os.write(reviewed.fileno(), b"x")
+            finally:
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for the pinned transfer transport")
     def test_appimage_transfer_is_bound_to_review_and_single_use(self):

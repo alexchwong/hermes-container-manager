@@ -18,7 +18,7 @@ MANIFEST = (
     "hcm/publication.py", "hcm/store_files.py", "hcm/managed_folders.py",
     "hcm/privilege.py", "hcm/server.py", "hcm/services.py",
     "hcm/manager.html", "hcm/manager.js", "hcm/manager.css", "hcm/manager_base.css", "hcm/manager_assignments.js",
-    "hcm/native_output.py", "hcm/terminal_attention.py", "hcm/vendor.py", "hcm/vendor_model.py", "hcm/versions.py", "hcm/windows_desktop.py", "hcm/workspace.py",
+    "hcm/native_input.py", "hcm/native_output.py", "hcm/terminal_attention.py", "hcm/vendor.py", "hcm/vendor_model.py", "hcm/versions.py", "hcm/windows_desktop.py", "hcm/workspace.py",
 ) + tuple(name for name in ("hcm/index.html", "hcm/app.js", "hcm/style.css", "hcm/assignments.js", "LICENSE")
           if (ROOT / name).exists())
 

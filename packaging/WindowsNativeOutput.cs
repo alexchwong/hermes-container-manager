@@ -196,12 +196,19 @@ namespace Hcm.Packaging
                             hash.TransformFinalBlock(new byte[0], 0, 0);
                             digest = Hex(hash.Hash);
                             if (ReadLine(input, 65) != digest || input.ReadByte() != -1) throw new IOException();
-                            stage = "verify-bytes";
-                            file.Flush(true);
-                            file.Position = 0;
-                            if (file.Length != length || Hex(hash.ComputeHash(file)) != digest ||
-                                Identify(handle, false) != stageId || Identify(parent.Handle, true) != parent.Id) throw new IOException();
                         }
+                        stage = "sync-stage";
+                        file.Flush(true);
+                        stage = "seek-stage";
+                        file.Position = 0;
+                        if (file.Length != length) throw new IOException();
+                        stage = "verify-digest";
+                        using (SHA256 readback = SHA256.Create())
+                        {
+                            if (Hex(readback.ComputeHash(file)) != digest) throw new IOException();
+                        }
+                        stage = "verify-stage";
+                        if (Identify(handle, false) != stageId || Identify(parent.Handle, true) != parent.Id) throw new IOException();
                         stage = "reveal-stage";
                         Reveal(handle);
                         stage = "rename-stage";
