@@ -378,7 +378,8 @@ async function install() {
     let hostApplied = false;
     if (await exists(root)) {
         const observed = await digest(path.join(root, 'host-files.json'));
-        hostApplied = Boolean(!completing && pending && observed === packaged.host);
+        // For a removal these files are the untouched installation.
+        hostApplied = Boolean(operation !== 'remove' && !completing && pending && observed === packaged.host);
         if (completing) await verifyTree(root, pending.host);
         else await verifyTree(root, hostApplied ? packaged.host : pending?.previousHost ?? prior?.host);
     }

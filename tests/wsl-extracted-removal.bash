@@ -1,5 +1,5 @@
 #!/bin/bash
-# Same source revision and managed inventory, independently disposable DEB key.
+# Same source revision and managed inventory in an independently built DEB.
 set -euo pipefail
 [[ $EUID != 0 && $(id -un) == hcm-launch && $WSL_DISTRO_NAME == Hcm-Replacement-Ubuntu ]]
 [[ $# == 1 && $1 == --disposable && ! -e $HOME/.local/bin/hermes-managed-remove ]]
@@ -8,7 +8,7 @@ fixture="$HOME/hcm-fixture-deb"
 mkdir "$fixture"
 python3 tools/fetch-electron-package.py linux-x64 "$fixture/runtime.zip"
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD"
-python3 tools/build-deb.py --disposable-test --electron "$fixture/runtime.zip" "$fixture/hcm.deb"
+python3 tools/build-deb.py --electron "$fixture/runtime.zip" "$fixture/hcm.deb"
 cd "$fixture"
 sha256sum hcm.deb >candidate.sha256
 dpkg-deb -x hcm.deb extracted
@@ -19,7 +19,7 @@ from pathlib import Path
 import sys
 
 def inventory(path):
-    return json.loads((path / "packaging/managed-tools-sha256.json").read_text())["inventory"]
+    return json.loads((path / "packaging/managed-tools-sha256.json").read_text())
 
 assert inventory(Path(sys.argv[1])) == inventory(Path.home() / ".local/share/hermes-container-manager/backend")
 PY

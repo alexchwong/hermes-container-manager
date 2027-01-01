@@ -97,6 +97,12 @@ OPERATION_RECORD = re.compile(
     r"(privilege|vendor|service|agent-operation|model-operation|desktop)-([a-f0-9]{64})\.json"
 )
 GUIDED_RECORD = re.compile(r"(workflow|workflow-step)-([a-f0-9]{64}|[a-f0-9]{32})\.json")
+
+
+def operation_match(name):
+    return OPERATION_RECORD.fullmatch(name) or GUIDED_RECORD.fullmatch(name)
+
+
 OPERATION_LABEL = {
     "workflow": "Guided operation", "workflow-step": "Guided step",
     "privilege": "Privileged operation", "vendor": "Hermes installation",
@@ -133,7 +139,7 @@ def publication_unconfirmed(entry):
 def operation_records(state):
     candidates = []
     for path in state.glob("*.json"):
-        if match := OPERATION_RECORD.fullmatch(path.name) or GUIDED_RECORD.fullmatch(path.name):
+        if match := operation_match(path.name):
             try:
                 candidates.append((path.lstat().st_mtime_ns, path, match))
             except OSError:
@@ -171,8 +177,7 @@ def verify_idle_operations(state):
                "restart required", "restored", "review required", "unchanged", "verified"}
     try:
         for path in state.iterdir():
-            if not (OPERATION_RECORD.fullmatch(path.name) or
-                    re.fullmatch(r"workflow-(?:[a-f0-9]{64}|step-[a-f0-9]{32})\.json", path.name)):
+            if not operation_match(path.name):
                 continue
             entry, _ = read_private_record(path, 131072)
             status = entry.get("status")

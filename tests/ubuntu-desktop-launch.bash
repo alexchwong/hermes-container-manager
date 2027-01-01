@@ -37,7 +37,7 @@ printf '%s  %s\n' "$digest" "$tmp/electron.zip" | sha256sum --check
 sudo apt-get update -qq
 sudo apt-get install -y -qq apparmor xvfb xauth xdotool libgtk-3-0t64 libnss3 libasound2t64 libgbm1 xterm
 if [[ $mode != short && $mode != desktop-terminal ]]; then sudo apt-get install -y -qq openbox; fi
-python3 tools/build-deb.py --disposable-test --electron "$tmp/electron.zip" "$tmp/hermes-container-manager.deb"
+python3 tools/build-deb.py --electron "$tmp/electron.zip" "$tmp/hermes-container-manager.deb"
 if [[ ! -e /usr/bin/hermes-container-manager ]]; then
     if ./hermes-config-manager 2>"$tmp/migration"; then exit 1; fi
     grep -q 'matching HCM desktop DEB' "$tmp/migration"

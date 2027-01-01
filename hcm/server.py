@@ -26,7 +26,7 @@ from hcm import backup_envelope, inventory, versions
 from hcm import managed_files, native_input, native_output
 from hcm import maintenance, models, services
 from hcm.cloud_boundary import NFT
-from hcm.discovery import asset, diagnostic_report, discover, pending_operations, publication_unconfirmed, read_private_record, verify_idle_operations, windows_status, wsl_hardening
+from hcm.discovery import asset, diagnostic_report, discover, operation_match, pending_operations, publication_unconfirmed, read_private_record, verify_idle_operations, windows_status, wsl_hardening
 from hcm.privilege import writer_gate, sync_record_directory, COMBINED_BACKUP, DOCKER_REMOVAL_RETIRED, UNATTENDED_TERMINALS, code_for, current_plan, docker_plan, managed_plan, plan_change, prerequisite_plan, read_privilege_review, recovery_details_address, write_record
 from hcm.terminal_attention import TerminalAttention
 from hcm.workspace import Workspace, private_directory
@@ -164,7 +164,7 @@ def lifecycle_command(server, state, code, terminal):
 
 def adopt_managed_tools(server, *, repair=False, maintenance=False):
     """Publish before changing owner launch entries. The native backend owns the session lock."""
-    from hcm.desktop_client import locked_packages, register_managed_entries
+    from hcm.desktop_client import DesktopBusy, locked_packages, register_managed_entries
 
     package = Path(__file__).resolve().parent.parent
     entry = package / "packaging/hcm-managed-tools"
@@ -211,8 +211,15 @@ def adopt_managed_tools(server, *, repair=False, maintenance=False):
     if repair:
         from hcm.managed_tools_cli import verify_installed_service
         verify_installed_service()
-    backend["publish"](package / "managed-tools", home, os.getuid(), lambda: locked_packages(state), activate,
-                       repair=repair)
+    try:
+        backend["publish"](package / "managed-tools", home, os.getuid(), lambda: locked_packages(state), activate,
+                           repair=repair)
+    except DesktopBusy:
+        if repair or maintenance:
+            raise
+        # An open role uses these files. Intact tools need no publication now,
+        # and the next start with both roles closed completes their entries.
+        backend["verified_tree"](backend["active_tree"](home, os.getuid()), os.getuid())
     server.tools_status = "ready"
 
 
@@ -812,6 +819,17 @@ class LocalServer(ThreadingHTTPServer):
         """Only an explicit rescan may settle a stranded private record."""
         state = self.workspace.state
         from hcm.desktop_client import locked_packages
+
+        def stranded():
+            for path in sorted(state.iterdir()):
+                if match := operation_match(path.name):
+                    entry, _ = read_private_record(path, 131072)
+                    if entry.get("status") in ("pending", "uncertain") or publication_unconfirmed(entry):
+                        yield path, match, entry
+
+        # An open Desktop holds its role lock in normal use.
+        if next(stranded(), None) is None:
+            return
         with self.native_admission, locked_packages(state), writer_gate(state, reconcile=True):
             if self.native_export or self.native_stopping:
                 raise ValueError("Inspect the export destination and wait for active work before rescanning.")
@@ -819,14 +837,8 @@ class LocalServer(ThreadingHTTPServer):
             if not re.fullmatch(r"[a-f0-9-]{36}", boot):
                 raise ValueError("Cannot verify system startup. Check Ubuntu and rescan.")
             waiting = []
-            for path in sorted(state.iterdir()):
-                match = re.fullmatch(r"(privilege|workflow)-([a-f0-9]{64})|workflow-step-([a-f0-9]{32})", path.stem)
-                if not match or path.suffix != ".json":
-                    continue
-                entry, _ = read_private_record(path, 131072)
-                if entry.get("status") not in ("pending", "uncertain") and not publication_unconfirmed(entry):
-                    continue
-                code = match[2] or match[3]
+            for path, match, entry in stranded():
+                code = match[2]
                 plan = entry.get("plan")
                 if plan is not None and (not isinstance(plan, dict) or match[1] == "privilege" and code_for(plan) != code):
                     raise ValueError("Operation evidence changed. Review the installation and recovery records.")
@@ -886,9 +898,9 @@ class LocalServer(ThreadingHTTPServer):
                 if installation == "Incomplete":
                     raise ValueError("Inspect incomplete Managed Hermes installation and Recovery before continuing.")
                 if installation == "Installed":
-                    status = workflow_status(self)
-                    if plan and plan.get("reference") and status["reference"] != plan["reference"]:
-                        raise ValueError("Managed evidence changed. Inspect Recovery options before rescanning.")
+                    # Check health only. The operation may have changed its own
+                    # reviewed reference before it was interrupted.
+                    workflow_status(self)
                 if read_private_record(path, 131072)[0] != entry:
                     raise ValueError("Operation evidence changed. Check Activity and rescan.")
                 interrupted = {**entry, "status": "interrupted", "previousStatus": entry["status"],

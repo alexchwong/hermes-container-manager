@@ -26,10 +26,6 @@ on:
 permissions:
   contents: read
 
-env:
-  HCM_SIGNER: ${{ vars.HCM_SIGNER }}
-  HCM_SIGNATURE: ${{ vars.HCM_SIGNATURE }}
-
 jobs:
   internal:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'devel' && github.event.pull_request.head.repo.full_name == github.repository
@@ -137,7 +133,7 @@ jobs:
       - name: Read both Windows installer resources
         shell: pwsh
         run: ./tests/candidate-inventory.ps1
-      - name: Compare all four signed payloads against the candidate head
+      - name: Compare all four payloads against the candidate head
         run: python3 tests/candidate-inventory.py "$RUNNER_TEMP"
       - run: |
           set -euo pipefail

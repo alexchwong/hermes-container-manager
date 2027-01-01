@@ -21,6 +21,9 @@ else:
     assert sys.argv[2] == "after" and (state / "boot").read_text() != boot
 
 
+sys.path.append(str(Path(__file__).parent))
+
+
 def blocked(app):
     for commit in (False, True):
         try:
@@ -28,6 +31,21 @@ def blocked(app):
         except ValueError:
             continue
         raise AssertionError("Unsettled evidence allowed exit")
+
+
+OTHER = ("desktop-" + "7"*64, "service-" + "8"*64)
+
+
+def reviewed_references(app):
+    """Take real references of each available kind from the installed service."""
+    status = server.workflow_status(app)
+    found = {"remove-managed": (status.get("uninstall") or {}).get("reference"),
+             "update": status.get("serviceUpdateReference"), "assign-servers": status.get("serverReview"),
+             "dispatch": next((row.get("dispatchReference") for row in status["environments"]), None)}
+    found = {operation: value for operation, value in found.items() if value}
+    assert {"remove-managed", "update"} <= found.keys()
+    assert status["reference"] not in found.values()
+    return found
 
 
 def refuse_rescan(app, error):
@@ -41,7 +59,6 @@ def refuse_rescan(app, error):
 
 def seed(app):
     # Reuse the same validated, synthetic receipt as the short export tests.
-    sys.path.append(str(Path(__file__).parent))
     from test_privilege import CombinedBackupTest
     receipt = CombinedBackupTest.receipt
     privilege.remember_backup(state, receipt)
@@ -56,7 +73,17 @@ def seed(app):
         if kind == "export":
             entry.update(status="verified", nativeExport="4"*64, portable=dict(receipt, exported=False))
         privilege.write_record(state / f"privilege-{code}.json", entry, durable=True)
-    for name in ("workflow-" + "5"*64, "workflow-step-" + "6"*32):
+    references = reviewed_references(app)
+    for operation, value in references.items():
+        plan = {"kind": "managed", "operation": operation, "nonce": "reference", "reference": value}
+        code = privilege.code_for(plan)
+        claim = state / ("claim-" + code)
+        claim.touch(mode=0o600)
+        claim.write_text(boot)
+        privilege.write_record(state / f"privilege-{code}.json",
+                               {"status": "pending", "plan": plan, "completed": ["reviewed"]}, durable=True)
+    (state / "expected").write_text(str(5 + len(OTHER) + len(references)))
+    for name in ("workflow-" + "5"*64, "workflow-step-" + "6"*32, *OTHER):
         privilege.write_record(state / (name + ".json"), {"status": "pending", "completed": ["reviewed"]}, durable=True)
     # A child that outlives the launching process retains its writer exclusion.
     script = """import fcntl, os, sys
@@ -74,26 +101,28 @@ sys.stdin.read()
         writer.stdin.close()
         assert writer.stdout.read() == ""
     refuse_rescan(app, ValueError)
-    assert len(discovery.pending_operations(state)) == 5
+    assert len(discovery.pending_operations(state)) == int((state / "expected").read_text())
 
 
 def settle(app):
     blocked(app)
     server.workflow_status(app)
-    # A changed protected reference must still refuse after a genuine reboot.
-    plan = {"kind": "managed", "reference": "0"*64}
+    # An export without its exact retained receipt must still refuse after a genuine reboot.
+    from test_privilege import CombinedBackupTest
+    plan = {"kind": "managed", "nonce": "mismatched receipt"}
     code = privilege.code_for(plan)
     claim = state / ("claim-" + code)
     claim.touch(mode=0o600)
     claim.write_text((state / "boot").read_text())
     mismatch = state / f"privilege-{code}.json"
-    privilege.write_record(mismatch, {"status": "pending", "plan": plan}, durable=True)
+    receipt = dict(CombinedBackupTest.receipt, exported=False, digest="0"*64)
+    privilege.write_record(mismatch, {"status": "verified", "plan": plan, "nativeExport": "4"*64, "portable": receipt}, durable=True)
     refuse_rescan(app, ValueError)
-    assert json.loads(mismatch.read_text())["status"] == "pending"
+    assert json.loads(mismatch.read_text())["status"] == "verified"
     mismatch.rename(state / "mismatch-evidence")
     app.reconcile_interruptions()
     rows = list(discovery.operation_records(state))
-    assert len(rows) == 5
+    assert len(rows) == int((state / "expected").read_text())
     for _, _, entry, _ in rows:
         assert entry["status"] == "interrupted" and entry["completed"] == ["reviewed"]
         if "nativeExport" in entry:

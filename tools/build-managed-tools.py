@@ -1,9 +1,6 @@
 """Build the exact independent Linux tools and their release checksum manifest."""
 import argparse
-import base64
-import os
 import subprocess
-import tempfile
 import hashlib
 import json
 from pathlib import Path
@@ -37,42 +34,15 @@ def build(directory, manifest, *, revision=None):
     return inventory
 
 
-def provision(backend, *, disposable=False):
+def provision(backend):
     packaging = backend / "packaging"
-    proof = packaging / "managed-tools-sha256.json"
-    inventory = build(backend / "managed-tools", proof)
-    if disposable:
-        # Never used by the candidate or release workflows.
-        with tempfile.TemporaryDirectory() as tmp:
-            private = Path(tmp) / "key"
-            subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
-                            "-out", str(private)], check=True, stderr=subprocess.DEVNULL)
-            pem = subprocess.check_output(["openssl", "pkey", "-in", str(private), "-pubout"]).decode().replace("\r\n", "\n")
-            signature = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", str(private), str(proof)])
-        key = hashlib.sha256(pem.encode()).hexdigest()
-        keys = {key: pem}
-    else:
-        keys = json.loads((ROOT / "packaging/release-keys.json").read_text())
-        key = os.environ.get("HCM_SIGNER")
-        if not key or key not in keys or hashlib.sha256(keys[key].encode()).hexdigest() != key:
-            raise ValueError("Provision a trusted release pin and the signature for this exact revision.")
-        signature = base64.b64decode(os.environ["HCM_SIGNATURE"], validate=True)
-        with tempfile.TemporaryDirectory() as tmp:
-            public, sig = Path(tmp) / "public", Path(tmp) / "signature"
-            public.write_bytes(keys[key].encode())
-            sig.write_bytes(signature)
-            subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(public),
-                            "-signature", str(sig), str(proof)], check=True)
-    envelope = {"inventory": inventory, "key": key, "signature": base64.b64encode(signature).decode()}
-    proof.write_bytes(json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode())
-    (packaging / "hcm-managed-tools").write_bytes(render_bootstrap(keys, envelope))
+    inventory = build(backend / "managed-tools", packaging / "managed-tools-sha256.json")
+    (packaging / "hcm-managed-tools").write_bytes(render_bootstrap(inventory))
 
 
-def render_bootstrap(keys, envelope):
+def render_bootstrap(inventory):
     source = (ROOT / "packaging/hcm-managed-tools").read_text()
-    source = source.replace("TRUSTED_KEYS = {}", "TRUSTED_KEYS = " + repr(keys))
-    source = source.replace("CANDIDATE = None", "CANDIDATE = " + repr(envelope))
-    return source.encode()
+    return source.replace("CANDIDATE = None", "CANDIDATE = " + repr(inventory)).encode()
 
 
 if __name__ == "__main__":
@@ -87,8 +57,7 @@ if __name__ == "__main__":
     if arguments.check:
         raw = arguments.check.read_bytes()
         verify = runpy.run_path(str(ROOT / "packaging/hcm-managed-tools"))["authenticate"]
-        keys = json.loads((ROOT / "packaging/release-keys.json").read_text())
-        if verify(raw, keys, expected["version"], expected["revision"]) != expected:
-            raise ValueError("The signed inventory differs from the accepted source.")
-        if arguments.bootstrap and arguments.bootstrap.read_bytes() != render_bootstrap(keys, json.loads(raw)):
+        if verify(raw, expected["version"], expected["revision"]) != expected:
+            raise ValueError("The packaged inventory differs from the accepted source.")
+        if arguments.bootstrap and arguments.bootstrap.read_bytes() != render_bootstrap(expected):
             raise ValueError("The accepted verifier differs from the merged release.")

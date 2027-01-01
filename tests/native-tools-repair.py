@@ -170,6 +170,11 @@ def exercise(server, pin, checks):
     assert legacy.read_bytes() == b"legacy owner launcher"
     for name, role in ROLE_ENTRIES.items():
         assert f'hcm-desktop-role" {role}' in (entries / name).read_text()
+    for role in ("cloud", "local"):
+        with desktop_lock(state, role) as acquired:
+            assert acquired
+            server.initial_adoption()
+            assert server.tools_status == "ready"
     module = tools / "hcm/privilege.py"
     assert module.resolve(strict=True).is_relative_to(home) and module.stat().st_nlink == 1
     module.write_bytes(b"damaged")

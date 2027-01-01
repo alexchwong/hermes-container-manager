@@ -5,8 +5,6 @@ from contextlib import contextmanager
 import ctypes
 import fcntl
 import hashlib
-import base64
-import subprocess
 import json
 import os
 from pathlib import Path
@@ -63,44 +61,31 @@ def read_member(root, name, owner):
 
 
 # Injected only by the native builder, separate from the mutable module tree.
-TRUSTED_KEYS = {}
 CANDIDATE = None
 
 
-def authenticate(raw, keys, expected_version, revision=None):
+def authenticate(raw, expected_version, revision=None):
     if len(raw) > MAX_MANIFEST:
         raise ValueError(REPAIR)
-    envelope = json.loads(raw)
-    manifest = envelope["inventory"]
-    key = keys.get(envelope["key"])
-    if (not key or hashlib.sha256(key.encode()).hexdigest() != envelope["key"]
-            or manifest.get("project") != PROJECT or manifest.get("version") != expected_version
+    manifest = json.loads(raw)
+    if (not isinstance(manifest, dict) or manifest.get("project") != PROJECT or manifest.get("version") != expected_version
             or not re.fullmatch("[a-f0-9]{40}", manifest.get("revision", ""))
             or revision is not None and manifest["revision"] != revision
             or manifest.get("service") != manifest["files"].get("hcm/managed_service.py")):
         raise ValueError(REPAIR)
-    payload = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
-    with tempfile.TemporaryDirectory() as tmp:
-        public, signature = Path(tmp) / "public", Path(tmp) / "signature"
-        public.write_bytes(key.encode())
-        signature.write_bytes(base64.b64decode(envelope["signature"], validate=True))
-        check = subprocess.run(["/usr/bin/openssl", "dgst", "-sha256", "-verify", str(public),
-                                "-signature", str(signature)], input=payload, capture_output=True, timeout=5)
-        if check.returncode:
-            raise ValueError(REPAIR)
     return manifest
 
 
 def official_manifest(version):
     if not CANDIDATE:
         raise ValueError(REPAIR)
-    if version == CANDIDATE["inventory"]["version"]:
+    if version == CANDIDATE["version"]:
         raw = json.dumps(CANDIDATE).encode()
     else:
         root = Path(__file__).resolve().parent
         with read_member(root, f"managed-tools-v{version}.json", root.stat().st_uid) as proof:
             raw = proof.read(MAX_MANIFEST + 1)
-    manifest = authenticate(raw, TRUSTED_KEYS, version)
+    manifest = authenticate(raw, version)
     files = manifest.get("files")
     if (manifest.get("version") != version or not isinstance(files, dict) or not 1 <= len(files) <= 256
             or not {"VERSION", "hcm/desktop_client.py", "hcm/managed_service.py", "hcm/managed_tools_cli.py",

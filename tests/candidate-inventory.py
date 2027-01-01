@@ -29,12 +29,12 @@ def check(packages, work):
     with tempfile.TemporaryDirectory(dir=work) as folder:
         source = Path(folder)
         (source / "packaging").mkdir()
-        # Revalidate the public signature against the frozen checkout and pins.
+        # Rebuild the inventory and verifier from the frozen checkout.
         runpy.run_path("tools/build-managed-tools.py")["provision"](source)
         expected = {p.relative_to(source).as_posix(): p.read_bytes() for p in source.rglob("*") if p.is_file()}
         proof = "managed-tools-sha256.json"
         if (packages / proof).read_bytes() != expected["packaging/" + proof]:
-            raise ValueError("Acceptance proof differs from the signed source inventory")
+            raise ValueError("Acceptance inventory differs from the source inventory")
         for arch in ("x64", "arm64"):
             with tarfile.open(work / f"backend-{arch}.tar") as archive:
                 compare(archive, expected)

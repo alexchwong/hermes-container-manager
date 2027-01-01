@@ -34,7 +34,7 @@ Before repairing, upgrading or uninstalling HCM, close both Hermes Desktop roles
 
 If Quit or Switch reports unfinished work, close both Desktop roles and cancel any open review. Inspect **Activity**, your backup destination and any recovery notices, then choose **Check again** in System status. If HCM cannot verify that earlier work stopped, save your work before restarting Ubuntu and checking again. An interrupted result leaves the outcome unknown. Review affected files before a fresh attempt.
 
-The independent launchers verify their files against signed evidence offline. If initial setup was busy, close both roles and retry launch. For damaged files, use **Review tools repair** in System status with the same verified release. A repair preserves the previous directory. If verification still fails, use the matching verified native package or the extracted removal command below.
+The independent launchers verify their files offline against the inventory in the installed package. If initial setup was busy, close both roles and retry launch. For damaged files, use **Review tools repair** in System status with the same verified release. A repair preserves the previous directory. If verification still fails, use the matching verified native package or the extracted removal command below.
 
 ## Use the app
 

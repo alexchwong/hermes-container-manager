@@ -36,6 +36,20 @@ def browser_server(home, state, label):
             else:
                 super().do_GET()
 
+        def do_POST(self):
+            # The shipped route accepts only the pinned desktop session. An
+            # earlier release under test may have no settlement at all.
+            if self.path != "/api/native/rescan" or not self.allowed(api=True):
+                super().do_POST()
+                return
+            self.json_request()
+            try:
+                with self.server.lock:
+                    getattr(self.server, "reconcile_interruptions", lambda: None)()
+                self.reply(200, {"status": "checked"})
+            except (OSError, ValueError) as error:
+                self.reply(409, {"error": str(error)})
+
     return server.LocalServer(home, state, label, request_handler=BrowserHandler)
 
 
@@ -178,7 +192,7 @@ def goto_browser(page, address):
         const discard = async () => {};
         window.hcmDesktop = {
             read:path => request(path),
-            change:(path,body) => path === 'native/rescan' ? {status:200,payload:{}} : request(path,post(body)),
+            change:(path,body) => request(path,post(body)),
             pickAppImage:async () => {
                 const {payload} = await request('desktop/choose',post({}));
                 return payload.source ? {status:'selected',id:payload.source} : {status:'cancelled'};

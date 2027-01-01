@@ -106,8 +106,8 @@ function Close-InstalledManager($Manager) {
     } | Out-Null
 }
 
-function Remove-InstalledPair([string]$Executable, [string]$Label) {
-    $remove = Start-Process -FilePath $Executable -ArgumentList '/uninstall' -PassThru
+function Remove-InstalledPair([string]$Executable, [string]$Label, [string]$Argument = '/uninstall') {
+    $remove = Start-Process -FilePath $Executable -ArgumentList $Argument -PassThru
     Click-SetupButton 'Remove HCM'
     Complete-Setup $remove $Label 0
     $entry = Join-Path ([Environment]::GetFolderPath('Programs')) "$title.lnk"
@@ -116,6 +116,37 @@ function Remove-InstalledPair([string]$Executable, [string]$Label) {
             (Join-Path $state 'package-transaction.json'))) {
         if (Test-Path -LiteralPath $path) { throw "$Label left an HCM application entry or transaction record." }
     }
+}
+
+function Start-InterruptedRemoval([switch]$Moved) {
+    # Model the saved state of a removal that stopped before or after the
+    # program folder moved. Neither retry may report success and leave it.
+    $pair = Get-Content -Raw (Join-Path $state 'installed-pair.json') | ConvertFrom-Json
+    $serial = [guid]::NewGuid().ToString('N')
+    $record = [ordered]@{
+        sid=$pair.sid; operation='remove'; serial=$serial; host=$pair.host; linux=$pair.linux
+        previousHost=$pair.host; previousLinux=$pair.linux; previousMaintenance=$pair.maintenance
+        affected=@($pair.affected); phase='preflight'
+    }
+    [IO.File]::WriteAllText((Join-Path $state 'package-transaction.json'), ($record | ConvertTo-Json -Depth 6),
+        [Text.UTF8Encoding]::new($false))
+    if ($Moved) { Move-Item -LiteralPath $root -Destination (Join-Path (Split-Path $root) ".hcm-previous-$serial") }
+}
+
+function Confirm-MovedRemovalNamesRepair([string]$Executable) {
+    $blocked = Start-Process -FilePath $Executable -ArgumentList '/uninstall' -PassThru
+    $window = Wait-DesktopCondition 'Guidance after the program folder moved' 20 {
+        $blocked.Refresh()
+        if ($blocked.MainWindowHandle -ne 0) { [Windows.Automation.AutomationElement]::FromHandle($blocked.MainWindowHandle) }
+    }
+    $text = @($window.FindAll([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name }) -join ' '
+    if ($text -cnotmatch 'matching Windows installer with /repair') { throw 'The removal entry did not name the repair command.' }
+    $okay = $window.FindFirst([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, 'OK'))
+    if (!$okay) { throw 'The repair guidance could not be dismissed.' }
+    $okay.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Complete-Setup $blocked 'Removal entry without its program folder' 1
 }
 
 function Confirm-SurvivingBackendRefusesReplacement([string]$Registration) {
@@ -247,7 +278,7 @@ if ($Upgrade) {
     [IO.File]::WriteAllText($transaction, ($pending | ConvertTo-Json -Depth 6), $utf8)
     Install-Pair $registration 'Finish the applied legacy pair before the new deployment'
     $next = Get-Content -Raw $pairFile | ConvertFrom-Json
-    if ($next.linux.manifest -ceq $pair.linux.manifest) { throw 'Expected a new signed inventory.' }
+    if ($next.linux.manifest -ceq $pair.linux.manifest) { throw 'Expected a new managed inventory.' }
     $source = (Invoke-FixtureWsl -d $distro --exec wslpath -a (Get-Location).Path | Out-String).Trim()
     Invoke-FixtureWsl -d $distro -u root --cd $source --exec bash tests/wsl-release-upgrade.bash --disposable
     Invoke-FixtureWsl --terminate $distro
@@ -302,7 +333,10 @@ Confirm-SurvivingBackendRefusesReplacement $registration
 Invoke-FixtureWsl --unregister $distro
 $first = $Installer
 $installed = Get-Content -Raw (Join-Path $state 'installed-pair.json') | ConvertFrom-Json
-Remove-InstalledPair (Join-Path $state ("remove-" + $installed.maintenance + ".exe")) 'Windows uninstall after proven registration absence'
+Start-InterruptedRemoval -Moved
+Confirm-MovedRemovalNamesRepair (Join-Path $state ("remove-" + $installed.maintenance + ".exe"))
+Remove-InstalledPair $Installer 'Windows removal finished by repair after proven registration absence' '/repair'
+if (Get-ChildItem -Force -LiteralPath (Split-Path $root) -Filter '.hcm-previous-*') { throw 'Removal left the moved program folder.' }
 $Installer = $Second
 $unknown = Join-Path $state 'hermes-container-manager-setup.exe'
 [IO.File]::WriteAllText($unknown, 'fixture')
@@ -401,6 +435,7 @@ Wait-DesktopCondition 'Restart protected service for settlement' 60 {
 } | Out-Null
 Invoke-FixtureWsl -d $replacement --cd $source --exec $guardPath --private -- /usr/bin/python3 -I -B tests/native-settlement.py $backend after
 $retained = (Invoke-FixtureWsl -d $replacement --cd $source --exec bash tests/wsl-retained-tools.bash --disposable installed | Out-String).Trim()
+Start-InterruptedRemoval
 $bootBefore = (Invoke-FixtureWsl -d $replacement --exec cat /proc/sys/kernel/random/boot_id | Out-String).Trim()
 Remove-InstalledPair (Join-Path $state ("remove-" + (Get-Content -Raw (Join-Path $state 'installed-pair.json') | ConvertFrom-Json).maintenance + ".exe")) 'Windows uninstall with a retained Ubuntu registration'
 if ((RegistrationId $replacement) -cne $replacementId) { throw 'The reviewed Ubuntu registration changed during uninstall.' }

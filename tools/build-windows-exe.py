@@ -32,7 +32,7 @@ def compiler(output, sources, references, resource=None):
     subprocess.run(args, check=True)
 
 
-def stage_windows(runtime, stage, architecture, *, disposable=False):
+def stage_windows(runtime, stage, architecture):
     asset = f'electron-v{RELEASE["version"]}-win32-{architecture}.zip'
     if digest(runtime) != RELEASE["sha256"][asset]:
         raise ValueError("Electron distribution failed the pinned SHA-256 check.")
@@ -49,7 +49,7 @@ def stage_windows(runtime, stage, architecture, *, disposable=False):
                 continue
             archive.extract(item, host)
     linux_builder = runpy.run_path(str(ROOT / "tools/build-deb.py"))
-    linux_builder["stage_backend"](stage / "linux", disposable=disposable)
+    linux_builder["stage_backend"](stage / "linux")
     for name in ("desktop", "hcm"):
         shutil.copytree(stage / "linux" / name, host / name)
     for name in ("VERSION", "hermes-config-manager-windows.ps1", "README.md", "NEWS.md", "LICENSE"):
@@ -110,14 +110,14 @@ def stage_windows(runtime, stage, architecture, *, disposable=False):
     shutil.rmtree(stage / "linux")
 
 
-def build(runtime, output, architecture, *, disposable=False):
+def build(runtime, output, architecture):
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     with tempfile.TemporaryDirectory(prefix="hcm-exe-") as note:
         staging = Path(note)
         stage = staging / "payload"
         stage.mkdir()
-        stage_windows(runtime, stage, architecture, disposable=disposable)
+        stage_windows(runtime, stage, architecture)
         payload = staging / "install.zip"
         with ZipFile(payload, "x", compression=ZIP_DEFLATED, compresslevel=3) as archive:
             for file in sorted(stage.rglob("*")):
@@ -129,9 +129,8 @@ def build(runtime, output, architecture, *, disposable=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--disposable-test", action="store_true")
     parser.add_argument("--architecture", choices=("x64", "arm64"), default="x64")
     parser.add_argument("--electron", type=Path, required=True)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    build(args.electron, args.output, args.architecture, disposable=args.disposable_test)
+    build(args.electron, args.output, args.architecture)

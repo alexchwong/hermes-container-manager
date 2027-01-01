@@ -48,6 +48,8 @@ namespace Hcm.Packaging
                     {
                         if (operation != "remove") return 1;
                         string installed = Path.Combine(local, "Programs", "Hermes Container Manager");
+                        if (!Directory.Exists(installed))
+                            throw new IOException("The HCM program folder has already been moved. Run the matching Windows installer with /repair to finish removal.");
                         CopyRemovalRuntime(installed, runtime, inventory);
                     }
                     else CopyRuntime(Path.Combine(staged, "host"), runtime);

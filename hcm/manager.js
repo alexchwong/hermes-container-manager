@@ -1294,16 +1294,26 @@
     !data.managedUpdatePending &&
     (!recovery || recovery.state === "installed") &&
     !uncertain;
+  let settlementRefusal = "";
   const check = () =>
     button(
       "Check again",
       async () => {
         await refresh();
-        await api("native/rescan", {});
+        // A refused settlement explains itself without hiding the ordinary checks.
+        let refusal = "";
+        const outcome = view.querySelector("#outcome");
+        if (settlementRefusal && outcome.textContent === settlementRefusal) outcome.replaceChildren();
+        settlementRefusal = "";
+        try {
+          await api("native/rescan", {});
+        } catch (error) {
+          refusal = error.message + " ";
+        }
         if (uncertain) {
           const result = await api(uncertain + "/result");
           notice(
-            "Last " +
+            refusal + "Last " +
               uncertain +
               " job: " +
               (result.status || result.stage || "unknown") +
@@ -1312,6 +1322,10 @@
         } else {
           failedGroup = null;
           await sweep();
+          if (refusal) {
+            notice(refusal.trim());
+            settlementRefusal = outcome.textContent;
+          }
         }
       },
       "scan", "", "refresh-status",

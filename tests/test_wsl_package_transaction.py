@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -47,12 +48,18 @@ exec(%r, scope)
                    'sys.stdin.buffer.readline(65537).rstrip(b"\\n"),validate=True),"hcm-wsl-worker","exec"))')
         self.argv = [sys.executable, "-I", "-B", "-c", program, str(self.home), str(self.os_release)]
         self.bootstrap = base64.b64encode(script.encode()) + b"\n"
-        files = {"packaging/managed-tools-sha256.json": b"fixture", "VERSION": b"1.2.3\n", "hcm/desktop_session.py": b"# native fixture\n"}
+        self.worker_source = script
+        self.intended, self.archive = self.package()
+
+    @staticmethod
+    def package(build="first"):
+        files = {"packaging/managed-tools-sha256.json": b"fixture", "VERSION": b"1.2.3\n",
+                 "hcm/desktop_session.py": f"# {build} native fixture\n".encode()}
         for name in ("hcm-package-guard", "hcm-desktop-role", "hcm-managed-tools"):
             files[f"packaging/{name}"] = b"# guarded fixture\n"
         manifest = json.dumps({name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}).encode()
         files["backend-files.json"] = manifest
-        self.intended = {"version": "1.2.3", "manifest": hashlib.sha256(manifest).hexdigest()}
+        intended = {"version": "1.2.3", "manifest": hashlib.sha256(manifest).hexdigest()}
         with io.BytesIO() as buffer:
             with tarfile.open(fileobj=buffer, mode="w") as archive:
                 for name, raw in files.items():
@@ -60,7 +67,7 @@ exec(%r, scope)
                     entry.size = len(raw)
                     entry.mode = 0o644
                     archive.addfile(entry, io.BytesIO(raw))
-            self.archive = buffer.getvalue()
+            return intended, buffer.getvalue()
 
     def transaction(self, operation, serial, *, interrupt=False, previous=None, bad_archive=False, busy=False):
         archive = self.archive if operation != "remove" else b""
@@ -103,6 +110,93 @@ exec(%r, scope)
                 child.stdin.close()
                 self.assertEqual(child.wait(timeout=5), 1 if interrupt or bad_archive or busy else 0,
                                  child.stderr.read().decode("utf-8", errors="replace"))
+
+    def windows_package(self, build):
+        """Stage one installer payload around the shipped controller."""
+        stage = self.home / build
+        for name in ("controller", "desktop", "host"):
+            (stage / name).mkdir(parents=True)
+        for name in ("windows-installer.cjs", "windows-install-selection.cjs"):
+            shutil.copy(ROOT / "packaging" / name, stage / "controller")
+        shutil.copy(ROOT / "desktop/wsl-registration.cjs", stage / "desktop")
+        host = {"VERSION": b"1.2.3\n", "app.bin": build.encode()}
+        for name, raw in host.items():
+            (stage / "host" / name).write_bytes(raw)
+        manifest = json.dumps({name: hashlib.sha256(raw).hexdigest() for name, raw in host.items()}).encode()
+        (stage / "host/host-files.json").write_bytes(manifest)
+        intended, archive = self.package(build)
+        (stage / "backend.tar").write_bytes(archive)
+        (stage / "wsl-worker.py").write_text(self.worker_source)
+        (stage / "uninstall.exe").write_bytes(b"removal entry " + build.encode())
+        (stage / "pair.json").write_text(json.dumps({"host": hashlib.sha256(manifest).hexdigest(), "linux": intended,
+                                                     "archive": hashlib.sha256(archive).hexdigest()}))
+        return stage
+
+    def test_retried_windows_removal_moves_the_program_folder(self):
+        """Run the shipped controller and worker. Simulate the Windows host and registry."""
+        sid, registration = "S-1-5-21-1", "11111111-1111-4111-8111-111111111111"
+        system = self.home / "windows/System32"
+        shell = system / "WindowsPowerShell/v1.0/powershell.exe"
+        shell.parent.mkdir(parents=True)
+        listing = json.dumps({"schema": 1, "sid": sid, "registrations": [{"id": registration, "name": "Ubuntu", "version": 2}]})
+        shell.write_text(f"#!{sys.executable}\nimport base64, sys\n"
+                         f"if 'Lxss' in base64.b64decode(sys.argv[-1]).decode('utf-16le'): print({listing!r})\n")
+        # Lose the worker's answer at one phase, as an interruption would.
+        (system / "wsl.exe").write_text(f"#!{sys.executable}\n" + """import json, os, subprocess, sys
+child = subprocess.Popen([sys.executable, *sys.argv[5:], %r, %r], stdout=subprocess.PIPE)
+for line in child.stdout:
+    if json.loads(line)["status"] == os.environ.get("HCM_LOSE"):
+        child.kill()
+        sys.exit(9)
+    sys.stdout.buffer.write(line)
+    sys.stdout.flush()
+""" % (str(self.home), str(self.os_release)))
+        preload = self.home / "preload.cjs"
+        preload.write_text("""const Module = require('node:module'), load = Module._load;
+Object.defineProperty(process, 'platform', {value: 'win32'});
+Module._load = function (name, ...rest) {
+    if (name === 'original-fs') return require('node:fs');
+    if (name === 'electron') return {app: {whenReady: () => Promise.resolve(), exit: code => process.exit(code)},
+        dialog: {showMessageBox: async () => ({response: 0}), showErrorBox: (_, text) => console.error(text)}};
+    return load.call(this, name, ...rest);
+};""")
+        for file in (shell, system / "wsl.exe"):
+            file.chmod(0o755)
+        packages = {build: self.windows_package(build) for build in ("first", "second")}
+        runs = iter(range(100))
+
+        def run(build, operation, expected, lose=""):
+            # Every real start extracts a fresh payload.
+            stage = shutil.copytree(packages[build], self.home / f"run-{next(runs)}")
+            env = dict(os.environ, LOCALAPPDATA=str(local), SystemRoot=str(system.parent), HCM_INSTALLER_WINDOWS_SID=sid,
+                       HCM_INSTALLER_PACKAGE_STATE=str(state), HCM_INSTALLER_OPERATION=operation, HCM_LOSE=lose)
+            result = subprocess.run(["node", "-r", str(preload), str(stage / "controller/windows-installer.cjs")],
+                                    env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, expected, (build, operation, lose, result.stderr))
+
+        for lose, moved in (("armed", False), ("applied", False), ("finalized", True)):
+            for retry in ("remove", "repair"):
+                with self.subTest(lose=lose, retry=retry):
+                    local = self.home / f"local-{lose}-{retry}"
+                    state = local / "hermes-container-manager/package-state"
+                    state.mkdir(parents=True)
+                    programs = local / "Programs/Hermes Container Manager"
+                    run("first", "install", 0)
+                    run("first", "remove", 1, lose)
+                    self.assertEqual(programs.exists(), not moved)
+                    self.assertTrue((state / "package-transaction.json").exists())
+                    run("first", retry, 0)
+                    self.assertFalse(programs.exists() or self.backend.exists())
+                    self.assertFalse(list(programs.parent.glob(".hcm-previous-*")))
+                    self.assertFalse((state / "package-transaction.json").exists())
+                    self.assertFalse((state / "installed-pair.json").exists())
+                    run("second", "install", 0)
+                    self.assertEqual((programs / "app.bin").read_bytes(), b"second")
+                    # An interrupted install still recognises its applied files.
+                    run("first", "install", 1, "finalized")
+                    run("first", "install", 0)
+                    self.assertEqual((programs / "app.bin").read_bytes(), b"first")
+                    run("first", "remove", 0)
 
     def probe(self, command, *phases):
         messages = b"".join(json.dumps(value).encode() + b"\n" for value in (command, *phases))

@@ -181,6 +181,89 @@ class LocalSessionTest(unittest.TestCase):
             self.assertEqual(saved["portable"], item)
             app.prepare_native_quit(commit=False)
 
+    def test_rescan_settles_every_kind_of_reference_and_record(self):
+        from hcm import managed_service
+        from hcm.managed_guard import reference
+
+        app = self.server
+        app.native_connections = 1
+        state = app.workspace.state
+        boundary = {"installation": "1"*32, "roles": {"local": "2"*64, "cloud": "3"*64}}
+        kinds = {"dispatch": reference([boundary, "local", ["default"], "runs"]),
+                 "portable-create": reference(["uninstall", boundary, "worker"]),
+                 "assign-servers": managed_service.assignment_reference(boundary, None, os.getuid(), [], None),
+                 "update": managed_service.service_update_reference(boundary, "runs"),
+                 "recheck": reference(boundary), "inspect-storage": None}
+        self.assertEqual(len(set(kinds.values())), len(kinds))
+        records = []
+
+        def review(operation, ref, claimed):
+            plan = {"kind": "managed", "operation": operation, "nonce": str(claimed), **({"reference": ref} if ref else {})}
+            code = priv.code_for(plan)
+            records.append(state / f"privilege-{code}.json")
+            priv.write_record(records[-1], {"status": "pending", "plan": plan})
+            if claimed:
+                claim = state / ("claim-" + code)
+                claim.touch(mode=0o600)
+                claim.write_text("12345678-1234-4234-8234-123456789abc")
+
+        other = [state / (name + ".json") for name in
+                 ("desktop-"+"a"*64, "service-"+"b"*64, "vendor-"+"c"*64, "agent-operation-"+"d"*64,
+                  "model-operation-"+"e"*64, "workflow-"+"f"*64, "workflow-step-"+"1"*32)]
+        saved = lambda paths: {json.loads(path.read_text())["status"] for path in paths}
+
+        def blocked():
+            for commit in (False, True):
+                with self.assertRaises(ValueError):
+                    app.prepare_native_quit(commit=commit)
+
+        healthy = patch("hcm.server.workflow_status", return_value={"reference": reference(boundary)})
+        review("uninstall-update", "4"*64, True)
+        with patch("hcm.server.inventory.managed_installation", return_value="Incomplete"), self.assertRaises(ValueError):
+            app.reconcile_interruptions()
+        with patch("hcm.server.inventory.managed_installation", return_value="Installed"):
+            with patch("hcm.server.workflow_status", side_effect=ValueError("unhealthy")), self.assertRaises(ValueError):
+                app.reconcile_interruptions()
+            with healthy, priv.writer_gate(state), self.assertRaises(BlockingIOError):
+                app.reconcile_interruptions()
+            self.assertEqual(saved(records), {"pending"})
+            blocked()
+            for operation, ref in kinds.items():
+                for claimed in (False, True):
+                    review(operation, ref, claimed)
+            for path in other:
+                priv.write_record(path, {"status": "pending", "message": "Running."})
+            with healthy, self.assertRaisesRegex(ValueError, "reboot"):
+                app.reconcile_interruptions()
+            # Reviews are settled by their claims. Other records need a restart.
+            self.assertEqual(saved(records), {"interrupted"})
+            self.assertEqual(saved(other), {"pending"})
+            blocked()
+            with healthy, patch.object(Path, "read_text", return_value="a"*36):
+                app.reconcile_interruptions()
+        self.assertEqual(saved(records + other), {"interrupted"})
+        app.prepare_native_quit(commit=False)
+        app.prepare_native_quit()
+
+    def test_rescan_needs_desktop_locks_only_for_a_stranded_record(self):
+        from hcm.desktop_client import DesktopBusy, desktop_lock
+
+        app = self.server
+        state = app.workspace.state
+        priv.write_record(state / ("desktop-"+"a"*64+".json"), {"status": "verified"})
+        plan = {"kind": "docker", "nonce": "stranded"}
+        path = state / f"privilege-{priv.code_for(plan)}.json"
+        for role in ("local", "cloud"):
+            with desktop_lock(state, role):
+                app.reconcile_interruptions()
+        priv.write_record(path, {"status": "pending", "plan": plan})
+        for role in ("local", "cloud"):
+            with desktop_lock(state, role), self.assertRaisesRegex(DesktopBusy, role.title()):
+                app.reconcile_interruptions()
+            self.assertEqual(json.loads(path.read_text())["status"], "pending")
+        app.reconcile_interruptions()
+        self.assertEqual(json.loads(path.read_text())["status"], "interrupted")
+
     def test_rescan_excludes_writers_and_seals_delayed_review(self):
         app = self.server
         app.native_connections = 1

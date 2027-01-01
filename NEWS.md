@@ -4,7 +4,10 @@
 
 - Cancel a review before quitting or switching Ubuntu distributions. Check Activity for interrupted operations.
 - Add another Ubuntu distribution from the Windows installer and use Installed apps for removal. Switching now keeps the current session open if the destination is busy.
-- Managed launchers check signed files offline. System status offers repair for damaged tools.
+- Managed launchers check their files offline. System status offers repair for damaged tools.
+- **Check again** settles interrupted managed, Desktop and service work after a restart. It also works while Desktop is open.
+- Retrying an interrupted Windows removal now removes the program folder and allows a fresh installation.
+- Opening HCM while Hermes Desktop is running no longer reports intact tools as unavailable.
 
 - HCM opens from a native Ubuntu DEB or a Windows EXE paired with Ubuntu WSL2. Closing the manager hides the session. Use Quit before package maintenance.
 - The File System and backup actions use native file selection and save dialogs. Xterm handles Ubuntu administrator approval separately.

@@ -94,7 +94,7 @@ class Screen:
             self.calls.append((path, body))
         if path == "managed/plan" and body["operation"] in {"portable-export", "portable-create-export"}:
             assert body["outputReference"] == "f"*48
-        if body is not None and path != "review/cancel":
+        if body is not None and path not in ("review/cancel", "native/rescan"):
             self.calls.append((path, body))
         value = self.values.get(path, {})
         if path == "versions/check":
@@ -319,6 +319,37 @@ def workflow_refusals(t):
     t.app.workflow = {"status": "idle"}
 
 
+def check_again(t):
+    """An open Desktop or refused settlement leaves the ordinary checks running."""
+    from hcm.desktop_client import desktop_lock
+
+    state = t.app.workspace.state
+    t.values["native/rescan"] = lambda route, body: route.continue_()
+    plan = {"kind": "docker", "nonce": "stranded"}
+    record = state / f"privilege-{privilege.code_for(plan)}.json"
+    t.open()
+    for role in ("local", "cloud"):
+        for stranded in (False, True):
+            if stranded:
+                privilege.write_record(record, {"status": "pending", "plan": plan})
+            t.feeds["hcm"] = {"status": f"Checked {role} {stranded}", "latest": None}
+            before = len(t.calls)
+            with desktop_lock(state, role):
+                t.click("Check again")
+                t.see(f"Checked {role} {stranded}")
+            assert t.calls[before:] == [("versions/check", {"app": app}) for app in ("hcm", "desktop-linux")]
+            outcome = t.page.locator("#outcome")
+            if stranded:
+                expect(outcome).to_contain_text(f"Close managed Desktop for the {role.title()} role")
+                record.unlink()
+            else:
+                expect(outcome).not_to_contain_text("Close managed Desktop")
+    privilege.write_record(record, {"status": "pending", "plan": plan})
+    t.click("Check again")
+    expect(t.page.locator("#outcome")).not_to_contain_text("Close managed Desktop")
+    assert json.loads(record.read_text())["status"] == "interrupted"
+
+
 def A2(t):
     t.values["workflow/result"] = successor()
     t.open()
@@ -455,7 +486,7 @@ def desktop_cleanup(t):
 
 def main():
     groups = {
-        "foundation": ["A1", "A2", "deadlines", "loss", "workflow_refusals", "privileged_progress"],
+        "foundation": ["A1", "A2", "deadlines", "loss", "workflow_refusals", "check_again", "privileged_progress"],
         "managed": ["partial_setup", "installed_failure", "A3", "first_install", "setup_guards", "setup_successor", "agent_version_actions", "A4", "A5", "phase3a", "A6", "recovery_control_names", "interrupted_switches", "offline_recovery", "A7", "permissions", "desktop", "desktop_refresh", "handoff", "private_servers", "offline_withdrawal", "assignment_results", "ollama_assignment_gates", "phase3b", "phase3c", "phase3d", "profile_maintenance", "windows_helper"],
         "files": ["A8"],
         "storage": ["keep_choices", "A9", "A10", "A11", "restore_reuse", "restore_into_empty", "backup_actions", "slow_delete_plan", "backup_key_reminder", "desktop_cleanup"],

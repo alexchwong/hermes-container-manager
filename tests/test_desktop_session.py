@@ -196,6 +196,22 @@ class DesktopSessionTest(unittest.TestCase):
         self.assertEqual(self.post("native/quit-check", {})[0], 200)
         self.assertEqual(self.post("native/quit", {})[0], 200)
 
+    def test_check_again_works_while_a_desktop_is_open(self):
+        from hcm import privilege
+        plan = {"kind": "docker", "nonce": "stranded"}
+        record = self.state / f"privilege-{privilege.code_for(plan)}.json"
+        for role in ("local", "cloud"):
+            lock = self.state / f"desktop-{role}.lock"
+            lock.touch(mode=0o600, exist_ok=True)
+            with lock.open("rb") as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX)
+                self.assertEqual(self.post("native/rescan", {}), (200, {"status": "checked"}))
+                privilege.write_record(record, {"status": "pending", "plan": plan}, durable=True)
+                status, refusal = self.post("native/rescan", {})
+                self.assertEqual(status, 409)
+                self.assertIn(role.title(), refusal["error"])
+            record.unlink()
+
     def test_quit_refuses_an_independent_role_then_stops_after_release(self):
         request = (f"POST /api/native/quit HTTP/1.0\r\nHost: {self.authority}\r\n"
                    f"Origin: hcm://desktop\r\nX-HCM-Token: {self.ready['token']}\r\n"
