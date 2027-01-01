@@ -3,7 +3,7 @@
 const { spawn } = require('node:child_process');
 const { readSessionReadiness } = require('./session-readiness.cjs');
 
-async function startBackend(command, args, { distribution, direct, cwd, env, invalidate }) {
+async function startBackend(command, args, { distribution, direct, version, cwd, env, invalidate }) {
     const child = spawn(command, args, {
         cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
     });
@@ -37,7 +37,7 @@ async function startBackend(command, args, { distribution, direct, cwd, env, inv
         const ready = await Promise.race([
             startupError,
             readSessionReadiness(child.stdout, {
-                distribution, pid: direct ? child.pid : undefined, invalidate: loseSession,
+                distribution, pid: direct ? child.pid : undefined, version, invalidate: loseSession,
             }),
         ]);
         if (lost) {

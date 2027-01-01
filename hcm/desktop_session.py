@@ -64,6 +64,7 @@ def serve_desktop(home, state, label):
             print(json.dumps({
                 "schema": 1, "pid": os.getpid(), "port": server.server_port,
                 "certificateSha256": pin, "token": server.token,
+                "version": server.app_version,
                 "distribution": os.environ.get("WSL_DISTRO_NAME") if label == "WSL2 Ubuntu" else None,
             }, separators=(",", ":")), flush=True)
             stop_with_window(server)

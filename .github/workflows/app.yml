@@ -46,6 +46,10 @@ jobs:
         if: ${{ !cancelled() }}
       - run: node tests/wsl-registration.cjs
         if: ${{ !cancelled() }}
+      - name: Sandboxed Ubuntu desktop launcher
+        if: github.event_name == 'push' && !cancelled()
+        timeout-minutes: 6
+        run: bash tests/ubuntu-desktop-launch.sh
       - name: Shell syntax
         if: ${{ !cancelled() }}
         run: |

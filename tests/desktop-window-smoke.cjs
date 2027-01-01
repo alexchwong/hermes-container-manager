@@ -25,6 +25,7 @@ async function smoke() {
         'serve_desktop(Path(argv[1]), Path(argv[2]), "Native Ubuntu")',
         home, state], {
         cwd: root, distribution: null, direct: true, invalidate: () => {},
+        version: fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim(),
         env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, 'config'),
             XDG_DATA_HOME: path.join(home, 'data'), XDG_STATE_HOME: state },
     });

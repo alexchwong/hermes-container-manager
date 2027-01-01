@@ -6,7 +6,7 @@ const test = require('node:test');
 const { readSessionReadiness } = require('../desktop/session-readiness.cjs');
 
 const frame = {
-    schema: 1, pid: 123, port: 4321, distribution: null,
+    schema: 1, pid: 123, port: 4321, distribution: null, version: '0.1.0-dev',
     certificateSha256: '0'.repeat(64), token: 'A'.repeat(43),
 };
 
@@ -28,12 +28,14 @@ test('rejects a wrong child, wrong distro, oversized frame and trailing data', a
     const malformed = [
         JSON.stringify({ ...frame, pid: 999 }) + '\n',
         JSON.stringify({ ...frame, distribution: 'Wrong-Ubuntu' }) + '\n',
+        JSON.stringify({ ...frame, version: '0.2.0' }) + '\n',
         'A'.repeat(1025),
         JSON.stringify(frame) + '\n{}\n',
     ];
     for (const value of malformed) {
         const stream = new PassThrough();
-        const ready = readSessionReadiness(stream, { distribution: null, pid: 123, invalidate: assert.fail });
+        const ready = readSessionReadiness(stream, { distribution: null, pid: 123,
+            version: frame.version, invalidate: assert.fail });
         stream.end(value);
         await assert.rejects(ready, /invalid startup message/);
     }

@@ -38,7 +38,7 @@ async function privateJson(filename) {
         return JSON.parse((await fs.readFile(filename, 'utf8')).replace(/^\uFEFF/, ''));
     } catch (error) {
         if (error.code === 'ENOENT') return null;
-        throw error;
+        throw new Error('A saved HCM selection could not be read. Review the Windows profile and reopen HCM.');
     }
 }
 
@@ -157,6 +157,7 @@ function startup() {
         backend = await startBackend(command, args, {
             distribution: selection ? selection.chosen.name : null,
             direct: false,
+            version: (await fs.readFile(path.join(__dirname, '..', 'VERSION'), 'utf8')).trim(),
             invalidate: () => {},
         });
         window = await createDesktopWindow(path.join(__dirname, '..', 'hcm'), backend.current);
