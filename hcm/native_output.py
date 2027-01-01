@@ -1,5 +1,6 @@
 """Publish owner-selected output without replacing an existing file."""
 from contextlib import contextmanager
+from dataclasses import dataclass
 from hashlib import file_digest, sha256
 import json
 import os
@@ -8,6 +9,8 @@ import re
 import secrets
 import stat
 import sys
+import tempfile
+import threading
 
 from hcm.confinement import private_pipe
 from hcm.publication import atomic_rename, safe_name
@@ -15,6 +18,31 @@ from hcm.publication import atomic_rename, safe_name
 
 class PublicationUncertain(OSError):
     """The requested name may exist, but the filesystem did not confirm publication."""
+
+
+@dataclass
+class PortableExport:
+    reference: str
+    record: Path
+    file: object
+    ready: threading.Event
+    claimed: bool = False
+    delivered: bool = False
+    abandoned: bool = False
+
+    @classmethod
+    def stage(cls, reference, record, state, size):
+        with open_parent(state / ".native-export") as (directory, info):
+            if stat.S_IMODE(info.st_mode) != 0o700:
+                raise ValueError("The export needs a private HCM state directory.")
+            space = os.fstatvfs(directory)
+            if space.f_bavail * space.f_frsize < size + 64 * 1024**2:
+                raise ValueError("Free space for private ZIP staging before exporting.")
+            stream = tempfile.TemporaryFile(dir=f"/proc/self/fd/{directory}")
+        return cls(reference, record, stream, threading.Event())
+
+    def close(self):
+        self.file.close()
 
 
 class CommittedInput:

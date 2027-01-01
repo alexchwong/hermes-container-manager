@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -175,7 +176,8 @@ def current_plan(state, plan, selected_source=None):
                             model_vendor=plan.get("modelVendor"), mode=plan.get("removalMode"), choice=plan.get("choice"),
                             assignments=plan.get("assignments"), review_until=plan.get("reviewUntil"),
                             setup=plan.get("setup"), agent=plan.get("agent"), source=plan.get("source"),
-                            destination_reference=plan.get("destinationReference"), selected_source=selected_source)
+                            destination_reference=plan.get("destinationReference"), selected_source=selected_source,
+                            output_reference=plan.get("outputReference"))
         return current
     if plan.get("kind") == "docker":
         return {**docker_plan(), "nonce": plan.get("nonce")}
@@ -392,12 +394,15 @@ def open_external_backup(source):
 def managed_plan(state, nonce, operation="install", reference=None, environment=None, profiles=None,
                  profile=None, keys=None, backup=None, *, model=None, generation=None, model_vendor=None, mode=None, choice=None,
                  assignments=None, review_until=None, setup=None, agent=None, source=None, destination_reference=None,
-                 selected_source=None):
+                 selected_source=None, output_reference=None):
     if source is not None and (operation not in {"portable-inspect", "portable-restore"} or backup is not None
                                or not isinstance(source, str) or not 0 < len(source) <= 4096):
         raise ValueError("Choose a single external ZIP backup.")
     if selected_source is not None and (not isinstance(source, str) or not re.fullmatch(r"[a-f0-9]{64}", source)):
         raise ValueError("Choose a portable ZIP in the native desktop picker.")
+    if output_reference is not None and (operation not in {"portable-export", COMBINED_BACKUP} or
+                                         not isinstance(output_reference, str) or not re.fullmatch(r"[a-f0-9]{64}", output_reference)):
+        raise ValueError("Choose the private output destination in HCM.")
     if destination_reference is not None and (operation != "portable-restore" or reference is not None
             or not isinstance(destination_reference, str) or not re.fullmatch(r"(?:backups-only:)?[a-f0-9]{64}", destination_reference)):
         raise ValueError("Review the destination again before restoring.")
@@ -470,7 +475,11 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
         if any(x is not None for x in (environment, profiles, profile, keys, backup, model, model_vendor, mode, choice,
                                        assignments, setup)):
             raise ValueError("Review the current installation. Choose the destination privately in the terminal.")
-        return backup_creation_plan(state, nonce, operation, reference, review_until)
+        plan = backup_creation_plan(state, nonce, operation, reference, review_until)
+        if output_reference:
+            plan.update(outputReference=output_reference,
+                        warnings=["An encrypted copy goes to the new destination selected in HCM."])
+        return plan
 
     if operation in {"assign-servers", "windows-startup", "system-startup"}:
         if any(x is not None for x in (environment, profiles, profile, keys, backup, model, generation, model_vendor, mode, choice)):
@@ -580,8 +589,18 @@ def managed_plan(state, nonce, operation="install", reference=None, environment=
             raise ValueError("Choose an exact verified portable ZIP from Check storage before exporting.")
         entry = Path(__file__).resolve().with_name("managed_service.py")
         args = ["/usr/bin/python3", "-I", str(entry), operation, "--backup", backup, "--reference", reference]
-        return {**with_sudo([args], "Copy the reviewed ZIP to a new owner file selected privately in the terminal."),
+        effect = ("Copy the reviewed ZIP to the new owner file selected in HCM." if output_reference else
+                  "Copy the reviewed ZIP to a new owner file selected privately in the terminal.")
+        output = {}
+        if output_reference:
+            receipt = backup_envelope.summary_record(state, backup)
+            size = receipt.get("size")
+            if type(size) is not int or not 0 < size < 2**63 or receipt["digest"] != reference:
+                raise ValueError("Refresh Check storage before exporting the reviewed backup.")
+            output = {"outputReference": output_reference, "outputSize": str(size)}
+        return {**with_sudo([args], effect),
                 "kind": "managed", "operation": operation, "backup": backup, "reference": reference,
+                **output,
                 "nonce": nonce, "target": "Portable backup", "settings": ["Verify the portable backup with the recorded Agent."],
                 "warnings": ["Encrypted backup. Keep the backup key file separate from your backups."]}
 
@@ -962,7 +981,7 @@ def backup_receipt(line):
 def remember_backup(state, receipt):
     directory = state / "backup-summaries"
     private_directory(directory)
-    write_record(directory / (receipt["id"] + ".json"), {"digest": receipt["digest"], "summary": receipt["summary"]})
+    write_record(directory / (receipt["id"] + ".json"), {key: receipt[key] for key in ("digest", "summary", "size") if key in receipt})
 
 
 def read_backup_bytes(child, size, deadline):
@@ -1002,7 +1021,7 @@ def run_saved_backup(command, state, outcome):
                 child.kill()
 
 
-def receive_combined_backup(command, output, outcome, state=None):
+def receive_combined_backup(command, output, outcome, state=None, capacity_check=None):
     # The child writes two bounded headers followed by exactly the approved bytes.
     with subprocess.Popen(command, env=ENV, stdout=subprocess.PIPE, bufsize=0) as child:
         deadline = time.monotonic() + 7200
@@ -1016,6 +1035,8 @@ def receive_combined_backup(command, output, outcome, state=None):
             outcome["receipt"] = receipt
             if state is not None:
                 remember_backup(state, receipt)
+            if capacity_check:
+                capacity_check(receipt["size"])
             if read_backup_line(child, 65, deadline) != (receipt["digest"] + "\n").encode():
                 raise ValueError("The backup digest did not match the protected receipt.")
             remaining = receipt["size"]
@@ -1035,6 +1056,48 @@ def receive_combined_backup(command, output, outcome, state=None):
         finally:
             if child.poll() is None:
                 child.kill()
+
+
+def stage_native_backup(command, output, plan, outcome, state):
+    def space_required(length):
+        volume = os.fstatvfs(output.fileno())
+        if volume.f_bavail * volume.f_frsize < length + 64 * 1024**2:
+            raise ValueError("Free space for the private ZIP transfer, then export the managed backup again.")
+
+    if plan["operation"] == COMBINED_BACKUP:
+        space_required(0)
+        backup_envelope.require_gpg()
+        backup_envelope.ensure_key(Path(pwd.getpwuid(os.getuid()).pw_dir))
+        outcome["started"] = True
+        receive_combined_backup(command, output, outcome, state, capacity_check=space_required)
+        os.fsync(output.fileno())
+        return subprocess.CompletedProcess(command, 0)
+    size = native_input.input_length(plan["outputSize"], "portable-zip")
+    space_required(size)
+    digest = plan["reference"]
+    with subprocess.Popen(command, env=ENV, stdout=subprocess.PIPE, bufsize=0) as child:
+        deadline = time.monotonic() + 7200
+        remaining = size
+        checksum = hashlib.sha256()
+        try:
+            if read_backup_line(child, 65, deadline) != digest.encode("ascii") + b"\n":
+                raise ValueError("The protected backup no longer matches the reviewed export.")
+            while remaining:
+                block = read_backup_bytes(child, min(remaining, 1024 * 1024), deadline)
+                if not block:
+                    raise ValueError("The private export ended before its reviewed length.")
+                checksum.update(block)
+                output.write(block)
+                remaining -= len(block)
+            if (read_backup_bytes(child, 1, deadline) or child.wait(timeout=60) or
+                    not hmac.compare_digest(checksum.hexdigest(), digest)):
+                raise ValueError("The private export did not match the complete reviewed backup.")
+            output.flush()
+            os.fsync(output.fileno())
+        finally:
+            if child.poll() is None:
+                child.kill()
+    return subprocess.CompletedProcess(command, 0, json.dumps({"size": size, "digest": digest}), "")
 
 
 def create_export_portable(command, destination, outcome, state=None):
@@ -1231,6 +1294,7 @@ def run(state, code):
     try:
         selected_source, selected_key, key_proof = (transfers.enter_context(native_input.terminal_input(code))
                                                     if reviewed.get("nativeSource") else (None, None, None))
+        native_output = transfers.enter_context(native_input.terminal_output(code)) if reviewed.get("outputReference") else None
         plan = current_plan(state, reviewed, selected_source) if selected_source else current_plan(state, reviewed)
         if plan != reviewed:
             raise ValueError(plan_change(reviewed, plan))
@@ -1332,6 +1396,8 @@ def run(state, code):
                         source = opened.enter_context(open_external_backup(path))
                     process = subprocess.run([SUDO, "-n", "--", *action], env=ENV, stdin=source,
                                              stderr=subprocess.PIPE, text=True, timeout=7200)
+            elif native_output is not None and operation in {"portable-export", COMBINED_BACKUP}:
+                process = stage_native_backup([SUDO, "-n", "--", *action], native_output, plan, combined_outcome, state)
             elif operation == "portable-export":
                 path = Path(input("New private ZIP destination (absolute path): "))
                 process = export_portable([SUDO, "-n", "--", *action], path)
@@ -1437,13 +1503,16 @@ def run(state, code):
             if operation in {"portable-restore", "portable-recover"}:
                 message = "Portable operation finished. Check recovery and sign in again after restore."
             if operation == "portable-export":
-                result["portable"] = {"id": plan["backup"], "exported": True, **json.loads(process.stdout)}
+                result["portable"] = {"id": plan["backup"], "exported": native_output is None, **json.loads(process.stdout)}
             if operation == COMBINED_BACKUP:
-                result["portable"] = {**combined_outcome["receipt"], "exported": True}
+                result["portable"] = {**combined_outcome["receipt"], "exported": native_output is None}
                 message = "Protected backup saved and the private ZIP copy verified."
             if operation in {"portable-create", "portable-export"}:
                 message = ("Portable ZIP verified. Inspect storage to review it." if operation == "portable-create"
                            else "The private ZIP copy was verified. The managed original remains available.")
+            if native_output is not None:
+                result["nativeExport"] = plan["outputReference"]
+                message = "The protected ZIP is ready to save to the selected destination."
             if operation == "inspect-cloud":
                 result["providers"] = json.loads(process.stdout)
                 message = ("Saved credentials do not prove live acceptance. Use Hermes Desktop in an approved "

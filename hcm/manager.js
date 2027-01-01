@@ -341,6 +341,7 @@
       "reference",
       "backup",
       "source",
+      "outputReference",
       "destinationReference",
       "removalMode",
       "choice",
@@ -376,6 +377,7 @@
   function closeReview() {
     clearTimeout(review.timer);
     if (review.selectedInput) void nativeSession?.discardPathInput(review.selectedInput);
+    if (review.selectedOutput) void nativeSession?.discardBackupOutput(review.selectedOutput);
     review.dialog.close();
     review.dialog.remove();
     if (review.focusKey)
@@ -647,7 +649,8 @@
   const combinedBackup = "portable-create-export";
   const inspectStatus = "Review recovery";
   const combinedLabel = "Create and export backup";
-  const combinedCopy = "An encrypted copy goes to a new file you choose in the terminal.";
+  const combinedCopy = nativeSession ? "An encrypted copy goes to the new destination selected in HCM." :
+    "An encrypted copy goes to a new file you choose in the terminal.";
   const protectedOriginal = "Back up both homes, Library and Safe. The protected backup stays.";
   const stopCopy = "Stop managed sessions and the Library copier. Both gateways stay stopped.";
   const zipPlanWarning = "Encrypted backup. Review replacements and sign-in requirements.";
@@ -768,13 +771,24 @@
       body.choice === "keep" ? "Keep the restored files as shown and finish cleanup." : "Recover the reviewed interrupted restore.",
       ["Resume with the Agent recorded for this restore."], [zipPlanWarning]);
     if (op === "portable-export") return fields(
-      "Copy the reviewed ZIP to a new owner file selected privately in the terminal.",
+      nativeSession ? "Copy the reviewed ZIP to the new owner file selected in HCM." :
+        "Copy the reviewed ZIP to a new owner file selected privately in the terminal.",
       ["Verify the portable backup with the recorded Agent."],
       ["Encrypted backup. Keep the backup key file separate from your backups."]);
     return false;
   }
   async function request(spec) {
     const { family, body, current, guard } = spec;
+    if (nativeSession && ["portable-export", combinedBackup].includes(body.operation) && !spec.selectedOutput) {
+      const selected = await nativeSession.pickBackupOutput(body.operation);
+      if (selected.status === "cancelled") return;
+      if (selected.status !== "selected") throw Error(selected.message || "Choose a new destination for the encrypted ZIP.");
+      try {
+        return await request({ ...spec, selectedOutput: selected.id, body: { ...body, outputReference: selected.id } });
+      } finally {
+        if (review?.selectedOutput !== selected.id) await nativeSession.discardBackupOutput(selected.id);
+      }
+    }
     if (spec.chooseDesktop) {
       if (nativeSession) {
         choosingDesktopFile = true;
@@ -5056,7 +5070,8 @@
       if (!valid(fields.reference)) return "";
       title = "Export a copy";
       note += desc(
-        "Choose a new destination in the terminal. Existing files cannot be overwritten. The protected original stays.",
+        nativeSession ? "Choose a new ZIP name. Existing files cannot be overwritten. The protected original stays." :
+          "Choose a new destination in the terminal. Existing files cannot be overwritten. The protected original stays.",
       );
     } else if (operation === "portable-inspect") {
       title = id ? "Verify" : terminal ? "Check a ZIP in the terminal" : "Verify external ZIP";

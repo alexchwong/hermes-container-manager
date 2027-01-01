@@ -199,6 +199,34 @@ def send_input(listener, source, key=None, proof=None):
             raise ValueError("The private portable ZIP transfer did not complete.")
 
 
+def send_output(listener, destination):
+    with listener.accept()[0] as connection:
+        peer_owner(connection)
+        if socket.send_fds(connection, [b"output"], [destination.fileno()]) != 6:
+            raise ValueError("The private export destination could not be handed to the terminal.")
+
+
+@contextmanager
+def terminal_output(code):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
+        connection.settimeout(15)
+        connection.connect(transfer_address(code))
+        peer_owner(connection)
+        message, descriptors, flags, _ = socket.recv_fds(connection, 16, 1, socket.MSG_CMSG_CLOEXEC)
+    try:
+        if message != b"output" or len(descriptors) != 1 or flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC):
+            raise ValueError("The terminal did not receive the private output transfer.")
+        with os.fdopen(descriptors.pop(), "r+b") as output:
+            info = os.fstat(output.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 0 or
+                    stat.S_IMODE(info.st_mode) != 0o600 or info.st_size != 0):
+                raise ValueError("The terminal could not confirm a private export file.")
+            yield output
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
+
+
 @contextmanager
 def terminal_input(code):
     from contextlib import ExitStack

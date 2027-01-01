@@ -12,7 +12,8 @@ import unittest
 from unittest.mock import patch
 
 from hcm.desktop_session import session_tls
-from hcm.native_output import CommittedInput, PublicationUncertain, publish
+from hcm.native_output import CommittedInput, PortableExport, PublicationUncertain, publish
+from hcm.privilege import write_record
 from hcm.server import Handler, LocalServer
 
 
@@ -107,6 +108,59 @@ class NativeOutputTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0)
         self.assertEqual(json.loads(run.stdout), {"status": "saved", "digest": digest})
         self.assertEqual(self.path.read_bytes(), data)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the pinned download transport")
+    def test_portable_export_has_a_one_use_receipt_and_a_separate_publication_result(self):
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        data = b"protected encrypted ZIP fixture"
+        digest = hashlib.sha256(data).hexdigest()
+        reference = "a" * 64
+        context, pin = session_tls()
+        server = self.enterContext(LocalServer(self.root, state, "Native Ubuntu", desktop_tls=context))
+        listener = threading.Thread(target=server.serve_forever)
+        listener.start()
+        self.addCleanup(listener.join, 3)
+        self.addCleanup(server.shutdown)
+        record = state / "terminal-result.json"
+        transfer = PortableExport.stage(reference, record, state, len(data))
+        server.native_export = transfer
+        transfer.file.write(data)
+        transfer.file.flush()
+        write_record(record, {"status": "verified", "nativeExport": reference,
+                              "portable": {"id": "b" * 32, "size": len(data), "digest": digest, "exported": False}})
+        transfer.ready.set()
+        script = """
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { receivePortableExport, sessionRequest } = require('./desktop/session-request.cjs');
+const {session, reference, digest, length} = JSON.parse(fs.readFileSync(0, 'utf8'));
+function output(size, source) {
+    assert.equal(size, BigInt(length));
+    assert.equal(source, digest);
+    const chunks = [];
+    return {write(bytes) { chunks.push(bytes); }, abort() {}, finish() {
+        assert.equal(Buffer.concat(chunks).toString('utf8'), 'protected encrypted ZIP fixture');
+        return {status: 'saved'};
+    }};
+}
+(async () => {
+    const bad = await receivePortableExport(session, 'c'.repeat(64), output);
+    assert.equal(bad.status, 409);
+    const received = await receivePortableExport(session, reference, output);
+    assert.deepEqual(received, {status: 200, payload: {status: 'saved'}});
+    assert.equal((await receivePortableExport(session, reference, output)).status, 409);
+    const outcome = await sessionRequest(session, '/api/transfers/published', {reference, status: 'saved'});
+    assert.deepEqual(outcome, {status: 200, payload: {status: 'recorded'}});
+})().catch((error) => { process.stderr.write(error.stack); process.exitCode = 1; });
+"""
+        run = subprocess.run(["node", "-e", script], text=True, capture_output=True, timeout=15,
+                             input=json.dumps({"session": {"port": server.server_port, "token": server.token,
+                                                          "certificateSha256": pin},
+                                               "reference": reference, "digest": digest, "length": len(data)}))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue(json.loads(record.read_text())["portable"]["exported"])
+        self.assertIsNone(server.native_export)
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for the pinned download transport")
     def test_pinned_download_checks_source_and_never_commits_a_short_body(self):

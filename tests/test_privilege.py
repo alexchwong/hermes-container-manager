@@ -1029,6 +1029,20 @@ class LifecyclePlanTest(unittest.TestCase):
         with source.open("rb") as changed:
             self.assertNotEqual(plan, privilege.current_plan(self.state, plan, changed))
 
+    def test_native_saved_export_stages_only_exact_reviewed_bytes(self):
+        data = b"test ZIP stream"
+        digest = hashlib.sha256(data).hexdigest()
+        plan = {"operation": "portable-export", "reference": digest, "outputSize": str(len(data))}
+        for suffix in (b"", b"trailing"):
+            code = f"import sys; sys.stdout.buffer.write({digest.encode() + b'\n' + data + suffix!r})"
+            with tempfile.TemporaryFile(dir=self.state) as output:
+                if suffix:
+                    with self.assertRaises(ValueError):
+                        privilege.stage_native_backup([sys.executable, "-c", code], output, plan, {}, self.state)
+                else:
+                    result = privilege.stage_native_backup([sys.executable, "-c", code], output, plan, {}, self.state)
+                    self.assertEqual(json.loads(result.stdout), {"size": len(data), "digest": digest})
+
     def test_modes_are_explicit_and_paths_are_never_accepted(self):
         from hcm.managed_service import CODE
         action = self.plan("remove-managed", mode="keep")["actions"][0]

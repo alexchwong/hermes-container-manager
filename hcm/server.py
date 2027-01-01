@@ -21,7 +21,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from hcm import backup_envelope, inventory, versions
-from hcm import managed_files, native_input
+from hcm import managed_files, native_input, native_output
 from hcm import maintenance, models, services
 from hcm.cloud_boundary import NFT
 from hcm.discovery import asset, diagnostic_report, discover, pending_operations, read_private_record, verify_idle_operations, windows_status, wsl_hardening
@@ -499,7 +499,8 @@ def reserve_native_terminal(server, plan, record, family, step, deadline):
     return request, job, identity, saved
 
 
-def dispatch_native_terminal(server, reservation, record, plan, terminal, recheck, selected=None, selected_key=None):
+def dispatch_native_terminal(server, reservation, record, plan, terminal, recheck, selected=None, selected_key=None,
+                             exported=None):
     request, job, identity, saved = reservation
     try:
         if not server.terminal_attention.wait(request):
@@ -515,10 +516,11 @@ def dispatch_native_terminal(server, reservation, record, plan, terminal, rechec
                 current_identity, current_record = read_privilege_review(record)
                 if not os.path.samestat(identity, current_identity) or saved != current_record:
                     raise ValueError("The terminal review changed. Rescan and review the operation again.")
+                if selected or exported:
+                    listener = transfer.enter_context(native_input.transfer_listener(code))
                 if selected:
                     source = transfer.enter_context(selected.open())
                     key_stream = transfer.enter_context(selected_key.open()) if selected_key else None
-                    listener = transfer.enter_context(native_input.transfer_listener(code))
                 with server.native_admission:
                     if server.native_stopping or not server.terminal_attention.begin(request):
                         raise ValueError("The terminal reservation ended. Review the operation again.")
@@ -528,6 +530,8 @@ def dispatch_native_terminal(server, reservation, record, plan, terminal, rechec
             try:
                 if selected:
                     native_input.send_input(listener, source, key_stream, selected_key.proof if selected_key else None)
+                if exported:
+                    native_input.send_output(listener, exported.file)
             finally:
                 job.process.wait()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -548,6 +552,11 @@ def dispatch_native_terminal(server, reservation, record, plan, terminal, rechec
         if selected_key:
             selected_key.close()
         job.finished = True
+        if exported:
+            exported.ready.set()
+            with server.lock:
+                if exported.abandoned and server.native_export is exported:
+                    server.record_native_export(exported, "uncertain")
         server.terminal_attention.finish(request)
 
 
@@ -655,6 +664,7 @@ class LocalServer(ThreadingHTTPServer):
         self.native_inputs = {}
         self.native_input_references = set()
         self.native_input_timers = {}
+        self.native_export = None
         self.terminal_attention = TerminalAttention()
         self.desktop_processes = {}
         self.file_client = managed_files.FileClient(state)
@@ -697,7 +707,7 @@ class LocalServer(ThreadingHTTPServer):
             self.native_input_timers.pop(reference).cancel()
         for family in ("desktop", "managed"):
             saved = self.plans.get(family)
-            if saved and saved[1].get("source") == reference:
+            if saved and reference in (saved[1].get("source"), saved[1].get("outputReference")):
                 del self.plans[family]
                 for identifier, (_, item) in list(self.native_inputs.items()):
                     if item.consumer == "backup-key" and item.review == saved[0]:
@@ -720,6 +730,22 @@ class LocalServer(ThreadingHTTPServer):
             return backup_envelope.read_key(backup_envelope.key_path(self.workspace.home), os.getuid())["id"] == key_id
         except (OSError, backup_envelope.BackupKeyError):
             return False
+
+    def record_native_export(self, transfer, status):
+        try:
+            result, _ = read_private_record(transfer.record, 512 * 1024)
+            if result.get("status") == "verified" and result.get("nativeExport") == transfer.reference:
+                saved = status == "saved" and transfer.delivered
+                result["portable"]["exported"] = saved
+                result.update(status="verified" if saved else "uncertain" if status != "refused" else "failed",
+                              message=("The private ZIP copy was verified. The managed original remains available." if saved else
+                                       "Inspect the selected destination before retrying. The managed backup remains available."
+                                       if status != "refused" else
+                                       "The copy was refused. The managed backup remains available. Choose a new destination."))
+                write_record(transfer.record, result, durable=True)
+        finally:
+            self.native_export = None
+            transfer.close()
 
     def process_request_thread(self, request, address):
         if self.desktop_tls is None:
@@ -759,7 +785,7 @@ class LocalServer(ThreadingHTTPServer):
                     current = json.loads(current.read_text())
                 except (OSError, ValueError):
                     current = None
-            if (self.plans or any(item.expires > time.monotonic() for _, item in self.native_inputs.values()) or
+            if (self.plans or self.native_export or any(item.expires > time.monotonic() for _, item in self.native_inputs.values()) or
                     not isinstance(current, dict) or current.get("status") in {"pending", "interrupted", "uncertain"}):
                 raise ValueError("A review or unverified operation is still open. Check Activity and resolve it before quitting.")
             with ExitStack() as held:
@@ -815,6 +841,9 @@ class LocalServer(ThreadingHTTPServer):
             self.open_recovery_details(None)
             super().server_close()
         finally:
+            if self.native_export:
+                self.native_export.close()
+                self.native_export = None
             for timer in self.native_input_timers.values():
                 timer.cancel()
             self.native_input_timers.clear()
@@ -934,6 +963,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/native/attention" and self.server.desktop_tls is not None:
             self.reply(200, self.server.native_attention_status())
             return
+        if self.path == "/api/transfers/export" and self.server.desktop_tls is not None:
+            self.export_native_file()
+            return
         if self.path.startswith("/api/files/"):
             self.file_browser()
             return
@@ -947,6 +979,11 @@ class Handler(BaseHTTPRequestHandler):
             process, record = job
             closed = process.poll() is not None
             result = json.loads(record.read_text())
+            transfer = self.server.native_export
+            if transfer and transfer.record == record and result.get("nativeExport") == transfer.reference:
+                self.reply(200, {"status": "pending", "needsOwner": False,
+                                 "message": "Saving the protected ZIP to the selected destination."})
+                return
             attention = self.server.native_attention_status() if self.server.desktop_tls is not None else None
             if attention and attention["status"] in ("pending", "acknowledged"):
                 self.reply(200, {"status": "pending", "message": "Bring HCM to the foreground to open the administrator terminal.",
@@ -1339,6 +1376,55 @@ class Handler(BaseHTTPRequestHandler):
         timer.start()
         self.reply(201, {"status": "selected"})
 
+    def export_native_file(self):
+        headers = self.headers
+        references = headers.get_all("X-HCM-Transfer-Reference", [])
+        with self.server.lock:
+            transfer = self.server.native_export
+            if (not transfer or transfer.claimed or references != [transfer.reference] or
+                    headers.get_all("X-HCM-Transfer-Direction", []) != ["export"] or
+                    headers.get_all("X-HCM-Transfer-Consumer", []) != ["portable-zip"]):
+                self.reply(409, {"error": "Review the private portable export again."})
+                return
+            transfer.claimed = True
+        try:
+            if not transfer.ready.wait(7200):
+                raise ValueError("The protected export is still running.")
+            result, _ = read_private_record(transfer.record, 512 * 1024)
+            item = result["portable"]
+            if (result["status"] != "verified" or result.get("nativeExport") != transfer.reference or
+                    item.get("exported") is not False or type(item.get("size")) is not int or
+                    not 0 < item["size"] < 2**63 or not re.fullmatch(r"[a-f0-9]{64}", item.get("digest", "")) or
+                    os.fstat(transfer.file.fileno()).st_size != item["size"]):
+                raise ValueError("The protected ZIP could not be prepared.")
+        except (OSError, ValueError, TypeError, KeyError):
+            self.reply(409, {"error": "Check Activity and the managed backup before exporting again."})
+            return
+        self.reply_headers(200, item["size"], "application/zip")
+        self.send_header("X-HCM-Source", item["digest"])
+        self.end_headers()
+        try:
+            transfer.file.seek(0)
+            managed_files.stream(transfer.file, self.wfile, item["size"])
+            transfer.delivered = True
+        except (OSError, ValueError, HTTPException):
+            self.close_connection = True
+
+    def finish_native_export(self, request):
+        transfer = self.server.native_export
+        status = request.get("status")
+        if (not transfer or set(request) != {"reference", "status"} or request["reference"] != transfer.reference or
+                status not in ("saved", "refused", "uncertain")):
+            raise ValueError("The private export destination no longer matches the reviewed operation.")
+        if not transfer.ready.is_set():
+            if status == "saved":
+                raise ValueError("Wait for the protected portable operation to finish.")
+            transfer.abandoned = True
+            self.reply(202, {"status": "awaiting-protected-result"})
+            return
+        self.server.record_native_export(transfer, status)
+        self.reply(200, {"status": "recorded"})
+
     def do_POST(self):
         if not self.allowed(api=True):
             self.reply(403, {"error": "Request refused. Reopen HCM from its installed desktop entry."})
@@ -1362,10 +1448,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         managed_started = False
         try:
-            if self.server.popup and self.server.popup[0].poll() is None:
+            finishing_export = self.path == "/api/transfers/published" and self.server.desktop_tls is not None
+            if not finishing_export and self.server.popup and self.server.popup[0].poll() is None:
                 self.reply(409, {"error": "A privileged terminal is running. Complete or cancel the operation in the open terminal first."})
                 return
-            if self.server.vendor_job and self.server.vendor_job[0].is_alive():
+            if not finishing_export and self.server.vendor_job and self.server.vendor_job[0].is_alive():
                 self.reply(409, {"error": "A user operation is in progress. Wait for the current operation to finish before starting another."})
                 return
             if self.path == "/api/transfers/import" and self.server.desktop_tls is not None:
@@ -1393,6 +1480,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("The private transfer reference is invalid.")
                 self.server.discard_native_input(reference)
                 self.reply(200, {"status": "discarded"})
+            elif self.path == "/api/transfers/published" and self.server.desktop_tls is not None:
+                self.finish_native_export(request)
             elif self.path == "/api/workflow/plan":
                 if set(request) != {"operation"} or request["operation"] not in ("setup", "upgrade"):
                     raise ValueError("Choose setup or upgrade.")
@@ -1930,10 +2019,16 @@ class Handler(BaseHTTPRequestHandler):
                 privileged_terminal(self.server)
                 nonce = secrets.token_hex(16)
                 if kind == "managed":
+                    output_reference = request.get("outputReference")
+                    if self.server.desktop_tls is not None and request.get("operation") in {"portable-export", COMBINED_BACKUP}:
+                        if not isinstance(output_reference, str) or not re.fullmatch(r"[a-f0-9]{64}", output_reference):
+                            raise ValueError("Choose a new portable ZIP destination in the native save dialog.")
+                    elif output_reference is not None:
+                        raise ValueError("Choose a supported native export operation.")
                     if request.get("operation") in {"inspect-storage", "inspect-cloud"} and set(request) != {"operation"}:
                         raise ValueError("Inspect without selecting a change.")
                     if request.get("operation") in {COMBINED_BACKUP, "portable-create"} and (
-                            set(request) != {"operation", "reference"} or not isinstance(request["reference"], str)):
+                            set(request) - {"operation", "reference", "outputReference"} or not isinstance(request.get("reference"), str)):
                         raise ValueError("Review the displayed installation. Choose a new ZIP path privately in the terminal.")
                     request = retention_request(request, self.server.popup)
                     update_recovery_request(request, self.server.popup)
@@ -1960,7 +2055,8 @@ class Handler(BaseHTTPRequestHandler):
                                                 model=request.get("model"), generation=request.get("generation"),
                                                 model_vendor=vendor, mode=request.get("removalMode"), choice=request.get("choice"),
                                                 assignments=request.get("assignments"), agent=request.get("agent"), source=source,
-                                                destination_reference=request.get("destinationReference"), selected_source=stream)
+                                                destination_reference=request.get("destinationReference"), selected_source=stream,
+                                                output_reference=output_reference)
                 elif kind == "docker":
                     plan = {**docker_plan(), "nonce": nonce}
                 else:
@@ -2031,6 +2127,11 @@ class Handler(BaseHTTPRequestHandler):
                 terminal = privileged_terminal(self.server)
                 state = self.server.workspace.state
                 record = state / f"privilege-{code}.json"
+                exported = None
+                if plan.get("outputReference"):
+                    if self.server.native_export:
+                        raise ValueError("Finish saving the pending portable ZIP before starting another export.")
+                    exported = native_output.PortableExport.stage(plan["outputReference"], record, state, int(plan.get("outputSize", "0")))
                 write_record(record, {"status": "pending", "plan": plan})
                 if self.server.desktop_tls is not None:
                     reserved = reserve_native_terminal(self.server, plan, record, kind, 1, self.server.managed_deadline)
@@ -2038,8 +2139,10 @@ class Handler(BaseHTTPRequestHandler):
                         self.server.consume_native_input(plan["source"])
                     if selected_key_reference:
                         self.server.consume_native_input(selected_key_reference)
+                    if exported:
+                        self.server.native_export = exported
                     worker = threading.Thread(target=dispatch_native_terminal,
-                                              args=(self.server, reserved, record, plan, terminal, recheck, selected, selected_key))
+                                              args=(self.server, reserved, record, plan, terminal, recheck, selected, selected_key, exported))
                     self.server.vendor_job = (worker, record)
                     worker.start()
                     managed_started = True

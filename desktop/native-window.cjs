@@ -2,9 +2,9 @@
 
 const { BrowserWindow, dialog, ipcMain, protocol, session } = require('electron');
 const { randomBytes } = require('node:crypto');
-const { lstat, readFile } = require('node:fs/promises');
+const { lstat, readFile, realpath, statfs } = require('node:fs/promises');
 const path = require('node:path');
-const { importAppImage, importBackupKey, importPortableZip, receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile } = require('./session-request.cjs');
+const { importAppImage, importBackupKey, importPortableZip, receivePortableExport, receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile } = require('./session-request.cjs');
 const { archiveRoute, downloadRoute, storeRoute } = require('./store-routes.cjs');
 const { linuxOutput, windowsOutput, windowsOutputParent, windowsReadBackupKey } = require('./native-output.cjs');
 const { openSelection, sameFile, StoreSelections } = require('./store-selection.cjs');
@@ -22,8 +22,11 @@ const STORE_UPLOAD = 'hcm:upload-store-file';
 const STORE_DISCARD = 'hcm:discard-store-files';
 const INPUT_PICK = 'hcm:pick-path-input';
 const INPUT_DISCARD = 'hcm:discard-path-input';
+const OUTPUT_PICK = 'hcm:pick-backup-output';
+const OUTPUT_DISCARD = 'hcm:discard-backup-output';
 const DESKTOP_OPERATIONS = ['install', 'update', 'repair', 'recover'];
 const ZIP_OPERATIONS = ['portable-inspect', 'portable-restore'];
+const ZIP_EXPORTS = ['portable-export', 'portable-create-export'];
 const ASSETS = new Map([
     ['/', ['manager.html', 'text/html; charset=utf-8']],
     ['/manager.js', ['manager.js', 'text/javascript; charset=utf-8']],
@@ -46,6 +49,13 @@ function allowedChange(route, body) {
     const keys = Object.keys(body);
     if (['docker/plan', 'backup/restore-agent', 'backup/restore-review'].includes(route)) return keys.length === 0;
     if (route === 'managed/plan') {
+        if (body.operation === 'inspect-storage') return keys.length === 1;
+        if (ZIP_EXPORTS.includes(body.operation)) {
+            return typeof body.outputReference === 'string' && /^[a-f0-9]{48}$/.test(body.outputReference) &&
+                typeof body.reference === 'string' && /^[a-f0-9]{64}$/.test(body.reference) &&
+                (body.operation === 'portable-export' ? typeof body.backup === 'string' && /^[a-f0-9]{32}$/.test(body.backup)
+                    && keys.length === 4 : keys.length === 3);
+        }
         return ZIP_OPERATIONS.includes(body.operation) && typeof body.source === 'string' && /^[a-f0-9]{48}$/.test(body.source) &&
             keys.every(key => ['operation', 'source', 'reference', 'destinationReference', 'agent'].includes(key));
     }
@@ -68,6 +78,7 @@ protocol.registerSchemesAsPrivileged([{
 async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startTerminalRequest, startFileActivity) {
     const selections = new StoreSelections();
     let pathInput;
+    let backupOutput;
     let choosingPathInput = false;
     const isolated = session.fromPartition('hcm-desktop');
     isolated.setPermissionCheckHandler(() => false);
@@ -114,7 +125,8 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         },
     });
     window.hasPendingFileSelection = () => selections.hasPending(getSession()) ||
-        (pathInput?.session === getSession() && pathInput?.expires > Date.now());
+        (pathInput?.session === getSession() && pathInput?.expires > Date.now()) ||
+        (backupOutput?.session === getSession() && (backupOutput.started || backupOutput.expires > Date.now()));
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event) => event.preventDefault());
     window.webContents.on('will-attach-webview', (event) => event.preventDefault());
@@ -162,6 +174,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         const current = getSession();
         if (!current) return { status: 503, payload: { error: 'The private HCM backend is unavailable. Reopen HCM.' } };
         let localSource;
+        let localOutput;
         if (['desktop/plan', 'managed/plan'].includes(route) && body.source) {
             localSource = pathInput;
             const consumer = route === 'desktop/plan' ? 'appimage' : 'portable-zip';
@@ -170,6 +183,24 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
                 return { status: 409, payload: { error: 'Choose the original file again before reviewing.' } };
             }
             body = { ...body, source: localSource.reference };
+        }
+        if (route === 'managed/plan' && body.outputReference) {
+            localOutput = backupOutput;
+            if (localOutput?.id !== body.outputReference || localOutput.session !== current ||
+                localOutput.operation !== body.operation || localOutput.expires <= Date.now()) {
+                return { status: 409, payload: { error: 'Choose a new portable ZIP destination before reviewing.' } };
+            }
+            body = { ...body, outputReference: localOutput.reference };
+        }
+        let writing;
+        if (route === 'managed/apply' && backupOutput?.session === current && backupOutput.code === body.code) {
+            writing = backupOutput;
+            try {
+                if (writing.started || writing.expires <= Date.now()) throw new Error();
+                await checkUnusedDestination(writing.path, writing.size);
+            } catch {
+                return { status: 409, payload: { error: 'The ZIP destination or free space changed. Choose a new destination.' } };
+            }
         }
         const complete = route.endsWith('/apply') ? startTerminalRequest?.() : undefined;
         try {
@@ -182,6 +213,22 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
                 localSource.review = result.payload.code;
                 result.payload.source = localSource.id;
             }
+            if (localOutput && result.status === 200) {
+                if (result.payload.outputReference !== localOutput.reference || backupOutput !== localOutput) {
+                    return { status: 409, payload: { error: 'The ZIP destination changed. Review the export again.' } };
+                }
+                const size = result.payload.outputSize ?? '0';
+                if (!/^(0|[1-9][0-9]{0,18})$/.test(size) || BigInt(size) >= (1n << 63n)) {
+                    return { status: 409, payload: { error: 'The reviewed portable ZIP length is unsupported.' } };
+                }
+                localOutput.size = BigInt(size);
+                localOutput.code = result.payload.code;
+                result.payload.outputReference = localOutput.id;
+            }
+            if (writing && result.status === 202) {
+                writing.started = true;
+                void receiveExport(writing, () => current === getSession() && trustedFrame(event));
+            }
             return result;
         } catch {
             return { status: 503, payload: { error: 'The private HCM response could not be verified. Check Activity before retrying the change.' } };
@@ -189,6 +236,89 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             complete?.();
         }
     });
+    async function checkUnusedDestination(filename, size) {
+        const directory = path.dirname(filename);
+        const resolved = await realpath(directory);
+        const same = process.platform === 'win32' ? directory.toUpperCase() === resolved.toUpperCase() : directory === resolved;
+        if (!same) throw new Error('Choose a destination folder without links.');
+        try {
+            await lstat(filename);
+            throw new Error('Choose a new ZIP name.');
+        } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+        }
+        const free = await statfs(directory, { bigint: true });
+        if (free.bavail * free.bsize < size + 64n * 1024n ** 2n) throw new Error('Free space for the ZIP before retrying.');
+    }
+    async function nativeDestination(filename) {
+        if (process.platform === 'win32') {
+            const launcher = path.join(path.dirname(process.execPath), 'hcm-desktop.exe');
+            const parent = await windowsOutputParent(launcher, filename);
+            if (!parent) throw new Error('Choose a private destination on a supported Windows volume.');
+            return (length, digest) => windowsOutput(launcher, filename, parent, length, digest);
+        }
+        const directory = await lstat(path.dirname(filename), { bigint: true });
+        if (!directory.isDirectory() || directory.uid !== BigInt(process.getuid()) || directory.mode & 0o022n) {
+            throw new Error('Choose a private destination folder owned by your account.');
+        }
+        const parent = [String(directory.dev), String(directory.ino)];
+        return (length, digest) => linuxOutput(filename, parent, length, digest);
+    }
+    ipcMain.handle(OUTPUT_PICK, async (event, operation) => {
+        const current = getSession();
+        if (!current || !trustedFrame(event) || !ZIP_EXPORTS.includes(operation) || backupOutput?.started) return { status: 'refused' };
+        const complete = startFileActivity?.();
+        if (startFileActivity && !complete) return { status: 'refused' };
+        try {
+            const selected = await dialog.showSaveDialog(window, { defaultPath: 'Hermes-backup.zip',
+                filters: [{name: 'Portable backup', extensions: ['zip']}] });
+            if (selected.canceled) return { status: 'cancelled' };
+            const file = selected.filePath;
+            if (!file || !path.isAbsolute(file) || !/\.zip$/i.test(file) ||
+                getSession() !== current || !trustedFrame(event)) return { status: 'refused' };
+            await checkUnusedDestination(file, 0n);
+            const output = await nativeDestination(file);
+            backupOutput = { id: randomBytes(24).toString('hex'), reference: randomBytes(32).toString('hex'),
+                session: current, operation, expires: Date.now() + 600000, path: file, output, size: 0n };
+            return { status: 'selected', id: backupOutput.id, name: path.basename(file) };
+        } catch {
+            return { status: 'refused', message: 'Choose an unused ZIP name in a private folder with enough free space.' };
+        } finally {
+            complete?.();
+        }
+    });
+    ipcMain.handle(OUTPUT_DISCARD, async (event, id) => {
+        const entry = backupOutput;
+        if (!trustedFrame(event) || entry?.id !== id || entry.started) return;
+        backupOutput = undefined;
+        try {
+            await sessionRequest(entry.session, '/api/transfers/discard', { reference: entry.reference },
+                () => getSession() === entry.session && trustedFrame(event));
+        } catch {
+            // An expired or disconnected review cannot start a portable export.
+        }
+    });
+    async function receiveExport(entry, isCurrent) {
+        const complete = startFileActivity?.();
+        let status = 'uncertain';
+        try {
+            const response = await receivePortableExport(entry.session, entry.reference, entry.output, isCurrent);
+            const result = response?.payload?.status;
+            status = result === 'saved' || result === 'uncertain' ? result : 'refused';
+        } catch {
+            status = 'uncertain';
+        } finally {
+            try {
+                await sessionRequest(entry.session, '/api/transfers/published', { reference: entry.reference, status },
+                    () => getSession() === entry.session);
+            } catch {
+                // The saved receipt and any complete destination remain available.
+            } finally {
+                if (backupOutput === entry) backupOutput = undefined;
+                complete?.();
+            }
+        }
+    }
     ipcMain.handle(INPUT_PICK, async (event, consumer, operation, review) => {
         const current = getSession();
         const isCurrent = () => current && getSession() === current && trustedFrame(event);
@@ -318,18 +448,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             if (!isCurrent() || !selected.filePath || !path.isAbsolute(selected.filePath)) {
                 return { status: 'refused', message: 'The session or destination changed. Review the file and choose a destination again.' };
             }
-            let createOutput;
-            if (process.platform === 'win32') {
-                const launcher = path.join(path.dirname(process.execPath), 'hcm-desktop.exe');
-                const parent = await windowsOutputParent(launcher, selected.filePath);
-                if (!parent) return { status: 'refused', message: 'Choose a private destination folder on a supported Windows volume.' };
-                createOutput = (length, digest) => windowsOutput(launcher, selected.filePath, parent, length, digest);
-            } else {
-                const directory = await lstat(path.dirname(selected.filePath), { bigint: true });
-                if (!directory.isDirectory()) return { status: 'refused', message: 'Choose a normal local destination folder.' };
-                const parent = [String(directory.dev), String(directory.ino)];
-                createOutput = (length, digest) => linuxOutput(selected.filePath, parent, length, digest);
-            }
+            const createOutput = await nativeDestination(selected.filePath);
             const result = await receive(current, createOutput, isCurrent);
             if (result.status === 200 && result.payload.status === 'saved') {
                 return { status: 'saved', name: path.basename(selected.filePath) };

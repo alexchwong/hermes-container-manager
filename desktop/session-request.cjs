@@ -30,16 +30,20 @@ function parseHeaders(bytes, limit) {
         headers.set(name, parsed[2]);
     }
     const length = headers.get('content-length') ?? '';
-    if (!/^(0|[1-9][0-9]{0,9})$/.test(length) || Number(length) > limit || headers.has('transfer-encoding')) {
+    const large = typeof limit === 'bigint';
+    const representation = large ? /^(0|[1-9][0-9]{0,18})$/ : /^(0|[1-9][0-9]{0,9})$/;
+    if (!representation.test(length) || headers.has('transfer-encoding')) {
         throw new Error('The private HCM backend sent an unsupported response.');
     }
-    return { status: Number(status[1]), length: Number(length), headers };
+    const size = large ? BigInt(length) : Number(length);
+    if (size > limit) throw new Error('The private HCM backend sent an unsupported response length.');
+    return { status: Number(status[1]), length: size, headers };
 }
 
 async function readResponse(socket, transfer) {
     let prefix = Buffer.alloc(0);
     let response;
-    let observed = 0;
+    let observed = typeof transfer?.limit === 'bigint' ? 0n : 0;
     const parts = [];
     let output;
     for await (const bytes of socket) {
@@ -65,14 +69,18 @@ async function readResponse(socket, transfer) {
                     changed.code = 'HCM_STORE_SOURCE_CHANGED';
                     throw changed;
                 }
-                output = transfer.open(response.length);
+                const digest = response.headers.get('x-hcm-source');
+                if (transfer.requireDigest && (!/^[a-f0-9]{64}$/.test(digest || '') || response.length === 0n)) {
+                    throw new Error('The protected ZIP did not provide an exact length and digest.');
+                }
+                output = transfer.open(response.length, digest);
             } else if (contentType !== 'application/json' || response.length > MAX_RESPONSE_BYTES) {
                 throw new Error('The private HCM backend sent an unsupported response.');
             }
             body = joined.subarray(boundary + 4);
             prefix = null;
         }
-        observed += body.length;
+        observed += typeof observed === 'bigint' ? BigInt(body.length) : body.length;
         if (observed > response.length) {
             throw new Error('The private HCM backend sent more bytes than declared.');
         }
@@ -121,7 +129,7 @@ async function exchange(session, route, body, isCurrent, transfer, upload, input
     const socket = await connectPinned(session.port, session.certificateSha256);
     const deadline = setTimeout(() => {
         socket.destroy(new Error('The private HCM request did not finish. Check Activity before retrying.'));
-    }, transfer || upload || input ? 30 * 60 * 1000 : RESPONSE_TIMEOUT_MS);
+    }, transfer?.reference ? 2 * 60 * 60 * 1000 : transfer || upload || input ? 30 * 60 * 1000 : RESPONSE_TIMEOUT_MS);
     try {
         verifyCurrent();
         const method = body || upload || input ? 'POST' : 'GET';
@@ -147,6 +155,10 @@ async function exchange(session, route, body, isCurrent, transfer, upload, input
                 envelope.push('Content-Type: application/octet-stream', 'Content-Length: ' + (length + 65n),
                     'X-HCM-Transfer-Length: ' + length, 'X-HCM-Transfer-Name: ' + input.encodedName);
             }
+        }
+        if (transfer?.reference) {
+            envelope.push('X-HCM-Transfer-Reference: ' + transfer.reference,
+                'X-HCM-Transfer-Direction: export', 'X-HCM-Transfer-Consumer: portable-zip');
         }
         socket.write(envelope.join('\r\n') + '\r\n\r\n');
         if (body) {
@@ -250,8 +262,8 @@ async function receiveStoreArchive(session, store, archive, selection, createOut
 async function receiveStoreOutput(session, route, body, transfer, createOutput, isCurrent) {
     let output;
     try {
-        return await exchange(session, route, body, isCurrent, { ...transfer, open: (length) => {
-            output = createOutput(length, transfer.digest);
+        return await exchange(session, route, body, isCurrent, { ...transfer, open: (length, digest) => {
+            output = createOutput(length, transfer.requireDigest ? digest : transfer.digest);
             return output;
         }});
     } catch (error) {
@@ -262,6 +274,13 @@ async function receiveStoreOutput(session, route, body, transfer, createOutput, 
     } finally {
         await output?.abort();
     }
+}
+
+async function receivePortableExport(session, reference, createOutput, isCurrent) {
+    if (typeof reference !== 'string' || !/^[a-f0-9]{64}$/.test(reference)) throw new Error('Review the private ZIP export again.');
+    return receiveStoreOutput(session, '/api/transfers/export', null, {
+        reference, mime: 'application/zip', limit: (1n << 63n) - 1n, requireDigest: true,
+    }, createOutput, isCurrent);
 }
 
 async function reviewStoreUpload(session, store, relative, isCurrent) {
@@ -278,4 +297,4 @@ async function uploadStoreFile(session, store, relative, approval, selected, isC
     return exchange(session, route, null, isCurrent, undefined, { ...selected, approval });
 }
 
-module.exports = { importAppImage, importBackupKey, importPortableZip, receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile };
+module.exports = { importAppImage, importBackupKey, importPortableZip, receivePortableExport, receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile };
