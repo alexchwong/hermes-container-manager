@@ -157,7 +157,7 @@ def lifecycle_command(server, state, code, terminal):
         entry = ("import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
                  "runpy.run_module('hcm.privilege',run_name='__main__',alter_sys=True)")
         source = str(Path(__file__).resolve().parent.parent)
-        runner = [*guard, sys.executable, "-I", "-c", entry, source, str(state), code]
+        runner = [*guard, sys.executable, "-I", "-B", "-c", entry, source, str(state), code]
     return [terminal, "-T", "Hermes Container Manager", "-e", *runner]
 
 

@@ -20,7 +20,7 @@ from urllib.request import HTTPRedirectHandler, build_opener
 
 PROJECT = "alexchwong/hermes-container-manager"
 MANIFEST_ASSET = "managed-tools-sha256.json"
-RELEASE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+RELEASE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-dev)?")
 MEMBER = re.compile(r"VERSION|hcm/[a-z][a-z0-9_]*\.py|hcm/icons/hermes-(?:cloud-blue|local-red)-(?:48|256)\.png")
 MAX_MANIFEST = 262144
 PROOF_DIR = Path("/var/lib/hcm-package")
@@ -77,6 +77,8 @@ def official_manifest(version):
         with read_member(PROOF_DIR, f"managed-tools-v{version}.json", 0) as proof:
             raw = proof.read(MAX_MANIFEST + 1)
     except FileNotFoundError:
+        if version.endswith("-dev"):
+            raise ValueError(REPAIR) from None
         tag = "v" + version
         connection = http.client.HTTPSConnection("api.github.com", timeout=8)
         try:

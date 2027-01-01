@@ -1,0 +1,337 @@
+'use strict';
+
+const { app, dialog } = require('electron');
+const { spawn, execFile } = require('node:child_process');
+const { createHash, randomBytes } = require('node:crypto');
+const fs = require('node:fs/promises');
+const { createReadStream } = require('node:fs');
+const path = require('node:path');
+const { createInterface } = require('node:readline');
+const { promisify } = require('node:util');
+const { discoverRegistrations, eligibleRegistration } = require('../desktop/wsl-registration.cjs');
+const { guardInstallTargets, installationTargets } = require('./windows-install-selection.cjs');
+
+const run = promisify(execFile);
+const TITLE = 'Hermes Container Manager';
+const REPAIR = 'Restore access to the owning WSL distributions and retry with the matching verified Windows installer.';
+const ARCHIVE_LIMIT = 64 * 1024 * 1024;
+const DIGEST = /^[a-f0-9]{64}$/;
+const state = process.env.HCM_INSTALLER_PACKAGE_STATE;
+const sid = process.env.HCM_INSTALLER_WINDOWS_SID;
+const sourceExe = process.env.HCM_INSTALLER_EXECUTABLE;
+const local = process.env.LOCALAPPDATA;
+const root = path.join(local, 'Programs', TITLE);
+const stage = path.dirname(__dirname);
+const system = path.join(process.env.SystemRoot, 'System32');
+const wsl = path.join(system, 'wsl.exe');
+const powershell = path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+const installedFile = path.join(state, 'installed-pair.json');
+const markerFile = path.join(state, 'package-transaction.json');
+const maintenanceExe = path.join(state, 'hermes-container-manager-setup.exe');
+
+async function regular(file) {
+    const info = await fs.lstat(file);
+    if (!info.isFile() || info.nlink !== 1 || info.isSymbolicLink()) throw new Error(REPAIR);
+    return info;
+}
+
+async function readRecord(file, required = false) {
+    try {
+        const info = await regular(file);
+        if (info.size <= 0 || info.size > 256 * 1024) throw new Error(REPAIR);
+        const value = JSON.parse(await fs.readFile(file, 'utf8'));
+        if (!value || Array.isArray(value) || typeof value !== 'object') throw new Error(REPAIR);
+        return value;
+    } catch (error) {
+        if (!required && error.code === 'ENOENT') return null;
+        throw new Error(REPAIR);
+    }
+}
+
+async function exists(file) {
+    try {
+        await fs.lstat(file);
+        return true;
+    } catch (error) {
+        if (error.code === 'ENOENT') return false;
+        throw error;
+    }
+}
+
+async function writeRecord(file, value) {
+    const temporary = file + '.' + randomBytes(16).toString('hex');
+    const buffer = Buffer.from(JSON.stringify(value) + '\n');
+    try {
+        const handle = await fs.open(temporary, 'wx');
+        try {
+            await handle.writeFile(buffer);
+            await handle.sync();
+        } finally {
+            await handle.close();
+        }
+        await fs.rename(temporary, file);
+    } finally {
+        await fs.rm(temporary, { force: true });
+    }
+}
+
+async function digest(file) {
+    const hash = createHash('sha256');
+    for await (const chunk of createReadStream(file)) hash.update(chunk);
+    return hash.digest('hex');
+}
+
+async function verifyTree(directory, expected) {
+    if (!DIGEST.test(expected) || path.resolve(await fs.realpath(directory)).toUpperCase() !== directory.toUpperCase()) {
+        throw new Error(REPAIR);
+    }
+    const manifestName = 'host-files.json';
+    const manifest = path.join(directory, manifestName);
+    const files = await readRecord(manifest, true);
+    if (await digest(manifest) !== expected) throw new Error(REPAIR);
+    const observed = new Set();
+    async function list(folder, prefix) {
+        for (const item of await fs.readdir(folder, { withFileTypes: true })) {
+            if (!/^[A-Za-z0-9_. -]{1,128}$/.test(item.name) || item.name === '.' || item.name === '..' ||
+                item.name !== item.name.trim() || item.name.endsWith('.')) throw new Error(REPAIR);
+            const relative = prefix + item.name;
+            const filename = path.join(folder, item.name);
+            if (item.isDirectory()) {
+                if (item.isSymbolicLink() || (await fs.realpath(filename)).toUpperCase() !== filename.toUpperCase()) throw new Error(REPAIR);
+                await list(filename, relative + '/');
+            } else if (relative !== manifestName) {
+                await regular(filename);
+                if (!Object.hasOwn(files, relative) || !DIGEST.test(files[relative]) ||
+                    await digest(filename) !== files[relative]) throw new Error(REPAIR);
+                observed.add(relative);
+            }
+        }
+    }
+    await list(directory, '');
+    if (observed.size !== Object.keys(files).length) throw new Error(REPAIR);
+}
+
+function wslLease(worker, registration) {
+    const process = spawn(wsl, ['--distribution', registration.name, '--exec', '/usr/bin/python3', '-I', '-B', '-c',
+        'import base64,sys;exec(base64.b64decode(sys.argv.pop(1)))', worker], {
+        windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    process.stdin.on('error', () => {});
+    process.on('error', () => {});
+    const reader = createInterface({ input: process.stdout, crlfDelay: Infinity });
+    const lines = reader[Symbol.asyncIterator]();
+    const done = new Promise(resolve => process.once('close', resolve));
+    return {
+        async send(payload, archive) {
+            const write = (buffer) => new Promise((resolve, reject) => process.stdin.write(buffer, error => error ? reject(error) : resolve()));
+            await write(JSON.stringify(payload) + '\n');
+            if (archive) await write(archive);
+            let deadline;
+            try {
+                const line = await Promise.race([lines.next(), new Promise((_, reject) => {
+                    deadline = setTimeout(() => reject(new Error(REPAIR)), 25000);
+                })]);
+                if (line.done || line.value.length > 8192) throw new Error(REPAIR);
+                const result = JSON.parse(line.value);
+                if (result.status === 'refused') throw new Error(REPAIR);
+                return result;
+            } finally {
+                clearTimeout(deadline);
+            }
+        },
+        async close() {
+            process.stdin.end();
+            let timeout;
+            try {
+                await Promise.race([done, new Promise(resolve => {
+                    timeout = setTimeout(() => { reader.close(); process.kill(); resolve(); }, 3000);
+                })]);
+            } finally {
+                clearTimeout(timeout);
+            }
+        },
+    };
+}
+
+async function choose(registrations, detail) {
+    const choices = registrations.filter(eligibleRegistration);
+    if (!choices.length) throw new Error('Install a supported Ubuntu WSL2 distribution before installing HCM.');
+    const answer = await dialog.showMessageBox({
+        title: TITLE, type: 'question', message: 'Choose the Ubuntu distribution to pair with HCM.',
+        detail, buttons: [...choices.map(entry => entry.name), 'Cancel'], cancelId: choices.length,
+        defaultId: choices.length, noLink: true,
+    });
+    return choices[answer.response] ?? null;
+}
+
+async function shortcuts(operation, preferred) {
+    const script = String.raw`
+$ErrorActionPreference = 'Stop'
+$link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Hermes Container Manager.lnk'
+$entry = Join-Path $env:HCM_SETUP_ROOT 'hcm-desktop.exe'
+$menu = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+$owned = $menu.TargetPath -ieq $entry -and $menu.Arguments -cmatch '^--wsl-registration=[a-f0-9-]{36}$'
+$uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HermesContainerManager'
+$command = '"' + $env:HCM_SETUP_MAINTENANCE + '" /uninstall'
+if ($env:HCM_SETUP_REMOVE -eq '1') {
+    if ((Test-Path -LiteralPath $link) -and $owned) { Remove-Item -LiteralPath $link }
+    if ((Test-Path -LiteralPath $uninstall) -and (Get-ItemProperty -LiteralPath $uninstall).UninstallString -ceq $command) {
+        Remove-Item -LiteralPath $uninstall
+    }
+} else {
+    if ($env:HCM_SETUP_REGISTRATION -and (!(Test-Path -LiteralPath $link) -or $owned)) {
+        $menu.TargetPath = $entry
+        $menu.Arguments = '--wsl-registration=' + $env:HCM_SETUP_REGISTRATION
+        $menu.Description = 'Hermes Container Manager'
+        $menu.Save()
+    }
+    if (!(Test-Path -LiteralPath $uninstall)) { [void](New-Item -Path $uninstall) }
+    $existing = (Get-ItemProperty -LiteralPath $uninstall).UninstallString
+    if ($null -eq $existing -or $existing -ceq $command) {
+        Set-ItemProperty -LiteralPath $uninstall -Name DisplayName -Value 'Hermes Container Manager'
+        Set-ItemProperty -LiteralPath $uninstall -Name UninstallString -Value $command
+        Set-ItemProperty -LiteralPath $uninstall -Name InstallLocation -Value $env:HCM_SETUP_ROOT
+    }
+}
+
+async function updateMaintenance(prior, pending) {
+    await regular(sourceExe);
+    const expected = await digest(sourceExe);
+    if (await exists(maintenanceExe)) {
+        await regular(maintenanceExe);
+        const existing = await digest(maintenanceExe);
+        if (existing === expected) return expected;
+        if (existing !== (pending?.previousMaintenance ?? prior?.maintenance)) throw new Error(REPAIR);
+    }
+    const temporary = maintenanceExe + '.' + randomBytes(16).toString('hex');
+    try {
+        await fs.copyFile(sourceExe, temporary, require('node:fs').constants.COPYFILE_EXCL);
+        const file = await fs.open(temporary, 'r+');
+        try { await file.sync(); } finally { await file.close(); }
+        if (await digest(temporary) !== expected) throw new Error(REPAIR);
+        await fs.rename(temporary, maintenanceExe);
+    } finally {
+        await fs.rm(temporary, { force: true });
+    }
+    return expected;
+}
+`;
+    await run(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+        windowsHide: true, timeout: 10000, env: { ...process.env, HCM_SETUP_ROOT: root, HCM_SETUP_MAINTENANCE: maintenanceExe,
+            HCM_SETUP_REMOVE: operation === 'remove' ? '1' : '0', HCM_SETUP_REGISTRATION: preferred?.id || '' },
+    });
+}
+
+async function install() {
+    const packaged = await readRecord(path.join(stage, 'pair.json'), true);
+    const prior = await readRecord(installedFile);
+    const pending = await readRecord(markerFile);
+    if ((prior && prior.sid !== sid) || (pending && pending.sid !== sid)) throw new Error(REPAIR);
+    const requested = process.env.HCM_INSTALLER_OPERATION;
+    const operation = pending?.operation ?? requested;
+    if (pending && requested !== 'repair' && requested !== operation) throw new Error(REPAIR);
+    if (operation === 'remove' && !prior && !pending) throw new Error('There is no verified HCM Windows installation to remove.');
+    if (!prior && !pending && await exists(root)) throw new Error('The Windows destination contains an unverified installation. Preserve it and repair using its matching installer.');
+    if (pending && (pending.host !== packaged.host || pending.linux?.manifest !== packaged.linux.manifest)) throw new Error(REPAIR);
+
+    const registrations = await discoverRegistrations(sid);
+    let chosen;
+    const affected = pending?.affected ?? prior?.affected ?? [];
+    const existing = installationTargets(registrations, sid, affected, 'remove');
+    if (operation !== 'remove' && !existing.present.length) {
+        chosen = await choose(registrations, existing.absent.length
+            ? 'The previous registration is absent. Choose an explicit replacement, or cancel to keep the installation unchanged.'
+            : 'Managed data and existing registrations stay in their own Ubuntu distributions.');
+        if (!chosen) return;
+    }
+    const selected = installationTargets(registrations, sid, affected, operation, chosen);
+    const confirmed = await dialog.showMessageBox({
+        title: TITLE, type: 'question',
+        message: operation === 'remove' ? 'Remove the HCM desktop application?' : 'Deploy the verified Windows and Linux pair?',
+        detail: operation === 'remove'
+            ? 'Managed Hermes, its tools and data remain. To remove it separately, run ~/.local/bin/hermes-managed-remove as the original Ubuntu owner. ' +
+                (selected.present.length ? 'Close both Desktop roles and use Quit in HCM before continuing.' :
+                    'The recorded Ubuntu distributions are absent. Only verified Windows HCM files will be removed.')
+            : 'Close both Desktop roles and use Quit in HCM before continuing.',
+        buttons: [operation === 'remove' ? 'Remove HCM' : 'Continue', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true,
+    });
+    if (confirmed.response !== 0) return;
+    const current = await discoverRegistrations(sid);
+    if (JSON.stringify(current) !== JSON.stringify(registrations)) throw new Error(REPAIR);
+
+    const serial = pending?.serial ?? randomBytes(16).toString('hex');
+    if (!/^[a-f0-9]{32}$/.test(serial)) throw new Error(REPAIR);
+    const previous = path.join(path.dirname(root), '.hcm-previous-' + serial);
+    const host = path.join(stage, 'host');
+    if (await exists(previous)) await verifyTree(previous, pending?.previousHost ?? prior?.host);
+    let hostApplied = false;
+    if (await exists(root)) {
+        const observed = await digest(path.join(root, 'host-files.json'));
+        hostApplied = Boolean(pending && observed === packaged.host);
+        await verifyTree(root, hostApplied ? packaged.host : pending?.previousHost ?? prior?.host);
+    }
+    await verifyTree(host, packaged.host);
+    const archive = operation === 'remove' ? null : await fs.readFile(path.join(stage, 'backend.tar'));
+    if (archive && (archive.length > ARCHIVE_LIMIT || createHash('sha256').update(archive).digest('hex') !== packaged.archive)) {
+        throw new Error(REPAIR);
+    }
+    const worker = (await fs.readFile(path.join(stage, 'wsl-worker.py'))).toString('base64');
+    const marker = { sid, operation, serial, host: packaged.host, linux: packaged.linux,
+        previousHost: pending?.previousHost ?? prior?.host ?? null,
+        previousLinux: pending?.previousLinux ?? prior?.linux ?? null,
+        previousMaintenance: pending?.previousMaintenance ?? prior?.maintenance ?? null,
+        affected: [],
+        phase: pending?.phase ?? 'preflight' };
+    const leases = await guardInstallTargets(selected, async registration => {
+        const lease = wslLease(worker, registration);
+        try {
+            const ready = await lease.send({ operation, serial, intended: operation === 'remove' ? null : packaged.linux });
+            if (ready.status !== 'ready' || !Number.isInteger(ready.owner) || ready.owner <= 0) throw new Error(REPAIR);
+            const remembered = affected.find((entry) => entry.id === registration.id);
+            if (remembered && (ready.owner !== remembered.owner ||
+                (ready.receipt?.manifest !== marker.previousLinux?.manifest &&
+                 (!pending || ready.receipt?.manifest !== marker.linux.manifest)))) throw new Error(REPAIR);
+            if (!remembered && ready.receipt) throw new Error(REPAIR);
+            marker.affected.push({sid, id: registration.id, name: registration.name, owner: ready.owner});
+            return lease;
+        } catch (error) {
+            await lease.close();
+            throw error;
+        }
+    });
+    try {
+        await writeRecord(markerFile, marker);
+        for (const lease of leases) if ((await lease.send({phase: 'arm'})).status !== 'armed') throw new Error(REPAIR);
+        for (const lease of leases) if ((await lease.send({phase: 'apply', size: archive?.length, sha256: packaged.archive}, archive)).status !== 'applied') throw new Error(REPAIR);
+        if (!(await exists(previous)) && await exists(root) && !hostApplied) await fs.rename(root, previous);
+        if (operation !== 'remove') {
+            await fs.mkdir(path.dirname(root), { recursive: true });
+            if (!(await exists(root))) await fs.rename(host, root);
+            await verifyTree(root, packaged.host);
+        }
+        marker.phase = 'applied';
+        await writeRecord(markerFile, marker);
+        for (const lease of leases) if ((await lease.send({phase: 'finish'})).status !== 'complete') throw new Error(REPAIR);
+        if (await exists(previous)) {
+            await verifyTree(previous, marker.previousHost);
+            await fs.rm(previous, { recursive: true });
+        }
+        if (operation === 'remove') {
+            await shortcuts(operation, null);
+            await fs.rm(installedFile, { force: true });
+        } else {
+            const maintenance = await updateMaintenance(prior, pending);
+            await shortcuts(operation, chosen ?? selected.present[0]);
+            await writeRecord(installedFile, { sid, host: packaged.host, linux: packaged.linux, maintenance, affected: marker.affected });
+        }
+        await fs.unlink(markerFile);
+    } finally {
+        await Promise.allSettled(leases.map(lease => lease.close()));
+    }
+}
+
+app.whenReady().then(install).then(() => app.exit(0)).catch(error => {
+    dialog.showErrorBox(TITLE, error?.message?.includes('verified') || error?.message?.startsWith('Install a supported') ?
+        error.message : REPAIR);
+    app.exit(1);
+});

@@ -1,5 +1,7 @@
 'use strict';
 
+const { guardInstallTargets, installationTargets } = require('../packaging/windows-install-selection.cjs');
+
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
@@ -62,6 +64,37 @@ test('refuses incomplete, contradictory or differently owned snapshots', () => {
     const entries = parseRegistrations(encode([ubuntu]), sid);
     assert.throws(() => findRegistration(entries, ubuntu.name, legacy.id));
     assert.throws(() => findRegistration(entries, 'Renamed Ubuntu', ubuntu.id));
+});
+
+test('installer skips only proven absence and requires an explicit replacement', () => {
+    const saved = [{...ubuntu, sid}];
+    const complete = parseRegistrations(encode([ubuntu, legacy]), sid);
+    assert.deepEqual(installationTargets(complete, sid, saved, 'remove'), {present: [ubuntu], absent: []});
+    const removed = parseRegistrations(encode([legacy]), sid);
+    assert.deepEqual(installationTargets(removed, sid, saved, 'remove'), {present: [], absent: saved});
+    const replacement = {...ubuntu, id: '44444444-aaaa-4444-8888-444444444444', name: 'Replacement'};
+    const withReplacement = parseRegistrations(encode([legacy, replacement]), sid);
+    for (const operation of ['install', 'repair']) {
+        assert.throws(() => installationTargets(removed, sid, saved, operation), /explicit|validated replacement/);
+        assert.deepEqual(installationTargets(withReplacement, sid, saved, operation, replacement),
+            {present: [replacement], absent: saved});
+    }
+});
+
+test('installer retains stopped or ineligible registrations for the preflight and refuses uncertain ownership', async () => {
+    const complete = parseRegistrations(encode([ubuntu, legacy, unknown]), sid);
+    const expected = [ubuntu, legacy].map(row => ({...row, sid}));
+    const targets = installationTargets(complete, sid, expected, 'remove');
+    const observed = [];
+    await assert.rejects(guardInstallTargets(targets, async registration => {
+        observed.push(registration.name);
+        if (registration.id === legacy.id) throw Error('unreachable');
+        return {close: async () => observed.push('released')};
+    }), /unreachable/);
+    assert.deepEqual(observed, [ubuntu.name, legacy.name, 'released']);
+    assert.throws(() => installationTargets(complete, sid, [{...ubuntu, sid: sid + '-1'}], 'remove'));
+    assert.throws(() => installationTargets(complete, sid, [{...ubuntu, name: 'Renamed'}], 'remove'));
+    assert.throws(() => installationTargets(undefined, sid, expected, 'remove'));
 });
 
 test('reads the current Windows user registration store', { skip: process.platform !== 'win32' }, async () => {

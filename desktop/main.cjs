@@ -34,7 +34,7 @@ const WSL_ENTRY = [
     'backend=home/".local/share/hermes-container-manager/backend"',
     'entry=base64.b64decode(sys.argv[1]).decode("ascii")',
     'if diagnostic: print("HCM startup: WSL guard entry",file=sys.stderr,flush=True)',
-    'os.execv(guard,[str(guard),"--private","--","/usr/bin/python3","-I","-c",entry,str(backend),*sys.argv[2:]])',
+    'os.execv(guard,[str(guard),"--private","--","/usr/bin/python3","-I","-B","-c",entry,str(backend),*sys.argv[2:]])',
 ].join('\n');
 
 app.enableSandbox();

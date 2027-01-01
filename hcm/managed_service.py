@@ -26,6 +26,7 @@ import warnings
 
 # This entry point is invoked with Python isolated mode. Imports resolve from
 # the reviewed source during bootstrap and from the protected copy after install.
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hcm import managed_profiles, managed_inference, managed_backup, managed_files, managed_runtime, managed_guard, managed_desktop, protected_engine

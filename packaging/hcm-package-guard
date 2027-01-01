@@ -22,6 +22,10 @@ class GuardRefused(Exception):
     pass
 
 
+class GuardBusy(GuardRefused):
+    pass
+
+
 def verify(info, owner, kind):
     if info.st_uid != owner or info.st_mode & 0o022 or not kind(info.st_mode):
         raise GuardRefused("The HCM package guard has unsafe ownership or permissions. Repair the installation using its platform installer.")
@@ -62,7 +66,7 @@ def package_guard(directory, owner, *, maintenance):
                 mode = fcntl.LOCK_EX if maintenance else fcntl.LOCK_SH
                 fcntl.flock(guard, mode | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise GuardRefused("HCM or Hermes Desktop is in use, or installation is in progress. Close active windows, use Quit in HCM and retry.") from None
+                raise GuardBusy("HCM or Hermes Desktop is in use, or installation is in progress. Close active windows, use Quit in HCM and retry.") from None
 
             current = os.stat(GUARD, dir_fd=parent, follow_symlinks=False)
             if not os.path.samestat(info, current):

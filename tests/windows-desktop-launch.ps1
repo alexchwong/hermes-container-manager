@@ -15,6 +15,10 @@ Invoke-WebRequest -Uri $url -OutFile $zip -TimeoutSec 90
 if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $release.sha256[$asset]) {
     throw 'The Electron distribution digest does not match the pinned value.'
 }
+$installer = Join-Path $env:RUNNER_TEMP 'hermes-container-manager-candidate.exe'
+python tools/build-windows-exe.py --electron $zip $installer
+if ((Get-Item -LiteralPath $installer).Length -le 0) { throw 'The Windows executable candidate is empty.' }
+Write-Output 'PASS: built the fixed-entry Windows EXE candidate from the pinned Electron distribution'
 New-Item -ItemType Directory -Path $root,$guard | Out-Null
 tar.exe -xf $zip -C $root
 Copy-Item desktop,hcm -Destination $root -Recurse

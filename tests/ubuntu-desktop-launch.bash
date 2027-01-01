@@ -24,19 +24,10 @@ PY
 curl --fail --silent --show-error --location --retry 2 --max-time 90 "$url" -o "$tmp/electron.zip"
 printf '%s  %s\n' "$digest" "$tmp/electron.zip" | sha256sum --check
 sudo apt-get update -qq
-sudo apt-get install -y -qq apparmor xvfb xauth xdotool libgtk-3-0t64 libnss3 libasound2t64 libgbm1
-sudo install -d "$root/backend"
-sudo unzip -q "$tmp/electron.zip" -d "$root"
-sudo cp -r desktop hcm "$root/"
-sudo cp -r hcm "$root/backend/"
-sudo install -m 644 VERSION "$root/VERSION"
-sudo install -m 644 VERSION "$root/backend/VERSION"
-sudo chmod -R a+rX "$root"
-sudo python3 -I packaging/hcm-package-guard --provision
-sudo install -m 755 packaging/hcm-package-guard "$guard/hcm-package-guard"
-sudo install -m 755 packaging/hcm-desktop-role "$guard/hcm-desktop-role"
-sudo install -m 755 packaging/hcm-desktop "$root/hcm-desktop"
-sudo apparmor_parser -r packaging/hcm-electron.apparmor
+sudo apt-get install -y -qq apparmor xvfb xauth xdotool libgtk-3-0t64 libnss3 libasound2t64 libgbm1 xterm
+python3 tools/build-deb.py --electron "$tmp/electron.zip" "$tmp/hermes-container-manager.deb"
+sudo dpkg -i "$tmp/hermes-container-manager.deb"
+test ! -e "$guard/package-transaction.json"
 for role in local cloud; do
     if output=$(sudo flock -x "$guard/package.lock" runuser -u "$(id -un)" -- "$guard/hcm-desktop-role" "$role" 2>&1) ||
         [[ $output != 'HCM or Hermes Desktop is in use,'* ]]; then
@@ -81,7 +72,7 @@ const { linuxOutput } = require('./desktop/native-output.cjs');
 });
 JS
 ELECTRON_RUN_AS_NODE=1 NODE_OPTIONS=--invalid-hcm-launch-fixture-flag \
-    xvfb-run -a "$root/hcm-desktop" >"$tmp/launcher.log" 2>&1 &
+    xvfb-run -a /usr/bin/hermes-container-manager >"$tmp/launcher.log" 2>&1 &
 pid=$!
 # Locate the X display created by xvfb-run from its child environment.
 start=$SECONDS
@@ -101,7 +92,15 @@ while (( SECONDS - start < 30 )); do
                     echo "The visible HCM session did not hold the package guard." >&2
                     exit 1
                 fi
+                if sudo dpkg -r hermes-container-manager >"$tmp/remove.log" 2>&1; then
+                    echo "The package removed HCM during a live application session." >&2
+                    exit 1
+                fi
+                grep -q 'HCM or Hermes Desktop is in use' "$tmp/remove.log"
+                dpkg-query -W -f='${db:Status-Status}\n' hermes-container-manager | grep -qx installed
+                test ! -e "$guard/package-transaction.json"
                 echo "PASS: fixed Ubuntu launcher displayed the manager with Chromium sandbox enabled"
+                echo "PASS: Ubuntu package removal refused a live manager without blocking the installed pair"
                 exit 0
             fi
         done
