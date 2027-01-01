@@ -102,8 +102,9 @@ namespace Hcm.Packaging
         {
             const uint FileObject = 1;
             const uint OwnerSecurityInformation = 1;
+            IntPtr owner, descriptor;
             uint result = GetSecurityInfo(handle, FileObject, OwnerSecurityInformation,
-                out IntPtr owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out IntPtr descriptor);
+                out owner, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out descriptor);
             try
             {
                 if (result != 0 || owner == IntPtr.Zero || !expected.Equals(new SecurityIdentifier(owner)))
