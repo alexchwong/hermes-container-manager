@@ -4,15 +4,24 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mode=${1:-short}
 case "$mode" in short|desktop-shell|desktop-terminal|desktop-continuity) ;; *) exit 2 ;; esac
+reboot=${2:-}
+[[ $# -le 2 && ( -z $reboot || ( $mode == desktop-shell && $reboot == --prepare-reboot ) ) ]]
 root=/usr/lib/hermes-container-manager
 guard=/var/lib/hcm-package
 [[ $(id -u) != 0 && ! -e $root && ! -e $guard ]]
 
-tmp=$(mktemp -d)
+if [[ -n $reboot ]]; then
+    [[ ${HCM_DISPOSABLE_NATIVE_UBUNTU:-} == 1 && $(uname -r | tr '[:upper:]' '[:lower:]') != *wsl2* ]]
+    tmp="$HOME/.local/state/hcm-desktop-reboot-fixture"
+    mkdir -p -m 700 "$HOME/.local/state"
+    mkdir -m 700 "$tmp"
+else
+    tmp=$(mktemp -d)
+fi
 pid=
 cleanup() {
     if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi
-    rm -rf "$tmp"
+    if [[ -z $reboot || ! -f $tmp/boot-before ]]; then rm -rf "$tmp"; fi
 }
 trap cleanup EXIT
 read -r url digest < <(python3 - <<'PY'
@@ -251,6 +260,12 @@ while (( SECONDS - start < 30 )); do
                     sha256sum --check --status "$tmp/retained-desktop.sha256"
                     echo 'PASS: idle replacement and removal retained the stable managed tools guard'
                     test ! -e "$root" && test -x "$HOME/.local/bin/hermes-managed-remove"
+                    if [[ -n $reboot ]]; then
+                        sha256sum -- "$tmp/hermes-container-manager.deb" >"$tmp/candidate.sha256"
+                        cat /proc/sys/kernel/random/boot_id >"$tmp/boot-before"
+                        echo 'PASS: native Ubuntu fixture retained the exact DEB and both menus for the next boot'
+                        exit 0
+                    fi
                     sudo python3 tests/native-continuity-snapshot.py "$(id -un)" "$root/backend" \
                         --after-uninstall "$XDG_DATA_HOME" "$tmp/hermes-container-manager.deb"
                     sha256sum --check --status "$tmp/retained-desktop.sha256"

@@ -158,12 +158,12 @@ def check_removed_desktop(owner, application_data, package, role, *, wsl=False):
     print(f"PASS: standalone {role.title()} Desktop connected from its menu after HCM removal and {effect}", flush=True)
 
 
-def check_removed_desktops(owner, application_data, package=None, *, wsl=False):
+def check_removed_desktops(owner, application_data, package=None, *, wsl=False, rebooted=False):
     # Reuse the installed service's reviewed setup and its disposable model
     # process. Each menu is then opened with the chosen role already ready.
     from installed_model_route import activate_role, installed_assign, ollama_fixture
 
-    if wsl:
+    if rebooted:
         activate_role(owner, "cloud")
     try:
         check_removed_desktop(owner.pw_name, application_data, package, "cloud", wsl=wsl)
@@ -190,13 +190,18 @@ if __name__ == "__main__":
     removal = parser.add_mutually_exclusive_group()
     removal.add_argument("--after-uninstall", nargs=2, type=Path, metavar=("XDG_DATA_HOME", "DEB"))
     removal.add_argument("--after-wsl-reboot", metavar="BOOT_ID")
+    removal.add_argument("--after-ubuntu-reboot", nargs=2, type=Path, metavar=("XDG_DATA_HOME", "DEB"))
     args = parser.parse_args()
     if args.after_wsl_reboot:
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         owner = pwd.getpwnam(args.owner)
         if "wsl2" not in os.uname().release.lower() or owner.pw_name != "hcm-launch" or boot != args.after_wsl_reboot:
             raise RuntimeError("The role fixture is outside the verified rebooted WSL registration.")
-        check_removed_desktops(owner, Path(owner.pw_dir) / ".local/share", wsl=True)
+        check_removed_desktops(owner, Path(owner.pw_dir) / ".local/share", wsl=True, rebooted=True)
+    elif args.after_ubuntu_reboot:
+        if "wsl2" in os.uname().release.lower():
+            raise RuntimeError("The native Ubuntu reboot fixture cannot run inside WSL.")
+        check_removed_desktops(pwd.getpwnam(args.owner), *args.after_ubuntu_reboot, rebooted=True)
     elif args.after_uninstall:
         check_removed_desktops(pwd.getpwnam(args.owner), *args.after_uninstall)
     else:
