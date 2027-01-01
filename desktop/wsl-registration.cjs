@@ -119,4 +119,23 @@ function findRegistration(registrations, name, id) {
     return match ?? null;
 }
 
-module.exports = { discoverRegistrations, findRegistration, parseRegistrations };
+function eligibleRegistration(entry) {
+    return entry.version === 2 && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(entry.name);
+}
+
+function shortcutRegistration(args, registrations) {
+    if (args.length === 0) return null;
+    const prefix = '--wsl-registration=';
+    const id = args.length === 1 && args[0].startsWith(prefix)
+        ? args[0].slice(prefix.length).toLowerCase() : '';
+    if (!GUID.test(id)) {
+        throw new Error('The HCM shortcut has an invalid WSL registration. Open HCM from the Start menu and repair the shortcut.');
+    }
+    const chosen = registrations.find((entry) => entry.id === id && eligibleRegistration(entry));
+    if (!chosen) {
+        throw new Error('The Ubuntu registration for this shortcut is unavailable. Open HCM from the Start menu to choose a replacement.');
+    }
+    return chosen;
+}
+
+module.exports = { discoverRegistrations, eligibleRegistration, findRegistration, parseRegistrations, shortcutRegistration };

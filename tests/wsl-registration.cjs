@@ -4,13 +4,22 @@ const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
 const test = require('node:test');
-const { discoverRegistrations, findRegistration, parseRegistrations } = require('../desktop/wsl-registration.cjs');
+const { discoverRegistrations, findRegistration, parseRegistrations, shortcutRegistration } = require('../desktop/wsl-registration.cjs');
 
 const sid = 'S-1-5-21-11-22-33-1001';
 const ubuntu = { id: '11111111-aaaa-4444-8888-111111111111', name: 'Ubuntu-24.04', version: 2 };
 const legacy = { id: '22222222-aaaa-4444-8888-222222222222', name: 'Imported Legacy WSL', version: 1 };
 const unknown = { id: '33333333-aaaa-4444-8888-333333333333', name: 'Unknown version', version: null };
 const encode = (registrations, owner = sid) => JSON.stringify({ schema: 1, sid: owner, registrations });
+
+test('a shortcut resolves its exact WSL2 registration or refuses without falling back', () => {
+    const entries = parseRegistrations(encode([ubuntu, legacy]), sid);
+    assert.deepEqual(shortcutRegistration(['--wsl-registration=' + ubuntu.id], entries), ubuntu);
+    assert.equal(shortcutRegistration([], entries), null);
+    assert.throws(() => shortcutRegistration(['--wsl-registration=' + legacy.id], entries), /unavailable/);
+    assert.throws(() => shortcutRegistration(['--wsl-registration=' + unknown.id], entries), /unavailable/);
+    assert.throws(() => shortcutRegistration(['--wsl-registration=' + ubuntu.id, '--no-sandbox'], entries), /invalid/);
+});
 
 test('registered entries remain visible regardless of release, name spacing or version', () => {
     const entries = parseRegistrations(encode([ubuntu, legacy, unknown]), sid);

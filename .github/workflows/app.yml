@@ -49,7 +49,7 @@ jobs:
       - name: Sandboxed Ubuntu desktop launcher
         if: github.event_name == 'push' && !cancelled()
         timeout-minutes: 6
-        run: bash tests/ubuntu-desktop-launch.sh
+        run: bash tests/ubuntu-desktop-launch.bash
       - name: Shell syntax
         if: ${{ !cancelled() }}
         run: |

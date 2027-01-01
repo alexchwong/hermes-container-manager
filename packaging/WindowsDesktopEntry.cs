@@ -8,18 +8,28 @@ namespace Hcm.Packaging
     internal static class WindowsDesktopEntry
     {
         [STAThread]
-        private static int Main()
+        private static int Main(string[] args)
         {
             const string title = "Hermes Container Manager";
             try
             {
+                string selection = "";
+                Guid registration;
+                const string prefix = "--wsl-registration=";
+                if (args.Length != 0)
+                {
+                    if (args.Length != 1 || !args[0].StartsWith(prefix, StringComparison.Ordinal) ||
+                        !Guid.TryParseExact(args[0].Substring(prefix.Length), "D", out registration))
+                        throw new IOException("The HCM shortcut has an invalid WSL registration. Open HCM from the Start menu and repair the shortcut.");
+                    selection = " " + prefix + registration.ToString("D");
+                }
                 string localData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 string guard = Path.Combine(localData, "hermes-container-manager", "package-state");
                 using (WindowsPackageGuard.Acquire(guard, false))
                 {
                     string root = Path.Combine(localData, "Programs", title);
                     var start = new ProcessStartInfo(Path.Combine(root, "electron.exe"),
-                        "\"" + Path.Combine(root, "desktop") + "\"")
+                        "\"" + Path.Combine(root, "desktop") + "\"" + selection)
                     {
                         WorkingDirectory = root,
                         UseShellExecute = false,

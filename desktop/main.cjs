@@ -8,11 +8,10 @@ const { randomUUID } = require('node:crypto');
 const { promisify } = require('node:util');
 const { startBackend } = require('./backend-process.cjs');
 const { createDesktopWindow } = require('./native-window.cjs');
-const { discoverRegistrations, findRegistration } = require('./wsl-registration.cjs');
+const { discoverRegistrations, eligibleRegistration, findRegistration, shortcutRegistration } = require('./wsl-registration.cjs');
 
 const execFileAsync = promisify(execFile);
 const TITLE = 'Hermes Container Manager';
-const DISTRO_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const LINUX_ROOT = '/usr/lib/hermes-container-manager';
 const PYTHON_ENTRY = 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module("hcm.desktop_session",run_name="__main__")';
 const WSL_ENTRY = [
@@ -58,15 +57,15 @@ async function chooseWindowsDistribution() {
     if (!identity) throw new Error('Windows could not verify the HCM account. Reopen HCM under your ordinary Windows account.');
     const sid = identity[1].toUpperCase();
     const registrations = await discoverRegistrations(sid);
-    const candidates = registrations.filter((entry) => entry.version === 2 && DISTRO_NAME.test(entry.name));
+    const candidates = registrations.filter(eligibleRegistration);
     if (candidates.length === 0) {
         throw new Error('No supported WSL2 registration is available. Install or repair Ubuntu 24.04 or later, then reopen HCM.');
     }
 
     const selectionFile = path.join(app.getPath('userData'), 'wsl-selection.json');
     const remembered = await privateJson(selectionFile);
-    let chosen;
-    if (remembered?.sid === sid) {
+    let chosen = shortcutRegistration(process.argv.slice(app.isPackaged ? 1 : 2), registrations);
+    if (!chosen && remembered?.sid === sid) {
         try {
             const prior = findRegistration(registrations, remembered.name, remembered.id);
             if (candidates.includes(prior)) chosen = prior;
