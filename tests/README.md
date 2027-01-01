@@ -4,7 +4,7 @@ Run commands from the checkout root. Use Python 3.12 or later and python3-yaml o
 
 ## Operations and recovery
 
-The short package guard checks run shared and exclusive opens, interrupted marker refusal and retry after release. Use `PYTHONPATH=tests:. python3 -m unittest test_package_guard` for the Linux executable, including a reader that outlives its launcher. The native Windows guard cases run in `tests/windows-offline.ps1` on Windows. On Linux that script compiles the Windows guard source.
+The short package guard checks run shared and exclusive opens, interrupted marker refusal and retry after release. Use `PYTHONPATH=tests:. python3 -m unittest test_package_guard` for the Linux executable, including a reader that outlives its launcher. A pseudo-terminal sends Ctrl-C twice during removal and checks that the client receives both interrupts while maintenance stays excluded. The native Windows guard cases run in `tests/windows-offline.ps1` on Windows. On Linux that script compiles the Windows guard source.
 
 Run `PYTHONPATH=tests:. python3 -m unittest test_managed_tools` for retained inventory, desktop adoption and independent removal checks. The short offline job covers terminal cancellation via a pseudo-terminal, staged commands, private launch refusals and the isolated runner before import.
 
