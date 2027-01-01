@@ -156,3 +156,69 @@ function open(length) {
         run = subprocess.run(["node", "-e", script], text=True, capture_output=True, timeout=10,
                              input=json.dumps({"port": server.server_port, "token": server.token, "certificateSha256": pin}))
         self.assertEqual(run.returncode, 0, run.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the pinned archive transport")
+    def test_pinned_archive_streams_only_the_requested_zip(self):
+        data = b"fixture zip bytes"
+        digest = hashlib.sha256(data).hexdigest()
+        archive = "folder-records-1700000000-" + digest + ".zip"
+        selection = {"items": [{"path": "records.txt"}]}
+
+        class FixtureArchive(Handler):
+            def send_archive(self):
+                self.reply_headers(200, len(data), "application/zip")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.allowed(api=True) and self.path == "/api/files/folder-zip?store=library&path=" + archive:
+                    self.send_archive()
+                else:
+                    self.reply(403, {"error": "Invalid fixture download."})
+
+            def do_POST(self):
+                if (self.allowed(api=True) and self.path == "/api/files/archive?store=safe&path=" and
+                        json.loads(self.rfile.read(int(self.headers["Content-Length"]))) == selection):
+                    self.send_archive()
+                else:
+                    self.reply(403, {"error": "Invalid fixture archive selection."})
+
+        context, pin = session_tls()
+        server = self.enterContext(LocalServer(self.root, self.root / "state", "Native Ubuntu",
+                                               desktop_tls=context, request_handler=FixtureArchive))
+        listener = threading.Thread(target=server.serve_forever)
+        listener.start()
+        self.addCleanup(listener.join, 3)
+        self.addCleanup(server.shutdown)
+        script = """
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { receiveStoreArchive } = require('./desktop/session-request.cjs');
+const { session, archive, selection, digest } = JSON.parse(fs.readFileSync(0, 'utf8'));
+function output(expected) {
+    return (length, expectedDigest) => {
+        assert.equal(length, Buffer.byteLength('fixture zip bytes'));
+        assert.equal(expectedDigest, expected);
+        const parts = [];
+        return {
+            write(bytes) { parts.push(bytes); },
+            abort() {},
+            finish() { return Buffer.concat(parts).toString('utf8'); },
+        };
+    };
+}
+(async () => {
+    const selected = await receiveStoreArchive(session, 'safe', undefined, selection, output());
+    assert.deepEqual(selected, {status: 200, payload: 'fixture zip bytes'});
+    const retained = await receiveStoreArchive(session, 'library', archive, undefined, output(digest));
+    assert.deepEqual(retained, selected);
+    await assert.rejects(receiveStoreArchive(session, 'imports', archive, undefined, output()), /current store/);
+    await assert.rejects(receiveStoreArchive(session, 'library', '../' + archive, undefined, output()), /current store/);
+    await assert.rejects(receiveStoreArchive(session, 'safe', undefined, {items: []}, output()), /1 and 100/);
+})().catch((error) => { process.stderr.write(error.stack); process.exitCode = 1; });
+"""
+        run = subprocess.run(["node", "-e", script], text=True, capture_output=True, timeout=10,
+                             input=json.dumps({"session": {"port": server.server_port, "token": server.token,
+                                                          "certificateSha256": pin},
+                                               "selection": selection, "archive": archive, "digest": digest}))
+        self.assertEqual(run.returncode, 0, run.stderr)

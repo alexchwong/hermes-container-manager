@@ -55,7 +55,7 @@ function privateOutput(command, args) {
     };
 }
 
-function streamingOutput(call, header) {
+function streamingOutput(call, header, reviewedDigest) {
     const digest = createHash('sha256');
     const prelude = call.write(header);
     // The first write may fail while the peer is still preparing the response.
@@ -70,6 +70,11 @@ function streamingOutput(call, header) {
         async finish() {
             await prelude;
             const expected = digest.digest('hex');
+            if (reviewedDigest && expected !== reviewedDigest) {
+                call.end();
+                await call.stopped;
+                return { status: 'refused', error: 'The downloaded archive did not match its reviewed digest.' };
+            }
             await call.write(expected + '\n');
             call.end();
             const result = await call.stopped;
@@ -83,10 +88,10 @@ function streamingOutput(call, header) {
     };
 }
 
-function linuxOutput(path, parent, length) {
+function linuxOutput(path, parent, length, digest) {
     const call = privateOutput('/var/lib/hcm-package/hcm-package-guard',
         ['--', '/usr/bin/python3', '-I', '-c', LINUX_ENTRY, LINUX_PARENT]);
-    return streamingOutput(call, JSON.stringify({ path, parent, length: String(length), digest: null }) + '\n');
+    return streamingOutput(call, JSON.stringify({ path, parent, length: String(length), digest: digest || null }) + '\n', digest);
 }
 
 async function windowsOutputParent(launcher, path) {
@@ -102,9 +107,9 @@ async function windowsOutputParent(launcher, path) {
     return result.status === 'ready' ? result.parent : null;
 }
 
-function windowsOutput(launcher, path, parent, length) {
+function windowsOutput(launcher, path, parent, length, digest) {
     const call = privateOutput(launcher, ['--publish-store-file']);
-    return streamingOutput(call, [Buffer.from(path, 'utf8').toString('base64'), parent, length].join('\t') + '\n');
+    return streamingOutput(call, [Buffer.from(path, 'utf8').toString('base64'), parent, length].join('\t') + '\n', digest);
 }
 
 module.exports = { linuxOutput, windowsOutput, windowsOutputParent };

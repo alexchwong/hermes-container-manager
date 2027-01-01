@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('hcmDesktop', Object.freeze({
     readStore: (action, store, path) => ipcRenderer.invoke('hcm:read-store', action, store, path),
     changeStore: (action, store, path, body) => ipcRenderer.invoke('hcm:change-store', action, store, path, body),
     saveStoreFile: (store, path, source) => ipcRenderer.invoke('hcm:save-store-file', store, path, source),
+    saveStoreArchive: (store, name, archive, selection) => ipcRenderer.invoke('hcm:save-store-archive', store, name, archive, selection),
     pickStoreFiles: (store, destination, fromDrop = false) => {
         const selection = dropped;
         dropped = undefined;

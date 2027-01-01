@@ -1,7 +1,7 @@
 'use strict';
 
 const { connectPinned } = require('./pinned-connection.cjs');
-const { downloadRoute, isStoreRoute, uploadRoute } = require('./store-routes.cjs');
+const { archiveDigest, archiveRoute, downloadRoute, isStoreRoute, uploadRoute } = require('./store-routes.cjs');
 const { readSelectedFile } = require('./store-selection.cjs');
 
 const MAX_REQUEST_BYTES = 8192;
@@ -53,13 +53,13 @@ async function readResponse(socket, transfer) {
             if (boundary < 0 || boundary > MAX_HEADER_BYTES) {
                 throw new Error('The private HCM backend response headers are too large.');
             }
-            response = parseHeaders(joined.subarray(0, boundary), transfer ? 256 * 1024 * 1024 : MAX_RESPONSE_BYTES);
+            response = parseHeaders(joined.subarray(0, boundary), transfer?.limit ?? MAX_RESPONSE_BYTES);
             const contentType = response.headers.get('content-type');
             if (transfer && response.status === 200) {
-                if (contentType !== 'application/octet-stream') {
+                if (contentType !== transfer.mime) {
                     throw new Error('The private HCM backend did not provide the reviewed file.');
                 }
-                if (response.headers.get('x-hcm-source') !== transfer.source) {
+                if (transfer.source && response.headers.get('x-hcm-source') !== transfer.source) {
                     const changed = new Error('The reviewed source changed. Refresh File System and select it again.');
                     changed.code = 'HCM_STORE_SOURCE_CHANGED';
                     throw changed;
@@ -106,6 +106,9 @@ async function sessionRequest(session, route, payload, isCurrent) {
 }
 
 async function exchange(session, route, body, isCurrent, transfer, upload) {
+    if (typeof session.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(session.token)) {
+        throw new Error('The private HCM session is invalid. Reopen HCM.');
+    }
     function verifyCurrent() {
         if (isCurrent && !isCurrent()) {
             const stale = new Error('The private HCM session changed. Review Activity before retrying.');
@@ -156,14 +159,33 @@ async function exchange(session, route, body, isCurrent, transfer, upload) {
 
 async function receiveStoreDownload(session, store, relative, source, createOutput, isCurrent) {
     const route = downloadRoute(store, relative);
-    if (!route || typeof source !== 'string' || !/^[a-f0-9]{64}$/.test(source) ||
-        typeof session.token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(session.token)) {
+    if (!route || typeof source !== 'string' || !/^[a-f0-9]{64}$/.test(source)) {
         throw new Error('Review a verified store file before saving a copy.');
     }
+    return receiveStoreOutput(session, route, null, { source, mime: 'application/octet-stream', limit: 256 * 1024 * 1024 },
+        createOutput, isCurrent);
+}
+
+async function receiveStoreArchive(session, store, archive, selection, createOutput, isCurrent) {
+    const route = archiveRoute(store, archive);
+    if (!route) throw new Error('Review an archive from the current store.');
+    let body = null;
+    if (archive === undefined) {
+        if (!selection || !Array.isArray(selection.items) || selection.items.length < 1 || selection.items.length > 100) {
+            throw new Error('Choose between 1 and 100 entries for the ZIP.');
+        }
+        body = Buffer.from(JSON.stringify(selection), 'utf8');
+        if (body.length > 256 * 1024) throw new Error('Choose a smaller selection for the ZIP.');
+    }
+    return receiveStoreOutput(session, route, body, { digest: archiveDigest(archive), mime: 'application/zip', limit: 272 * 1024 * 1024 },
+        createOutput, isCurrent);
+}
+
+async function receiveStoreOutput(session, route, body, transfer, createOutput, isCurrent) {
     let output;
     try {
-        return await exchange(session, route, null, isCurrent, { source, open: (length) => {
-            output = createOutput(length);
+        return await exchange(session, route, body, isCurrent, { ...transfer, open: (length) => {
+            output = createOutput(length, transfer.digest);
             return output;
         }});
     } catch (error) {
@@ -190,4 +212,4 @@ async function uploadStoreFile(session, store, relative, approval, selected, isC
     return exchange(session, route, null, isCurrent, undefined, { ...selected, approval });
 }
 
-module.exports = { receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile };
+module.exports = { receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile };

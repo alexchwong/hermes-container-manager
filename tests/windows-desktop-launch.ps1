@@ -48,6 +48,7 @@ try {
 $env:HCM_CI_OUTPUT_LAUNCHER = $launcher
 $env:HCM_CI_OUTPUT_FOLDER = $export
 $env:HCM_NATIVE_OUTPUT_DIAGNOSTICS = '1'
+$saveFailure = $null
 try {
     @'
 const assert = require('node:assert/strict');
@@ -86,6 +87,9 @@ const { windowsOutput, windowsOutputParent } = require('./desktop/native-output.
     process.exitCode = 1;
 });
 '@ | node -
+} catch {
+    $saveFailure = $_
+    Write-Output 'FAIL: the NTFS save check failed. Continuing the independent paired launcher check.'
 } finally {
     Remove-Item Env:HCM_CI_OUTPUT_LAUNCHER,Env:HCM_CI_OUTPUT_FOLDER,Env:HCM_NATIVE_OUTPUT_DIAGNOSTICS
 }
@@ -247,3 +251,4 @@ try {
     if (!$start.HasExited) { Stop-Process -Id $start.Id -ErrorAction SilentlyContinue }
     if ($activation -and !$activation.HasExited) { Stop-Process -Id $activation.Id -ErrorAction SilentlyContinue }
 }
+if ($saveFailure) { throw $saveFailure }

@@ -29,11 +29,13 @@ namespace Hcm.Packaging
             using (var output = new StreamWriter(Console.OpenStandardOutput(), Utf8) { AutoFlush = true })
             {
                 string result;
+                string stage = "read-header";
                 try
                 {
                     string[] fields = ReadLine(input, 16384).Split('\t');
                     if (fields.Length != (inspect ? 1 : 3)) throw new IOException();
                     string destination = LocalPath(Utf8.GetString(Convert.FromBase64String(fields[0])));
+                    stage = "verify-parent";
                     using (var identity = WindowsIdentity.GetCurrent())
                     using (var parent = new ParentLease(Path.GetDirectoryName(destination), identity.User))
                     {
@@ -44,8 +46,10 @@ namespace Hcm.Packaging
                             return 0;
                         }
                         long length;
+                        stage = "verify-header";
                         if (fields[1] != parent.Id || !Int64.TryParse(fields[2], NumberStyles.None,
                             CultureInfo.InvariantCulture, out length) || length < 0) throw new IOException();
+                        stage = "publish";
                         result = Publish(input, destination, parent, identity.User, length);
                     }
                 }
@@ -53,6 +57,7 @@ namespace Hcm.Packaging
                 {
                     if (!(error is IOException || error is ArgumentException || error is UnauthorizedAccessException ||
                           error is FormatException || error is NotSupportedException || error is CryptographicException)) throw;
+                    Trace(stage, error.HResult & 0xffff);
                     result = "refused";
                 }
                 if (result.StartsWith("saved:", StringComparison.Ordinal))
@@ -153,7 +158,12 @@ namespace Hcm.Packaging
         {
             if (File.Exists(destination) || Directory.Exists(destination)) return "occupied";
             ulong available, total, free;
-            if (!GetDiskFreeSpaceExW(parent.PathName, out available, out total, out free) || available < (ulong)length) return "refused";
+            if (!GetDiskFreeSpaceExW(parent.PathName.TrimEnd('\\') + "\\", out available, out total, out free))
+            {
+                Trace("read-free-space", Marshal.GetLastWin32Error());
+                return "refused";
+            }
+            if (available < (ulong)length) return "refused";
             string temporary = Path.Combine(parent.PathName, ".hcm-save-" + Guid.NewGuid().ToString("N"));
             string stageId = null;
             bool published = false;
@@ -320,7 +330,7 @@ namespace Hcm.Packaging
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern bool GetVolumeInformationByHandleW(SafeFileHandle handle, StringBuilder name, int nameSize,
             out uint serial, out uint maximumLength, out uint flags, StringBuilder filesystem, int filesystemSize);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
         private static extern bool GetDiskFreeSpaceExW(string path, out ulong available, out ulong total, out ulong free);
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string text, uint version, out IntPtr descriptor, out uint size);

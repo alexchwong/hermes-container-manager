@@ -3,8 +3,8 @@
 const { BrowserWindow, dialog, ipcMain, protocol, session } = require('electron');
 const { lstat, readFile } = require('node:fs/promises');
 const path = require('node:path');
-const { receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile } = require('./session-request.cjs');
-const { downloadRoute, storeRoute } = require('./store-routes.cjs');
+const { receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile } = require('./session-request.cjs');
+const { archiveRoute, downloadRoute, storeRoute } = require('./store-routes.cjs');
 const { linuxOutput, windowsOutput, windowsOutputParent } = require('./native-output.cjs');
 const { StoreSelections } = require('./store-selection.cjs');
 
@@ -14,6 +14,7 @@ const CHANGE = 'hcm:reviewed-change';
 const STORE_READ = 'hcm:read-store';
 const STORE_CHANGE = 'hcm:change-store';
 const STORE_SAVE = 'hcm:save-store-file';
+const STORE_ARCHIVE = 'hcm:save-store-archive';
 const STORE_PICK = 'hcm:pick-store-files';
 const STORE_REVIEW_UPLOAD = 'hcm:review-store-upload';
 const STORE_UPLOAD = 'hcm:upload-store-file';
@@ -111,7 +112,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         return event.sender === window.webContents && frame === window.webContents.mainFrame &&
             frame?.url === ORIGIN + '/';
     }
-    for (const channel of [CHANNEL, CHANGE, STORE_READ, STORE_CHANGE, STORE_SAVE, STORE_PICK,
+    for (const channel of [CHANNEL, CHANGE, STORE_READ, STORE_CHANGE, STORE_SAVE, STORE_ARCHIVE, STORE_PICK,
         STORE_REVIEW_UPLOAD, STORE_UPLOAD, STORE_DISCARD]) ipcMain.removeHandler(channel);
     ipcMain.handle(CHANNEL, async (event, route) => {
         const frame = event.senderFrame;
@@ -189,10 +190,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             complete?.();
         }
     });
-    ipcMain.handle(STORE_SAVE, async (event, store, relative, source) => {
-        if (!trustedFrame(event) || !downloadRoute(store, relative) || typeof source !== 'string' || !/^[a-f0-9]{64}$/.test(source)) {
-            return { status: 'refused', message: 'Refresh File System and select a verified file before saving.' };
-        }
+    async function saveOutput(event, name, receive) {
         const current = getSession();
         const isCurrent = () => current && getSession() === current && trustedFrame(event);
         if (!isCurrent()) return { status: 'refused', message: 'Reopen HCM and review the file before saving.' };
@@ -200,7 +198,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         try {
             complete = startFileActivity?.();
             if (startFileActivity && !complete) return { status: 'refused', message: 'Finish the pending HCM session change before saving.' };
-            const selected = await dialog.showSaveDialog(window, { defaultPath: relative.split('/').at(-1) });
+            const selected = await dialog.showSaveDialog(window, { defaultPath: name });
             if (selected.canceled) return { status: 'cancelled' };
             if (!isCurrent() || !selected.filePath || !path.isAbsolute(selected.filePath)) {
                 return { status: 'refused', message: 'The session or destination changed. Review the file and choose a destination again.' };
@@ -210,14 +208,14 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
                 const launcher = path.join(path.dirname(process.execPath), 'hcm-desktop.exe');
                 const parent = await windowsOutputParent(launcher, selected.filePath);
                 if (!parent) return { status: 'refused', message: 'Choose a private destination folder on a supported Windows volume.' };
-                createOutput = (length) => windowsOutput(launcher, selected.filePath, parent, length);
+                createOutput = (length, digest) => windowsOutput(launcher, selected.filePath, parent, length, digest);
             } else {
                 const directory = await lstat(path.dirname(selected.filePath), { bigint: true });
                 if (!directory.isDirectory()) return { status: 'refused', message: 'Choose a normal local destination folder.' };
                 const parent = [String(directory.dev), String(directory.ino)];
-                createOutput = (length) => linuxOutput(selected.filePath, parent, length);
+                createOutput = (length, digest) => linuxOutput(selected.filePath, parent, length, digest);
             }
-            const result = await receiveStoreDownload(current, store, relative, source, createOutput, isCurrent);
+            const result = await receive(current, createOutput, isCurrent);
             if (result.status === 200 && result.payload.status === 'saved') {
                 return { status: 'saved', name: path.basename(selected.filePath) };
             }
@@ -232,6 +230,21 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
         } finally {
             complete?.();
         }
+    }
+    ipcMain.handle(STORE_SAVE, (event, store, relative, source) => {
+        if (!trustedFrame(event) || !downloadRoute(store, relative) || typeof source !== 'string' || !/^[a-f0-9]{64}$/.test(source)) {
+            return { status: 'refused', message: 'Refresh File System and select a verified file before saving.' };
+        }
+        return saveOutput(event, relative.split('/').at(-1), (current, output, isCurrent) =>
+            receiveStoreDownload(current, store, relative, source, output, isCurrent));
+    });
+    ipcMain.handle(STORE_ARCHIVE, (event, store, name, archive, selection) => {
+        if (!trustedFrame(event) || !archiveRoute(store, archive) || typeof name !== 'string' ||
+            !/^.+\.zip$/i.test(name) || /[<>"|?*/\\:\p{C}]/u.test(name) || Buffer.byteLength(name) > 255) {
+            return { status: 'refused', message: 'Review the store archive and choose a valid ZIP name.' };
+        }
+        return saveOutput(event, name, (current, output, isCurrent) =>
+            receiveStoreArchive(current, store, archive, selection, output, isCurrent));
     });
     ipcMain.handle(STORE_PICK, async (event, store, destination, droppedPaths) => {
         if (!trustedFrame(event) || !['imports', 'safe'].includes(store) || typeof destination !== 'string' ||

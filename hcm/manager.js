@@ -2970,9 +2970,11 @@
 
   async function saveFile(op) {
     const row = op.items[0];
-    if (nativeSession && op.type === "download") {
+    if (nativeSession) {
       try {
-        const result = await nativeSession.saveStoreFile(op.store, row.path, row.sourceRef);
+        const result = op.type === "archive"
+          ? await nativeSession.saveStoreArchive(op.store, op.name, undefined, JSON.parse(op.body))
+          : await nativeSession.saveStoreFile(op.store, row.path, row.sourceRef);
         if (result.status === "saved") op.savedName = result.name;
         op.results.push([row.path, { saved: "Saved", cancelled: "Cancelled", uncertain: "Uncertain" }[result.status] || "Refused"]);
         op.message = result.message;
@@ -4103,6 +4105,12 @@
       hit.disabled = true;
       try {
         if (action === "zip") {
+          if (nativeSession) {
+            const result = await nativeSession.saveStoreArchive(store, archive.name + ".zip", archive.id);
+            if (result.status === "saved") toast("Saved " + result.name);
+            else if (result.message) throw Error(result.message);
+            return;
+          }
           const url = URL.createObjectURL(await fileApi("folder-zip", store, archive.id));
           const link = document.createElement("a");
           link.href = url;
