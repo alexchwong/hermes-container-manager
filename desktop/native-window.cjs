@@ -25,7 +25,7 @@ protocol.registerSchemesAsPrivileged([{
     privileges: { standard: true, secure: true },
 }]);
 
-async function createDesktopWindow(assetsRoot, getSession) {
+async function createDesktopWindow(assetsRoot, getSession, refreshStatus) {
     const isolated = session.fromPartition('hcm-desktop');
     isolated.setPermissionCheckHandler(() => false);
     isolated.setPermissionRequestHandler((_contents, _permission, accept) => accept(false));
@@ -88,6 +88,13 @@ async function createDesktopWindow(assetsRoot, getSession) {
         if (!current) {
             return { status: 503, payload: { error: 'The private HCM backend is unavailable. Reopen HCM.' } };
         }
+        if (refreshStatus && ['overview', 'discovery'].includes(route)) {
+            try {
+                await refreshStatus(route);
+            } catch (error) {
+                return { status: 503, payload: { error: error.message } };
+            }
+        }
         return sessionRequest(current, '/api/' + route);
     });
     window.once('closed', () => {
@@ -105,4 +112,13 @@ async function createDesktopWindow(assetsRoot, getSession) {
     }
 }
 
-module.exports = { createDesktopWindow };
+function keepDesktopWindow(window, mayEnd) {
+    window.on('close', (event) => {
+        if (!mayEnd()) {
+            event.preventDefault();
+            window.hide();
+        }
+    });
+}
+
+module.exports = { createDesktopWindow, keepDesktopWindow };

@@ -7,7 +7,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { promisify } = require('node:util');
 const { startBackend } = require('./backend-process.cjs');
-const { createDesktopWindow } = require('./native-window.cjs');
+const { createDesktopWindow, keepDesktopWindow } = require('./native-window.cjs');
 const { sessionRequest } = require('./session-request.cjs');
 const { discoverRegistrations, eligibleRegistration, findRegistration, shortcutRegistration } = require('./wsl-registration.cjs');
 
@@ -112,6 +112,7 @@ async function saveWindowsDistribution(selection) {
 function startup() {
     let window;
     let backend;
+    let activeSelection;
     let ending = false;
     let quitPending = false;
     if (!app.requestSingleInstanceLock()) {
@@ -180,6 +181,22 @@ function startup() {
         }
     }
 
+    async function reconnect() {
+        if (ending || quitPending || !window || backend?.current()) return;
+        if (!backend?.isStopped()) {
+            dialog.showErrorBox(TITLE, 'The previous backend has not stopped. Wait for its operations to settle before reconnecting.');
+            return;
+        }
+        quitPending = true;
+        try {
+            await launch(activeSelection, true);
+        } catch (error) {
+            dialog.showErrorBox(TITLE, error.message);
+        } finally {
+            quitPending = false;
+        }
+    }
+
     app.on('second-instance', (_event, args) => {
         reveal();
         const requests = args.filter((arg) => arg.startsWith('--wsl-registration='));
@@ -197,7 +214,7 @@ function startup() {
         void backend?.closeInput();
     });
 
-    async function launch(selection) {
+    async function launch(selection, reuseWindow = false) {
         let command;
         let args;
         if (process.platform === 'linux') {
@@ -222,18 +239,45 @@ function startup() {
                 }
             },
         });
-        window = await createDesktopWindow(path.join(__dirname, '..', 'hcm'), backend.current);
+        if (!backend.current()) {
+            throw new Error('The private HCM backend closed during startup. Reopen HCM before continuing.');
+        }
+        if (selection) await refreshWindows(selection, true);
+        if (reuseWindow) {
+            window.webContents.reload();
+            reveal();
+            return;
+        }
+        window = await createDesktopWindow(path.join(__dirname, '..', 'hcm'), () => backend?.current(),
+            (route) => activeSelection ? refreshWindows(activeSelection, route === 'discovery') : undefined);
         if (!backend.current()) {
             throw new Error('The private HCM backend closed during startup. Reopen HCM before continuing.');
         }
         if (selection) await saveWindowsDistribution(selection);
+        activeSelection = selection;
         window.on('query-session-end', () => { ending = true; });
-        window.on('close', (event) => {
-            if (!ending) {
-                event.preventDefault();
-                window.hide();
-            }
-        });
+        keepDesktopWindow(window, () => ending);
+    }
+
+    async function refreshWindows(selection, rescan) {
+        const now = Date.now();
+        const interval = rescan ? 5000 : 55 * 60 * 1000;
+        if (selection.lastStatus && now - selection.lastStatus < interval) return;
+        if (!selection.statusRefresh) {
+            const powershell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+            const helper = path.join(__dirname, '..', 'hermes-config-manager-windows.ps1');
+            selection.statusRefresh = verifySelection(selection).then(() => execFileAsync(powershell,
+                ['-NoProfile', '-NonInteractive', '-File', helper, '-Status', '-Distro', selection.chosen.name],
+                { windowsHide: true, timeout: 15000, maxBuffer: 8192 }
+            )).then(() => {
+                selection.lastStatus = Date.now();
+            }).catch(() => {
+                throw new Error('Windows status could not be refreshed. Check that the selected Ubuntu distribution and Windows helper are available, then rescan.');
+            }).finally(() => {
+                selection.statusRefresh = undefined;
+            });
+        }
+        await selection.statusRefresh;
     }
 
     async function verifySelection(selection) {
@@ -245,7 +289,10 @@ function startup() {
     }
 
     app.whenReady().then(async () => {
-        const submenu = [{ label: 'Quit', accelerator: 'CommandOrControl+Q', click: () => void quit() }];
+        const submenu = [
+            { label: 'Reconnect backend', click: () => void reconnect() },
+            { label: 'Quit', accelerator: 'CommandOrControl+Q', click: () => void quit() },
+        ];
         let selection;
         if (process.platform === 'win32') {
             submenu.unshift({ label: 'Switch Ubuntu…', click: () => void quit([]) });

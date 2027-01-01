@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { app } = require('electron');
-const { createDesktopWindow } = require('../desktop/native-window.cjs');
+const { createDesktopWindow, keepDesktopWindow } = require('../desktop/native-window.cjs');
 const { startBackend } = require('../desktop/backend-process.cjs');
 const release = require('../desktop/electron-release.json');
 
@@ -39,6 +39,16 @@ async function smoke() {
             refused: (await window.hcmDesktop.read('hcm-update/apply')).status,
         }))()`);
         assert.deepEqual(reported, { isolated: true, loaded: true, accepted: 200, refused: 403 });
+        keepDesktopWindow(window, () => false);
+        const original = backend.current();
+        window.close();
+        assert.equal(window.isDestroyed(), false);
+        assert.equal(window.isVisible(), false);
+        assert.equal(backend.current(), original);
+        window.show();
+        assert.equal(await window.webContents.executeJavaScript(
+            "window.hcmDesktop.read('workflow/result').then(result => result.status)"
+        ), 200);
     } finally {
         window?.destroy();
         const started = Date.now();
@@ -53,6 +63,8 @@ async function smoke() {
                 }),
             ]);
             assert.equal(code, 0);
+            assert.equal(backend.isStopped(), true);
+            assert.equal(backend.current(), undefined);
         } finally {
             clearTimeout(timeout);
         }

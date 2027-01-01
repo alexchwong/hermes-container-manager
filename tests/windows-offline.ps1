@@ -117,6 +117,10 @@ try {
     $wslconfig = Join-Path $area '.wslconfig'
     $folder = Join-Path $area 'hermes-config-manager'
     [void](New-Item -ItemType Directory -Path $folder)
+    & $copy -Status -Distro Ubuntu -Confirm:$false
+    if (@(Get-ChildItem -LiteralPath $folder -Force).Count -ne 0 -or (Test-Path -LiteralPath $wslconfig)) {
+        throw 'A status refresh modified Windows setup state.'
+    }
     $mirrored = "[wsl2]`nnetworkingMode=mirrored`n"
     function Save-Case([string]$name, $original, $current) {
         # The state an earlier version left behind, then what the owner has now.
@@ -522,7 +526,7 @@ Write-Output 'PASS: temporary shortcut enable, stale review, exact withdrawal an
 }
 Write-Output 'PASS: paired startup review refuses changed server, login, window, direction or deadline'
 
-foreach ($name in 'Test-OwnedMenuShortcut', 'Test-SessionAddress') {
+foreach ($name in 'Test-OwnedMenuShortcut', 'Open-ConfigManager') {
     $function = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
@@ -537,12 +541,16 @@ foreach ($change in @{ Description = 'Another program' }, @{ TargetPath = '/x/ot
     if (Test-OwnedMenuShortcut $foreign 'Ubuntu') { throw 'A foreign menu shortcut was accepted.' }
 }
 if (Test-OwnedMenuShortcut $owned 'Debian') { throw 'A shortcut for another distribution was accepted.' }
-$address = 'http://127.0.0.1:43210/#' + ('a' * 43)
-if (-not (Test-SessionAddress $address)) { throw 'A valid session address was refused.' }
-foreach ($unsafe in '', "$address & calc", 'http://127.0.0.1.example:1/#' + ('a' * 43), "file:///c:/#$('a' * 43)") {
-    if (Test-SessionAddress $unsafe) { throw 'An unsafe session address was accepted.' }
-}
-Write-Output 'PASS: owned Start menu shortcut and private session address checks'
+$savedLocalData = $env:LOCALAPPDATA
+try {
+    $env:LOCALAPPDATA = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
+    $refused = $false
+    try { Open-ConfigManager } catch {
+        $refused = $_.Exception.Message -like 'Install the matching HCM desktop EXE*'
+    }
+    if (!$refused) { throw 'The legacy shortcut started without an installed native entry.' }
+} finally { $env:LOCALAPPDATA = $savedLocalData }
+Write-Output 'PASS: owned Start menu shortcut and native-only migration'
 
 $helper = Join-Path $project 'hermes-config-manager-windows.ps1'
 foreach ($request in @(

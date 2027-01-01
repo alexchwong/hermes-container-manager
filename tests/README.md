@@ -10,6 +10,8 @@ Run `PYTHONPATH=tests:. python3 -m unittest test_desktop_session test_server` on
 
 With the verified Electron version from `desktop/electron-release.json`, run `electron --ozone-platform=headless tests/desktop-window-smoke.cjs` on Linux to exercise the sandboxed window, the existing manager assets and a scoped read from the real private backend.
 
+The short Ubuntu push check runs `bash tests/ubuntu-desktop-launch.bash` on a disposable native Ubuntu 24.04 runner. It stages the fixed entry, the executable-specific AppArmor profile, and the checksum-verified Electron distribution. The short Windows push check reuses the Ubuntu WSL2 boot fixture and runs `tests/windows-desktop-launch.ps1` to launch the ordinary Ubuntu owner's backend through the guarded Windows entry. Both fixtures require disposable runners.
+
 Run `node tests/wsl-registration.cjs` to check complete WSL registration snapshots, owner and identity mismatches and proven absence. The native Windows job also reads the current user's registration store.
 
 Use Ubuntu 24.04, Node, Playwright Chromium and iproute2 with port 1234 free. Run as an ordinary user.

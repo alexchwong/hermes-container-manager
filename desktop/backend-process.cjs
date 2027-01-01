@@ -7,8 +7,12 @@ async function startBackend(command, args, { distribution, direct, version, cwd,
     const child = spawn(command, args, {
         cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
     });
+    let closed = false;
     const stopped = new Promise((resolve) => {
-        child.once('close', (code) => resolve(code));
+        child.once('close', (code) => {
+            closed = true;
+            resolve(code);
+        });
     });
     let session;
     let lost = false;
@@ -48,7 +52,7 @@ async function startBackend(command, args, { distribution, direct, version, cwd,
         closeInput();
         throw error;
     }
-    return { current: () => session, closeInput };
+    return { current: () => session, isStopped: () => closed, closeInput };
 }
 
 module.exports = { startBackend };

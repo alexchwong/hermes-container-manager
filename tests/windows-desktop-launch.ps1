@@ -19,6 +19,7 @@ New-Item -ItemType Directory -Path $root,$guard | Out-Null
 tar.exe -xf $zip -C $root
 Copy-Item desktop,hcm -Destination $root -Recurse
 Copy-Item VERSION -Destination $root
+Copy-Item hermes-config-manager-windows.ps1 -Destination $root
 $lock = Join-Path $guard 'package.lock'
 [IO.File]::WriteAllBytes($lock, [byte[]]@())
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -67,37 +68,69 @@ $id = ([guid]$registrations[0].PSChildName).ToString('D')
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class HcmWindowProbe {
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Rect { public int Left, Top, Right, Bottom; }
-    [DllImport("user32.dll")]
-    private static extern bool GetClientRect(IntPtr handle, out Rect rect);
-    public static bool IsManager(IntPtr handle) {
-        Rect r;
-        return handle != IntPtr.Zero && GetClientRect(handle, out r)
-            && r.Right - r.Left >= 1000 && r.Bottom - r.Top >= 650;
+    private delegate bool Visitor(IntPtr window, IntPtr state);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(Visitor visitor, IntPtr state);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr window, Visitor visitor, IntPtr state);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int limit);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int limit);
+    public static string Classify(int id) {
+        string result = "no-visible-window";
+        EnumWindows((window, state) => {
+            uint pid;
+            GetWindowThreadProcessId(window, out pid);
+            if (pid != id || !IsWindowVisible(window)) return true;
+            var text = new StringBuilder(512);
+            GetWindowText(window, text, text.Capacity);
+            if (text.ToString() != "Hermes Container Manager") return true;
+            text.Clear();
+            GetClassName(window, text, text.Capacity);
+            if (text.ToString().StartsWith("Chrome_WidgetWin_")) {
+                result = "manager";
+                return false;
+            }
+            result = "startup-dialog";
+            EnumChildWindows(window, (child, ignore) => {
+                text.Clear();
+                GetWindowText(child, text, text.Capacity);
+                string message = text.ToString();
+                if (message.Contains("startup message")) result = "invalid-readiness";
+                else if (message.Contains("within 15 seconds")) result = "readiness-timeout";
+                else if (message.Contains("backend closed")) result = "backend-closed";
+                else if (message.Contains("Windows status could not be refreshed")) result = "status-refresh";
+                return true;
+            }, IntPtr.Zero);
+            return true;
+        }, IntPtr.Zero);
+        return result;
     }
 }
 '@
 $start = Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$id" -PassThru
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $window = $null
+$observed = @()
 try {
     while ($watch.Elapsed.TotalSeconds -lt 30 -and !$start.HasExited) {
-        $window = Get-Process -Name electron -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -eq (Join-Path $root 'electron.exe') -and
-                           $_.MainWindowTitle -ceq 'Hermes Container Manager' -and
-                           [HcmWindowProbe]::IsManager($_.MainWindowHandle) } |
-            Select-Object -First 1
+        $owned = @(Get-Process -Name electron -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq (Join-Path $root 'electron.exe') })
+        $observed = @($owned | ForEach-Object { [HcmWindowProbe]::Classify($_.Id) })
+        $window = $owned | Where-Object { [HcmWindowProbe]::Classify($_.Id) -eq 'manager' } | Select-Object -First 1
         if ($window) { break }
         Start-Sleep -Milliseconds 250
     }
     if (!$window) {
-        throw "Native paired launcher did not display HCM (limit 30s, elapsed $($watch.Elapsed.TotalSeconds)s)."
+        $lockState = (wsl.exe -d $distro --exec sh -c 'p="$HOME/.local/state/hermes-config-manager/session.lock"; if [ ! -f "$p" ]; then echo absent; elif flock -n "$p" true; then echo released; else echo held; fi').Trim()
+        throw "Native paired launcher did not display HCM (limit 30s, elapsed $($watch.Elapsed.TotalSeconds)s, windows $($observed -join ','), backend lock $lockState)."
     }
     wsl.exe -d $distro --exec sh -ec 'p="$HOME/.local/state/hermes-config-manager/session.lock"; test -f "$p"; if flock -n "$p" true; then exit 1; else test "$?" = 1; fi'
     Write-Output 'PASS: guarded Windows launcher displayed HCM with the ordinary WSL backend holding the session lock'
 } finally {
-    if ($window -and !$window.HasExited) { Stop-Process -Id $window.Id -ErrorAction SilentlyContinue }
+    Get-Process -Name electron -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq (Join-Path $root 'electron.exe') } |
+        Stop-Process -ErrorAction SilentlyContinue
     if (!$start.HasExited) { Stop-Process -Id $start.Id -ErrorAction SilentlyContinue }
 }

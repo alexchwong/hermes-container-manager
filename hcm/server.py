@@ -1213,6 +1213,17 @@ class Handler(BaseHTTPRequestHandler):
                 if problem := display_problem(display_state(os.environ), "WSL2" in self.server.platform):
                     raise ValueError(problem)
                 args = [sys.executable, "-m", "hcm.desktop_client", str(self.server.workspace.state), role]
+                if self.server.desktop_tls is not None:
+                    # An independent guard belongs to this launch, so closing the
+                    # manager cannot release exclusion during Desktop teardown.
+                    private = "WSL2" in self.server.platform
+                    directory = (self.server.workspace.home / ".local/state/hcm-package" if private
+                                 else Path("/var/lib/hcm-package"))
+                    guard = [str(directory / "hcm-package-guard"), *(["--private"] if private else []), "--"]
+                    entry = ("import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
+                             "runpy.run_module('hcm.desktop_client',run_name='__main__',alter_sys=True)")
+                    args = [*guard, sys.executable, "-I", "-c", entry,
+                            str(Path(__file__).resolve().parent.parent), *args[3:]]
                 if self.server.desktop is not None:
                     args.append(str(self.server.desktop))
                 for key, flag in (("actionReference", "--action-reference"), ("switchReference", "--switch-reference")):

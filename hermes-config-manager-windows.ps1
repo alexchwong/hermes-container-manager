@@ -4,10 +4,11 @@ param(
     [Parameter(ParameterSetName='Setup', Mandatory)][switch]$Setup,
     [Parameter(ParameterSetName='Run', Mandatory)][switch]$Run,
     [Parameter(ParameterSetName='Open', Mandatory)][switch]$Open,
+    [Parameter(ParameterSetName='Status', Mandatory)][switch]$Status,
     [Parameter(ParameterSetName='Uninstall', Mandatory)][switch]$Uninstall,
     [Parameter(ParameterSetName='ManagedModel', Mandatory)][switch]$ManagedModel,
     [Parameter(ParameterSetName='Setup', Mandatory)][Parameter(ParameterSetName='Run', Mandatory)][Parameter(ParameterSetName='Open', Mandatory)]
-    [Parameter(ParameterSetName='Uninstall', Mandatory)]
+    [Parameter(ParameterSetName='Uninstall', Mandatory)][Parameter(ParameterSetName='Status', Mandatory)]
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')][string]$Distro
 )
 $ErrorActionPreference = 'Stop'
@@ -1247,43 +1248,22 @@ function Remove-MenuShortcut {
     }
 }
 
-function Test-SessionAddress([string]$line) {
-    return $line -cmatch '^http://127\.0\.0\.1:[0-9]{1,5}/#[A-Za-z0-9_-]{43}$'
-}
-
 function Open-ConfigManager {
-    # The private address travels only through this pipe. Standard input ends with this
-    # console, which stops the server inside WSL when the owner closes the window.
-    $bootstrap = @'
-import os
-import sys
-path = os.path.expanduser("~/.local/share/hermes-config-manager/hermes-config-manager")
-if not os.path.isfile(path):
-    sys.exit("Hermes Container Manager is not installed in this distribution. Extract its ZIP to ~/.local/share/hermes-config-manager and try again.")
-os.execv(path, [path, "--windows-session"])
-'@
-    $program = [Convert]::ToBase64String($utf8.GetBytes($bootstrap.Replace("`r`n", "`n")))
-    $start = [Diagnostics.ProcessStartInfo]::new($wsl)
-    $start.Arguments = "-d $Distro --exec python3 -c `"import base64,sys;sys.argv.pop(0);exec(base64.b64decode(sys.argv[0]))`" $program"
-    $start.UseShellExecute = $false
-    $start.RedirectStandardInput = $true
-    $start.RedirectStandardOutput = $true
-    Write-Output "Opening Hermes Container Manager in $Distro..."
-    $session = [Diagnostics.Process]::Start($start)
-    try {
-        $address = $session.StandardOutput.ReadLine()
-        if (-not (Test-SessionAddress $address)) {
-            throw 'Hermes Container Manager did not start. Read the message above. Check that Ubuntu starts with wsl --list --verbose, then try again.'
-        }
-        try { Start-Process $address }
-        catch { Write-Warning "The browser did not open. Open this private address yourself: $address" }
-        Write-Output 'Keep this window open. Closing it ends the session.'
-        while ($null -ne $session.StandardOutput.ReadLine()) { }
-        $session.WaitForExit()
-    } finally {
-        $session.StandardInput.Close()
-        if (-not $session.WaitForExit(5000)) { $session.Kill() }
-        $session.Dispose()
+    $entry = Join-Path $env:LOCALAPPDATA 'Programs\Hermes Container Manager\hcm-desktop.exe'
+    if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) {
+        throw 'Install the matching HCM desktop EXE, then open HCM in the intended Ubuntu distribution.'
+    }
+    $registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+    $registered = @(Get-ChildItem -LiteralPath $registry | Where-Object {
+        $properties = Get-ItemProperty -LiteralPath $_.PSPath
+        $properties.DistributionName -ieq $Distro -and $properties.Version -eq 2
+    })
+    if ($registered.Count -ne 1) {
+        throw 'The Ubuntu registration for this shortcut cannot be verified. Choose the intended distro from the installed HCM desktop entry.'
+    }
+    $id = ([guid]$registered[0].PSChildName).ToString('D')
+    if ($PSCmdlet.ShouldProcess($Distro, 'Open the installed HCM desktop application')) {
+        Start-Process -FilePath $entry -ArgumentList "--wsl-registration=$id"
     }
 }
 
@@ -1419,14 +1399,9 @@ with (path / "windows-lifetime.lock").open("a") as lock:
         Remove-Job -Job $keepJob -Force
     }
 } elseif ($Open) {
-    try {
-        if (-not (Test-Path -LiteralPath $record)) { throw 'Complete WSL setup with -Setup before opening Hermes Container Manager from the Start menu.' }
-        Open-ConfigManager
-    } catch {
-        Write-Warning $_.Exception.Message
-        [void](Read-Host 'Press Enter to close this window')
-        exit 1
-    }
+    Open-ConfigManager
+} elseif ($Status) {
+    if ($PSCmdlet.ShouldProcess($Distro, 'Refresh WSL status')) { Send-Status }
 } elseif ($Uninstall) {
     if (-not (Test-Path -LiteralPath $record)) { return }
     $saved = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json

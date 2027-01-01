@@ -106,6 +106,29 @@ class DesktopSessionTest(unittest.TestCase):
         except subprocess.TimeoutExpired:
             self.fail(f"Native quit timed out after {time.monotonic() - started:.2f}s (limit 5s)")
 
+    def test_quit_refuses_unverified_durable_work(self):
+        record = self.state / ("privilege-" + "a" * 64 + ".json")
+        record.touch(mode=0o600)
+        record.write_text('{"status":"pending"}')
+        request = (f"POST /api/native/quit HTTP/1.0\r\nHost: {self.authority}\r\n"
+                   f"Origin: hcm://desktop\r\nX-HCM-Token: {self.ready['token']}\r\n"
+                   "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+        self.assertEqual(self.request(request), 409)
+        self.assertEqual(json.loads(record.read_text())["status"], "pending")
+
+    def test_parent_eof_waits_for_an_admitted_connection(self):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        with socket.create_connection(("127.0.0.1", self.ready["port"]), timeout=5) as connection:
+            with context.wrap_socket(connection) as peer:
+                self.backend.stdin.close()
+                request = (f"GET /api/workflow/result HTTP/1.0\r\nHost: {self.authority}\r\n"
+                           f"Origin: hcm://desktop\r\nX-HCM-Token: {self.ready['token']}\r\n\r\n")
+                peer.sendall(request.encode("ascii"))
+                with peer.makefile("rb") as response:
+                    self.assertEqual(int(response.readline().split()[1]), 200)
+
     @unittest.skipUnless(shutil.which("node"), "Node is required for the desktop host connection")
     def test_node_checks_the_pipe_pin_before_sending_the_request(self):
         probe = r"""

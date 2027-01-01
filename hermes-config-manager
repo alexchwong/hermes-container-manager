@@ -1,5 +1,13 @@
 #!/bin/sh
 set -eu
+if [ "$#" -eq 0 ]; then
+    native=/usr/lib/hermes-container-manager/hcm-desktop
+    if [ -x "$native" ]; then
+        exec "$native"
+    fi
+    echo 'Install the matching HCM desktop DEB, then start Hermes Container Manager from your application menu.' >&2
+    exit 1
+fi
 cd -- "$(dirname -- "$0")"
 if ! command -v python3 >/dev/null || ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
     echo 'HCM needs Python 3.12 or later. On Ubuntu 24.04 or later, run sudo apt install python3 python3-yaml and restart HCM.' >&2
