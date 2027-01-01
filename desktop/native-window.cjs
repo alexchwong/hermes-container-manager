@@ -4,9 +4,9 @@ const { BrowserWindow, dialog, ipcMain, protocol, session } = require('electron'
 const { randomBytes } = require('node:crypto');
 const { lstat, readFile } = require('node:fs/promises');
 const path = require('node:path');
-const { importAppImage, importPortableZip, receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile } = require('./session-request.cjs');
+const { importAppImage, importBackupKey, importPortableZip, receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile } = require('./session-request.cjs');
 const { archiveRoute, downloadRoute, storeRoute } = require('./store-routes.cjs');
-const { linuxOutput, windowsOutput, windowsOutputParent } = require('./native-output.cjs');
+const { linuxOutput, windowsOutput, windowsOutputParent, windowsReadBackupKey } = require('./native-output.cjs');
 const { openSelection, sameFile, StoreSelections } = require('./store-selection.cjs');
 
 const ORIGIN = 'hcm://desktop';
@@ -179,6 +179,7 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
                 if (result.payload.source !== localSource.reference || pathInput !== localSource) {
                     return { status: 409, payload: { error: 'The selected file changed. Review it again.' } };
                 }
+                localSource.review = result.payload.code;
                 result.payload.source = localSource.id;
             }
             return result;
@@ -188,29 +189,41 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             complete?.();
         }
     });
-    ipcMain.handle(INPUT_PICK, async (event, consumer, operation) => {
+    ipcMain.handle(INPUT_PICK, async (event, consumer, operation, review) => {
         const current = getSession();
         const isCurrent = () => current && getSession() === current && trustedFrame(event);
         const appimage = consumer === 'appimage';
+        const backupKey = consumer === 'backup-key';
+        const backup = pathInput;
+        const reviewedBackup = backup?.session === current && backup?.consumer === 'portable-zip' &&
+            backup.operation === operation && backup.review === review && backup.expires > Date.now() &&
+            typeof review === 'string' && /^[a-f0-9]{64}$/.test(review);
         const supported = appimage ? operation !== 'recover' && DESKTOP_OPERATIONS.includes(operation) :
-            consumer === 'portable-zip' && ZIP_OPERATIONS.includes(operation);
+            ZIP_OPERATIONS.includes(operation) && (consumer === 'portable-zip' || backupKey && reviewedBackup);
         if (!isCurrent() || choosingPathInput || !supported) return { status: 'refused' };
         const complete = startFileActivity?.();
         if (startFileActivity && !complete) return { status: 'refused', message: 'Finish the pending session change first.' };
         choosingPathInput = true;
         let handle;
+        let keyBytes;
         try {
+            const filters = appimage ? [{ name: 'Official Linux AppImage', extensions: ['AppImage'] }] :
+                backupKey ? [{ name: 'Private backup key', extensions: ['json'] }] : [{ name: 'Portable backup', extensions: ['zip'] }];
             const selected = await dialog.showOpenDialog(window, {
-                properties: ['openFile'], filters: appimage ?
-                    [{ name: 'Official Linux AppImage', extensions: ['AppImage'] }] : [{ name: 'Portable backup', extensions: ['zip'] }],
+                properties: ['openFile'], filters,
             });
             if (selected.canceled) return { status: 'cancelled' };
             const filename = selected.filePaths[0];
             if (!isCurrent() || !filename || !path.isAbsolute(filename)) return { status: 'refused' };
             const name = path.basename(filename);
-            const maximum = appimage ? 2n * 1024n ** 3n : (1n << 63n) - 1n;
+            const maximum = appimage ? 2n * 1024n ** 3n : backupKey ? 1024n : (1n << 63n) - 1n;
             let selection;
-            if (process.platform === 'win32') {
+            if (process.platform === 'win32' && backupKey) {
+                const launcher = path.join(path.dirname(process.execPath), 'hcm-desktop.exe');
+                keyBytes = await windowsReadBackupKey(launcher, filename);
+                if (!keyBytes) return { status: 'refused', message: 'Choose the original key file with a private owner-only Windows file ACL.' };
+                selection = { bytes: keyBytes, size: BigInt(keyBytes.length) };
+            } else if (process.platform === 'win32') {
                 const opened = await openSelection(filename, null, maximum);
                 handle = opened.handle;
                 selection = { handle, size: opened.stat.size,
@@ -226,16 +239,19 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
                 return { status: 'refused', message: 'Choose a nonempty file within the supported size.' };
             }
             const reference = randomBytes(32).toString('hex');
-            const receive = appimage ? importAppImage : importPortableZip;
-            const result = await receive(current, reference, operation, name, selection, isCurrent);
+            const receive = appimage ? importAppImage : backupKey ? importBackupKey : importPortableZip;
+            const stillReviewed = () => isCurrent() && (!backupKey || pathInput === backup && backup.review === review);
+            const result = await receive(current, reference, operation, name, { ...selection, review }, stillReviewed);
             if (result.status !== 201 || result.payload.status !== 'selected' || !isCurrent()) {
                 return { status: 'refused', message: 'The selected file could not be verified. Check available space and choose it again.' };
             }
+            if (backupKey) return { status: 'selected', id: randomBytes(24).toString('hex'), name };
             pathInput = { id: randomBytes(24).toString('hex'), reference, session: current, consumer, operation, expires: Date.now() + 600000 };
             return { status: 'selected', id: pathInput.id, name };
         } catch {
             return { status: 'refused', message: 'Choose a matching regular file from a normal local folder.' };
         } finally {
+            keyBytes?.fill(0);
             if (handle) await handle.close().catch(() => {});
             choosingPathInput = false;
             complete?.();

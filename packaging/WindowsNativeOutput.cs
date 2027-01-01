@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -70,6 +71,82 @@ namespace Hcm.Packaging
             }
         }
 
+        internal static int ReadBackupKey()
+        {
+            if (GetFileType(GetStdHandle(-10)) != Pipe || GetFileType(GetStdHandle(-11)) != Pipe) return 1;
+            try
+            {
+                using (Stream input = Console.OpenStandardInput())
+                using (Stream output = Console.OpenStandardOutput())
+                using (var identity = WindowsIdentity.GetCurrent())
+                {
+                    string path = LocalPath(Utf8.GetString(Convert.FromBase64String(ReadLine(input, 16384))));
+                    if (input.ReadByte() != -1) return 1;
+                    using (var parent = new ParentLease(Path.GetDirectoryName(path), identity.User, false))
+                    using (SafeFileHandle handle = WindowsPackageGuard.CreateFileW(path, GenericRead | ReadControl,
+                        1, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+                    {
+                        Identify(handle, false);
+                        VerifyPrivateKey(handle, identity.User);
+                        using (var file = new FileStream(handle, FileAccess.Read))
+                        {
+                            long size = file.Length;
+                            if (size < 1 || size > 1024) return 1;
+                            var bytes = new byte[(int)size];
+                            try
+                            {
+                                int offset = 0;
+                                while (offset < bytes.Length)
+                                {
+                                    int count = file.Read(bytes, offset, bytes.Length - offset);
+                                    if (count == 0) return 1;
+                                    offset += count;
+                                }
+                                if (file.ReadByte() != -1) return 1;
+                                output.Write(bytes, 0, bytes.Length);
+                                output.Flush();
+                            }
+                            finally { Array.Clear(bytes, 0, bytes.Length); }
+                        }
+                    }
+                }
+                return 0;
+            }
+            catch (Exception error)
+            {
+                if (!(error is IOException || error is ArgumentException || error is UnauthorizedAccessException ||
+                      error is FormatException || error is NotSupportedException)) throw;
+                return 1;
+            }
+        }
+
+        private static void VerifyPrivateKey(SafeFileHandle handle, SecurityIdentifier owner)
+        {
+            const uint ownerAndDacl = 5;
+            IntPtr actualOwner, acl, descriptor;
+            uint status = GetSecurityInfo(handle, 1, ownerAndDacl, out actualOwner, IntPtr.Zero,
+                                          out acl, IntPtr.Zero, out descriptor);
+            try
+            {
+                if (status != 0 || descriptor == IntPtr.Zero || acl == IntPtr.Zero || actualOwner == IntPtr.Zero ||
+                    !owner.Equals(new SecurityIdentifier(actualOwner))) throw new IOException();
+                uint length = GetSecurityDescriptorLength(descriptor);
+                if (length == 0 || length > 65536) throw new IOException();
+                var binary = new byte[(int)length];
+                Marshal.Copy(descriptor, binary, 0, binary.Length);
+                var security = new RawSecurityDescriptor(binary, 0);
+                if (security.DiscretionaryAcl == null) throw new IOException();
+                foreach (GenericAce entry in security.DiscretionaryAcl)
+                {
+                    QualifiedAce ace = entry as QualifiedAce;
+                    if (ace == null || (ace.AceQualifier != AceQualifier.AccessDenied &&
+                        (ace.AceQualifier != AceQualifier.AccessAllowed || !owner.Equals(ace.SecurityIdentifier))))
+                        throw new IOException();
+                }
+            }
+            finally { if (descriptor != IntPtr.Zero) LocalFree(descriptor); }
+        }
+
         private static string LocalPath(string supplied)
         {
             string path = Path.GetFullPath(supplied);
@@ -94,7 +171,7 @@ namespace Hcm.Packaging
             internal readonly string Id;
             internal SafeFileHandle Handle { get { return handles[handles.Count - 1]; } }
 
-            internal ParentLease(string path, SecurityIdentifier owner)
+            internal ParentLease(string path, SecurityIdentifier owner, bool output = true)
             {
                 PathName = path;
                 string ancestor = Path.GetPathRoot(path);
@@ -104,13 +181,13 @@ namespace Hcm.Packaging
                     {
                         if (part.Length != 0) ancestor = Path.Combine(ancestor, part);
                         bool final = String.Equals(ancestor, path, StringComparison.OrdinalIgnoreCase);
-                        uint access = ReadAttributes | (final ? ReadControl | GenericWrite : 0);
+                        uint access = ReadAttributes | (final && output ? ReadControl | GenericWrite : 0);
                         SafeFileHandle handle = WindowsPackageGuard.CreateFileW(ancestor, access, ShareReadWrite,
                             IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics, IntPtr.Zero);
                         handles.Add(handle);
                         Identify(handle, true);
                     }
-                    WindowsPackageGuard.VerifyOwner(Handle, owner);
+                    if (output) WindowsPackageGuard.VerifyOwner(Handle, owner);
                     const int capacity = 32;
                     var filesystem = new StringBuilder(capacity);
                     uint serial, maximum, capabilities;
@@ -348,5 +425,10 @@ namespace Hcm.Packaging
         private static extern bool GetDiskFreeSpaceExW(string path, out ulong available, out ulong total, out ulong free);
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string text, uint version, out IntPtr descriptor, out uint size);
+        [DllImport("advapi32.dll")]
+        private static extern uint GetSecurityInfo(SafeFileHandle handle, uint type, uint information,
+            out IntPtr owner, IntPtr group, out IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
+        [DllImport("advapi32.dll")]
+        private static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
     }
 }

@@ -39,11 +39,26 @@ $launcher = Join-Path $root 'hcm-desktop.exe'
 
 $export = Join-Path $env:RUNNER_TEMP 'hcm-private-output'
 New-Item -ItemType Directory -Path $export | Out-Null
+$privateKey = Join-Path $export 'fixture-private-key.json'
+$sharedKey = Join-Path $export 'fixture-shared-key.json'
+[IO.File]::WriteAllText($privateKey, 'synthetic key material')
+[IO.File]::WriteAllText($sharedKey, 'synthetic key material')
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 try {
     $acl = Get-Acl -LiteralPath $export
     $acl.SetOwner($identity.User)
     Set-Acl -LiteralPath $export -AclObject $acl
+    foreach ($key in $privateKey,$sharedKey) {
+        $acl = New-Object Security.AccessControl.FileSecurity
+        $acl.SetOwner($identity.User)
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($identity.User, 'FullControl', 'Allow'))
+        if ($key -ceq $sharedKey) {
+            $everyone = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($everyone, 'Read', 'Allow'))
+        }
+        Set-Acl -LiteralPath $key -AclObject $acl
+    }
 } finally { $identity.Dispose() }
 $env:HCM_CI_OUTPUT_LAUNCHER = $launcher
 $env:HCM_CI_OUTPUT_FOLDER = $export
@@ -54,9 +69,14 @@ try {
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { windowsOutput, windowsOutputParent } = require('./desktop/native-output.cjs');
+const { windowsOutput, windowsOutputParent, windowsReadBackupKey } = require('./desktop/native-output.cjs');
 (async () => {
     const launcher = process.env.HCM_CI_OUTPUT_LAUNCHER;
+    const privateKey = await windowsReadBackupKey(launcher, path.join(process.env.HCM_CI_OUTPUT_FOLDER, 'fixture-private-key.json'));
+    assert.ok(privateKey && privateKey.equals(Buffer.from('synthetic key material')), 'The fixed launcher did not read the private key fixture.');
+    privateKey.fill(0);
+    assert.equal(await windowsReadBackupKey(launcher, path.join(process.env.HCM_CI_OUTPUT_FOLDER, 'fixture-shared-key.json')), null);
+    console.log('PASS: the fixed launcher read the private key fixture and refused the shared ACL');
     const destination = path.join(process.env.HCM_CI_OUTPUT_FOLDER, 'fixture.txt');
     const parent = await windowsOutputParent(launcher, destination);
     assert.ok(parent, 'The private NTFS folder could not be verified.');

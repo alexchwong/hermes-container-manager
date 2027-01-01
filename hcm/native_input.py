@@ -53,7 +53,7 @@ def open_selected(path, size, identity, *, owner_only=False):
         with os.fdopen(descriptor, "rb") as source:
             info = os.fstat(descriptor)
             if (not stat.S_ISREG(info.st_mode) or info.st_size != size or file_identity(info) != identity
-                    or owner_only and (info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077)):
+                    or owner_only and (info.st_uid != os.getuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600)):
                 raise ValueError("The selected file changed or does not have the required privacy.")
             yield source
             end = os.fstat(descriptor)
@@ -74,6 +74,7 @@ class SelectedInput:
     identity: list | None = None
     spool: object = None
     review: str | None = None
+    proof: str | None = None
 
     @contextmanager
     def open(self):
@@ -153,6 +154,21 @@ def portable_review(source):
     return {"summary": summary, "digest": digest}
 
 
+def reviewed_key(source, key_id, proof=None):
+    from hcm.backup_envelope import decode_key
+
+    source.seek(0)
+    value = source.read(1025)
+    try:
+        decoded = decode_key(value)
+    except (ValueError, RecursionError):
+        raise ValueError("Choose the original private backup key for the reviewed ZIP.") from None
+    digest = sha256(value).hexdigest()
+    if decoded["id"] != key_id or (proof and not hmac.compare_digest(digest, proof)):
+        raise ValueError("The backup key does not match the reviewed selection.")
+    return value, digest
+
+
 def transfer_address(code):
     if not isinstance(code, str) or not re.fullmatch(r"[a-f0-9]{64}", code):
         raise ValueError("The private terminal transfer reference is invalid.")
@@ -174,28 +190,40 @@ def transfer_listener(code):
         yield listener
 
 
-def send_input(listener, source):
+def send_input(listener, source, key=None, proof=None):
     with listener.accept()[0] as connection:
         peer_owner(connection)
-        if socket.send_fds(connection, [b"portable-zip"], [source.fileno()]) != 12:
+        data = b"portable-zip" if key is None else b"portable-zip+key:" + proof.encode("ascii")
+        descriptors = [source.fileno()] if key is None else [source.fileno(), key.fileno()]
+        if socket.send_fds(connection, [data], descriptors) != len(data):
             raise ValueError("The private portable ZIP transfer did not complete.")
 
 
 @contextmanager
 def terminal_input(code):
+    from contextlib import ExitStack
+
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
         connection.settimeout(15)
         connection.connect(transfer_address(code))
         peer_owner(connection)
-        message, descriptors, flags, _ = socket.recv_fds(connection, 32, 1, socket.MSG_CMSG_CLOEXEC)
+        message, descriptors, flags, _ = socket.recv_fds(connection, 128, 2, socket.MSG_CMSG_CLOEXEC)
     try:
-        if message != b"portable-zip" or len(descriptors) != 1 or flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC):
+        keyed = re.fullmatch(b"portable-zip\\+key:([a-f0-9]{64})", message)
+        if (not keyed and message != b"portable-zip" or len(descriptors) != (2 if keyed else 1)
+                or flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC)):
             raise ValueError("The private terminal did not receive the reviewed portable ZIP.")
-        descriptor = descriptors.pop()
-        with os.fdopen(descriptor, "rb") as source:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        with ExitStack() as files:
+            source = files.enter_context(os.fdopen(descriptors.pop(0), "rb"))
+            key = files.enter_context(os.fdopen(descriptors.pop(0), "rb")) if keyed else None
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 raise ValueError("The private terminal did not receive an ordinary portable ZIP.")
-            yield source
+            if key is not None:
+                info = os.fstat(key.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600
+                        or not 0 < info.st_size <= LIMITS["backup-key"]):
+                    raise ValueError("The private terminal did not receive the reviewed backup key.")
+            yield source, key, keyed[1].decode("ascii") if keyed else None
     finally:
         for descriptor in descriptors:
             os.close(descriptor)

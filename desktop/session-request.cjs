@@ -139,10 +139,11 @@ async function exchange(session, route, body, isCurrent, transfer, upload, input
                 'X-HCM-Upload-Approval: ' + upload.approval, 'X-HCM-Source-SHA256: ' + upload.digest);
         }
         if (input) {
-            const length = input.handle ? BigInt(input.size) : null;
+            const length = input.handle || input.bytes ? BigInt(input.size) : null;
             envelope.push('X-HCM-Transfer-Reference: ' + input.reference, 'X-HCM-Transfer-Direction: import',
                 'X-HCM-Transfer-Consumer: ' + input.consumer, 'X-HCM-Transfer-Operation: ' + input.operation);
-            if (input.handle) {
+            if (input.review) envelope.push('X-HCM-Transfer-Review: ' + input.review);
+            if (length !== null) {
                 envelope.push('Content-Type: application/octet-stream', 'Content-Length: ' + (length + 65n),
                     'X-HCM-Transfer-Length: ' + length, 'X-HCM-Transfer-Name: ' + input.encodedName);
             }
@@ -160,7 +161,11 @@ async function exchange(session, route, body, isCurrent, transfer, upload, input
             }
             if (sent !== upload.size) throw new Error('The exact selected file could not be read.');
         }
-        if (input?.handle) {
+        if (input?.bytes) {
+            const proof = createHash('sha256').update(input.bytes).digest('hex');
+            socket.write(input.bytes);
+            socket.end(proof + '\n');
+        } else if (input?.handle) {
             const digest = createHash('sha256');
             const length = BigInt(input.size);
             let sent = 0n;
@@ -201,12 +206,21 @@ async function importPortableZip(session, reference, operation, name, selection,
 }
 
 function importPathInput(session, reference, consumer, operation, name, selection, isCurrent) {
-    const body = selection.handle ? null : Buffer.from(JSON.stringify({
+    const body = selection.handle || selection.bytes ? null : Buffer.from(JSON.stringify({
         name, path: selection.path, size: String(selection.size), identity: selection.identity,
     }), 'utf8');
     return exchange(session, '/api/transfers/import', body, isCurrent, undefined, undefined, {
         ...selection, reference, consumer, operation, encodedName: Buffer.from(name, 'utf8').toString('base64'),
     });
+}
+
+async function importBackupKey(session, reference, operation, name, selection, isCurrent) {
+    if (!/^[a-f0-9]{64}$/.test(reference) || !/^[a-f0-9]{64}$/.test(selection.review) ||
+        !['portable-inspect', 'portable-restore'].includes(operation) || typeof name !== 'string' ||
+        !name || /[\\/:\p{C}]/u.test(name) || Buffer.byteLength(name) > 255) {
+        throw new Error('Choose the original backup key for the reviewed ZIP.');
+    }
+    return importPathInput(session, reference, 'backup-key', operation, name, selection, isCurrent);
 }
 
 async function receiveStoreDownload(session, store, relative, source, createOutput, isCurrent) {
@@ -264,4 +278,4 @@ async function uploadStoreFile(session, store, relative, approval, selected, isC
     return exchange(session, route, null, isCurrent, undefined, { ...selected, approval });
 }
 
-module.exports = { importAppImage, importPortableZip, receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile };
+module.exports = { importAppImage, importBackupKey, importPortableZip, receiveStoreArchive, receiveStoreDownload, reviewStoreUpload, sessionRequest, uploadStoreFile };

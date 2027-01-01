@@ -112,4 +112,36 @@ function windowsOutput(launcher, path, parent, length, digest) {
     return streamingOutput(call, [Buffer.from(path, 'utf8').toString('base64'), parent, length].join('\t') + '\n', digest);
 }
 
-module.exports = { linuxOutput, windowsOutput, windowsOutputParent };
+function windowsReadBackupKey(launcher, path) {
+    return new Promise((resolve) => {
+        const child = spawn(launcher, ['--read-backup-key'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+        const buffer = Buffer.alloc(1024);
+        let length = 0;
+        let valid = true;
+        const deadline = setTimeout(() => child.kill(), 10000);
+        child.on('error', () => { valid = false; });
+        child.stdin.on('error', () => { valid = false; });
+        child.stdout.on('error', () => { valid = false; });
+        child.stdout.on('data', (bytes) => {
+            if (valid && length + bytes.length <= buffer.length) {
+                bytes.copy(buffer, length);
+                length += bytes.length;
+            } else {
+                valid = false;
+            }
+            bytes.fill(0);
+        });
+        child.once('close', (status) => {
+            clearTimeout(deadline);
+            if (valid && status === 0 && length > 0) {
+                resolve(buffer.subarray(0, length));
+            } else {
+                buffer.fill(0);
+                resolve(null);
+            }
+        });
+        child.stdin.end(Buffer.from(path, 'utf8').toString('base64') + '\n');
+    });
+}
+
+module.exports = { linuxOutput, windowsOutput, windowsOutputParent, windowsReadBackupKey };

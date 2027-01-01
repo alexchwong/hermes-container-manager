@@ -1192,11 +1192,6 @@ def read_privilege_review(record):
 
 
 def run(state, code):
-    with ExitStack() as transfers:
-        return run_claimed(state, code, transfers)
-
-
-def run_claimed(state, code, transfers):
     if os.getuid() == 0 or not sys.stdin.isatty() or not sys.stdout.isatty():
         return 1
     private_directory(state)
@@ -1232,18 +1227,22 @@ def run_claimed(state, code, transfers):
 
     if not matches_review():
         return 1
+    transfers = ExitStack()
     try:
-        selected_source = transfers.enter_context(native_input.terminal_input(code)) if reviewed.get("nativeSource") else None
+        selected_source, selected_key, key_proof = (transfers.enter_context(native_input.terminal_input(code))
+                                                    if reviewed.get("nativeSource") else (None, None, None))
         plan = current_plan(state, reviewed, selected_source) if selected_source else current_plan(state, reviewed)
         if plan != reviewed:
             raise ValueError(plan_change(reviewed, plan))
     except (ValueError, OSError) as error:
+        transfers.close()
         if matches_review():
             write_record(record, {"status": "refused", "plan": reviewed, "completed": [],
                                   "message": str(error) if isinstance(error, ValueError) else
                                   "The reviewed terminal input could not be received. Choose the backup again."}, durable=True)
         return 1
     if not matches_review():
+        transfers.close()
         return 1
     result = {"status": "failed", "completed": [], "remaining": list(plan["actions"]),
               "commands": plan["diagnostics"] + plan["argv"],
@@ -1268,7 +1267,18 @@ def run_claimed(state, code, transfers):
                 key = backup_envelope.read_key(backup_envelope.key_path(home), owner)
             except (FileNotFoundError, backup_envelope.BackupKeyError):
                 key = None
-            if key is None or key["id"] != key_id:
+            if selected_key:
+                key_bytes, _ = native_input.reviewed_key(selected_key, key_id, key_proof)
+                directory = Path(transfers.enter_context(tempfile.TemporaryDirectory(prefix=".hcm-key-", dir=state)))
+                selected = directory / "key.json"
+                descriptor = os.open(selected, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(descriptor, "wb") as destination:
+                    destination.write(key_bytes)
+                    destination.flush()
+                    os.fsync(destination.fileno())
+                backup_key_selection = state / f"backup-key-{plan['nonce']}.json"
+                write_record(backup_key_selection, str(selected))
+            elif key is None or key["id"] != key_id:
                 if selected_source:
                     raise ValueError("The original backup key is missing. Restore it to the original owner's private backup key location before reviewing the ZIP again.")
                 answer = input(f"Absolute path to backup key {key_id} (Enter cancels): ")
@@ -1574,6 +1584,7 @@ def run_claimed(state, code, transfers):
             result["message"] = "The encrypted backup was saved. " + result["message"]
         if backup_key_selection is not None:
             backup_key_selection.unlink(missing_ok=True)
+        transfers.close()
         if plan.get("operation") in PROVIDER_OPERATIONS:
             result["providerFinished"] = True
         try:

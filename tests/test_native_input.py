@@ -9,10 +9,12 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
+from hcm import backup_envelope
 from hcm.desktop_client import HERMES_ASSETS
 from hcm.desktop_session import session_tls
-from hcm.native_input import file_identity, input_length, local_input, send_input, terminal_input, transfer_listener
+from hcm.native_input import file_identity, input_length, local_input, reviewed_key, send_input, terminal_input, transfer_listener
 from hcm.server import LocalServer
 
 
@@ -55,13 +57,100 @@ class NativeInputTest(unittest.TestCase):
             thread = threading.Thread(target=send_input, args=(listener, source))
             thread.start()
             try:
-                with terminal_input(code) as reviewed:
+                with terminal_input(code) as (reviewed, key, proof):
+                    self.assertIsNone(key)
+                    self.assertIsNone(proof)
                     self.assertEqual(reviewed.read(), b"private fixture")
                     with self.assertRaises(OSError):
                         os.write(reviewed.fileno(), b"x")
             finally:
                 thread.join(3)
             self.assertFalse(thread.is_alive())
+
+    def test_terminal_backup_key_is_separate_and_bound_to_reviewed_bytes(self):
+        archive = self.root / "external.zip"
+        archive.write_bytes(b"archive")
+        key_file = self.root / "key.json"
+        key_id = "a" * 32
+        key_file.write_text(json.dumps({"format": 1, "id": key_id, "key": "b" * 64}))
+        key_file.chmod(0o600)
+        code = "f" * 64
+        with transfer_listener(code) as listener, archive.open("rb") as source, key_file.open("rb") as key:
+            raw, proof = reviewed_key(key, key_id)
+            thread = threading.Thread(target=send_input, args=(listener, source, key, proof))
+            thread.start()
+            try:
+                with terminal_input(code) as (received_archive, received_key, received_proof):
+                    self.assertEqual(received_archive.read(), b"archive")
+                    self.assertEqual(reviewed_key(received_key, key_id, received_proof), (raw, proof))
+                    with self.assertRaises(ValueError):
+                        reviewed_key(received_key, key_id, "d" * 64)
+            finally:
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the pinned transfer transport")
+    def test_backup_key_import_requires_the_matching_live_zip_review(self):
+        key_id = "a" * 32
+        summary = {"format": backup_envelope.FORMAT, "id": "b" * 32, "created": 0, "owner": "fixture",
+                   "versions": {"hcm": "0.1.0-dev", "agent": "1.0.0", "desktop": None},
+                   "profiles": {"cloud": [], "local": []}, "areas": dict.fromkeys(backup_envelope.AREAS, 0),
+                   "excluded": 0, "dropped": 0, "returns": backup_envelope.RETURN_CHANGES,
+                   "signIns": [], "keyId": key_id}
+        archive = self.root / "fixture.zip"
+        with ZipFile(archive, "w") as zip_file:
+            zip_file.writestr("about.json", json.dumps(summary))
+            zip_file.writestr("data.zip.gpg", b"fixture only")
+        context, pin = session_tls()
+        server = self.enterContext(LocalServer(self.root, self.state, "Ubuntu WSL2", desktop_tls=context))
+        self.enterContext(patch("hcm.server.privileged_terminal", return_value="/usr/bin/xterm"))
+        listener = threading.Thread(target=server.serve_forever)
+        listener.start()
+        self.addCleanup(listener.join, 3)
+        self.addCleanup(server.shutdown)
+        script = """
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const {importBackupKey, importPortableZip, sessionRequest} = require('./desktop/session-request.cjs');
+const {session, path, keyId} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const post = (route, body) => sessionRequest(session, '/api/' + route, body);
+const operation = 'portable-inspect';
+const archive = 'a'.repeat(64);
+async function upload(reference, review, id) {
+    const bytes = Buffer.from(JSON.stringify({format: 1, id, key: 'c'.repeat(64)}));
+    try {
+        return await importBackupKey(session, reference.repeat(64), operation, 'fixture.json',
+            {bytes, size: bytes.length, review});
+    } finally {
+        bytes.fill(0);
+    }
+}
+async function main() {
+    const handle = await fs.open(path, 'r');
+    try {
+        assert.equal((await importPortableZip(session, archive, operation, 'fixture.zip',
+            {handle, size: (await handle.stat()).size, unchanged: async () => true})).status, 201);
+    } finally {
+        await handle.close();
+    }
+    const result = await post('managed/plan', {operation, source: archive});
+    assert.equal(result.status, 200, JSON.stringify(result));
+    const plan = result.payload;
+    assert.equal(plan.nativeKeyRequired, true);
+    assert.equal((await upload('b', 'f'.repeat(64), keyId)).status, 409);
+    assert.equal((await upload('c', plan.code, 'd'.repeat(32))).status, 409);
+    assert.deepEqual(await upload('d', plan.code, keyId), {status: 201, payload: {status: 'selected'}});
+    assert.equal((await post('transfers/discard', {reference: archive})).status, 200);
+    assert.equal((await upload('e', plan.code, keyId)).status, 409);
+}
+main().catch((error) => { process.stderr.write(error.stack); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-e", script], text=True, capture_output=True, timeout=15,
+                                input=json.dumps({"session": {"port": server.server_port, "token": server.token,
+                                                             "certificateSha256": pin},
+                                                  "path": str(archive), "keyId": key_id}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(server.native_inputs, {})
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for the pinned transfer transport")
     def test_appimage_transfer_is_bound_to_review_and_single_use(self):

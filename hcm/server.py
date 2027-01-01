@@ -499,7 +499,7 @@ def reserve_native_terminal(server, plan, record, family, step, deadline):
     return request, job, identity, saved
 
 
-def dispatch_native_terminal(server, reservation, record, plan, terminal, recheck, selected=None):
+def dispatch_native_terminal(server, reservation, record, plan, terminal, recheck, selected=None, selected_key=None):
     request, job, identity, saved = reservation
     try:
         if not server.terminal_attention.wait(request):
@@ -517,6 +517,7 @@ def dispatch_native_terminal(server, reservation, record, plan, terminal, rechec
                     raise ValueError("The terminal review changed. Rescan and review the operation again.")
                 if selected:
                     source = transfer.enter_context(selected.open())
+                    key_stream = transfer.enter_context(selected_key.open()) if selected_key else None
                     listener = transfer.enter_context(native_input.transfer_listener(code))
                 with server.native_admission:
                     if server.native_stopping or not server.terminal_attention.begin(request):
@@ -526,7 +527,7 @@ def dispatch_native_terminal(server, reservation, record, plan, terminal, rechec
                     job.process = subprocess.Popen(lifecycle_command(server, server.workspace.state, code, terminal))
             try:
                 if selected:
-                    native_input.send_input(listener, source)
+                    native_input.send_input(listener, source, key_stream, selected_key.proof if selected_key else None)
             finally:
                 job.process.wait()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -544,6 +545,8 @@ def dispatch_native_terminal(server, reservation, record, plan, terminal, rechec
     finally:
         if selected:
             selected.close()
+        if selected_key:
+            selected_key.close()
         job.finished = True
         server.terminal_attention.finish(request)
 
@@ -651,7 +654,7 @@ class LocalServer(ThreadingHTTPServer):
         self.native_exit_locks = ExitStack()
         self.native_inputs = {}
         self.native_input_references = set()
-        self.native_input_timer = None
+        self.native_input_timers = {}
         self.terminal_attention = TerminalAttention()
         self.desktop_processes = {}
         self.file_client = managed_files.FileClient(state)
@@ -691,13 +694,14 @@ class LocalServer(ThreadingHTTPServer):
         entry = self.native_inputs.pop(reference, None)
         if entry:
             entry[1].close()
-            if self.native_input_timer:
-                self.native_input_timer.cancel()
-                self.native_input_timer = None
+            self.native_input_timers.pop(reference).cancel()
         for family in ("desktop", "managed"):
             saved = self.plans.get(family)
             if saved and saved[1].get("source") == reference:
                 del self.plans[family]
+                for identifier, (_, item) in list(self.native_inputs.items()):
+                    if item.consumer == "backup-key" and item.review == saved[0]:
+                        self.discard_native_input(identifier)
 
     def reviewed_native_input(self, reference, operation, consumer="appimage"):
         entry = self.native_inputs.get(reference) if isinstance(reference, str) else None
@@ -707,10 +711,15 @@ class LocalServer(ThreadingHTTPServer):
 
     def consume_native_input(self, reference):
         _, entry = self.native_inputs.pop(reference)
-        if self.native_input_timer:
-            self.native_input_timer.cancel()
-            self.native_input_timer = None
+        self.native_input_timers.pop(reference).cancel()
         return entry
+
+    def has_default_backup_key(self, plan):
+        key_id = plan["backupReview"]["summary"]["keyId"]
+        try:
+            return backup_envelope.read_key(backup_envelope.key_path(self.workspace.home), os.getuid())["id"] == key_id
+        except (OSError, backup_envelope.BackupKeyError):
+            return False
 
     def process_request_thread(self, request, address):
         if self.desktop_tls is None:
@@ -806,8 +815,9 @@ class LocalServer(ThreadingHTTPServer):
             self.open_recovery_details(None)
             super().server_close()
         finally:
-            if self.native_input_timer:
-                self.native_input_timer.cancel()
+            for timer in self.native_input_timers.values():
+                timer.cancel()
+            self.native_input_timers.clear()
             for _, item in self.native_inputs.values():
                 item.close()
             self.native_inputs.clear()
@@ -1274,13 +1284,22 @@ class Handler(BaseHTTPRequestHandler):
 
         reference = field("Reference", r"[a-f0-9]{64}")
         field("Direction", "import")
-        consumer = field("Consumer", "appimage|portable-zip")
+        consumer = field("Consumer", "appimage|portable-zip|backup-key")
         operation = field("Operation", "install|update|repair" if consumer == "appimage" else "portable-inspect|portable-restore")
         if reference in self.server.native_input_references or len(self.server.native_input_references) >= 1024:
             raise ValueError("Choose a new file for this review.")
+        selected_review = None
+        if consumer == "backup-key":
+            review_code = field("Review", "[a-f0-9]{64}")
+            approved = self.server.plans.get("managed")
+            if (not approved or approved[0] != review_code or approved[1].get("operation") != operation or
+                    not approved[1].get("nativeSource") or time.monotonic() >= self.server.managed_deadline):
+                raise ValueError("Review the portable ZIP before selecting its backup key.")
+            selected_review = approved[1]["backupReview"]["summary"]["keyId"]
         self.server.native_input_references.add(reference)
-        for old in list(self.server.native_inputs):
-            self.server.discard_native_input(old)
+        for old, (_, item) in list(self.server.native_inputs.items()):
+            if consumer != "backup-key" or item.consumer == "backup-key":
+                self.server.discard_native_input(old)
         if "WSL2" in self.server.platform:
             size = field("Length", r"[1-9][0-9]{0,18}")
             length = native_input.input_length(size, consumer)
@@ -1289,7 +1308,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("The selected file framing is invalid.")
             name = base64.b64decode(field("Name", r"[A-Za-z0-9+/=]{1,344}"), validate=True).decode("utf-8")
             state = self.server.workspace.state
-            required_space = (2 if consumer == "appimage" else 1) * length + 64 * 1024**2
+            required_space = 0 if consumer == "backup-key" else (2 if consumer == "appimage" else 1) * length + 64 * 1024**2
             item = native_input.streamed_input(consumer, name, size, self.rfile, state, required_space=required_space)
         else:
             request = self.json_request()
@@ -1300,6 +1319,14 @@ class Handler(BaseHTTPRequestHandler):
         if consumer == "portable-zip" and not item.name.lower().endswith(".zip"):
             item.close()
             raise ValueError("Choose a portable ZIP file.")
+        if selected_review:
+            try:
+                with item.open() as key_file:
+                    _, item.proof = native_input.reviewed_key(key_file, selected_review)
+            except (OSError, ValueError):
+                item.close()
+                raise
+            item.review = review_code
         self.server.native_inputs[reference] = (operation, item)
 
         def expire():
@@ -1308,7 +1335,7 @@ class Handler(BaseHTTPRequestHandler):
 
         timer = threading.Timer(native_input.SELECTION_LIFETIME, expire)
         timer.daemon = True
-        self.server.native_input_timer = timer
+        self.server.native_input_timers[reference] = timer
         timer.start()
         self.reply(201, {"status": "selected"})
 
@@ -1947,7 +1974,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.plans.clear()
                 self.server.plans[kind] = (code, plan)
                 self.server.managed_deadline = review_deadline(plan)
-                self.reply(200, {"code": code, **plan})
+                self.reply(200, {"code": code, **plan, **(
+                    {"nativeKeyRequired": not self.server.has_default_backup_key(plan)} if plan.get("nativeSource") else {})})
             elif self.path in ("/api/managed/apply", "/api/docker/apply", "/api/prerequisite/apply"):
                 kind = self.path.split("/")[2]
                 approved = self.server.plans.get(kind)
@@ -1969,10 +1997,18 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("This maintenance operation has retired. Use Storage & Backups to review a portable restore.")
                 del self.server.plans[kind]
                 selected = None
+                selected_key_reference = None
+                selected_key = None
                 if plan.get("nativeSource"):
                     selected = self.server.reviewed_native_input(plan["source"], plan["operation"], "portable-zip")
                     if selected.review != code:
                         raise ValueError("Choose and review the exact portable ZIP again.")
+                    for reference, (_, item) in self.server.native_inputs.items():
+                        if item.consumer == "backup-key" and item.review == code and item.expires > time.monotonic():
+                            selected_key_reference, selected_key = reference, item
+                            break
+                    if not selected_key and not self.server.has_default_backup_key(plan):
+                        raise ValueError("Choose the original backup key before confirming the reviewed ZIP.")
 
                 def recheck():
                     if plan.get("setup"):
@@ -1980,6 +2016,11 @@ class Handler(BaseHTTPRequestHandler):
                     if selected:
                         if selected.expires <= time.monotonic():
                             raise ValueError("The portable ZIP review expired. Choose the backup again.")
+                        if selected_key:
+                            if selected_key.expires <= time.monotonic():
+                                raise ValueError("The backup key selection expired. Choose it again.")
+                            with selected_key.open() as key_file:
+                                native_input.reviewed_key(key_file, plan["backupReview"]["summary"]["keyId"], selected_key.proof)
                         with selected.open() as stream:
                             return current_plan(self.server.workspace.state, plan, stream)
                     return current_plan(self.server.workspace.state, plan)
@@ -1995,8 +2036,10 @@ class Handler(BaseHTTPRequestHandler):
                     reserved = reserve_native_terminal(self.server, plan, record, kind, 1, self.server.managed_deadline)
                     if selected:
                         self.server.consume_native_input(plan["source"])
+                    if selected_key_reference:
+                        self.server.consume_native_input(selected_key_reference)
                     worker = threading.Thread(target=dispatch_native_terminal,
-                                              args=(self.server, reserved, record, plan, terminal, recheck, selected))
+                                              args=(self.server, reserved, record, plan, terminal, recheck, selected, selected_key))
                     self.server.vendor_job = (worker, record)
                     worker.start()
                     managed_started = True

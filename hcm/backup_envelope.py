@@ -60,6 +60,18 @@ def summary_record(state, identifier):
         raise ValueError("The backup summary is unavailable. Use Check storage and review the backup again.") from None
 
 
+def decode_key(raw):
+    if not 0 < len(raw) <= 1024:
+        raise ValueError("Unrecognised backup key length.")
+    value = json.loads(raw, object_pairs_hook=unique_fields)
+    if (not isinstance(value, dict) or set(value) != {"format", "id", "key"}
+            or type(value["format"]) is not int or value["format"] != 1
+            or not isinstance(value["id"], str) or not re.fullmatch(r"[a-f0-9]{32}", value["id"])
+            or not isinstance(value["key"], str) or not re.fullmatch(r"[a-f0-9]{64}", value["key"])):
+        raise ValueError("Unrecognised backup key format.")
+    return value
+
+
 def read_key(path, owner):
     try:
         if not path.is_absolute() or ".." in path.parts:
@@ -79,13 +91,10 @@ def read_key(path, owner):
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_nlink != 1
                     or stat.S_IMODE(info.st_mode) != 0o600):
                 raise ValueError("Unexpected backup key ownership or permissions.")
-            value = json.loads(source.read(1025), object_pairs_hook=unique_fields)
-        if (not 0 < info.st_size <= 1024 or not isinstance(value, dict)
-                or set(value) != {"format", "id", "key"} or type(value["format"]) is not int or value["format"] != 1
-                or not isinstance(value["id"], str) or not re.fullmatch(r"[a-f0-9]{32}", value["id"])
-                or not isinstance(value["key"], str) or not re.fullmatch(r"[a-f0-9]{64}", value["key"])):
-            raise ValueError("Unrecognised backup key format.")
-        return value
+            raw = source.read(1025)
+            if len(raw) != info.st_size:
+                raise ValueError("The backup key changed while reading.")
+            return decode_key(raw)
     except FileNotFoundError:
         raise
     except (OSError, TypeError, ValueError, RecursionError):

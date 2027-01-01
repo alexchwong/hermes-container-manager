@@ -847,6 +847,12 @@
       return;
     }
     requireMatch(same(before, identity()) && (!current || current()));
+    if (nativeSession && plan.nativeKeyRequired && spec.selectedInput) {
+      const key = await nativeSession.pickBackupKey(body.operation, plan.code);
+      if (key.status === "cancelled") return;
+      if (key.status !== "selected") throw Error(key.message || "Choose the original private backup key.");
+      requireMatch(same(before, identity()) && (!current || current()));
+    }
     if (spec.reviewDestination && !spec.direct) requireMatch(directPlan(body, plan));
     if (family === "workflow") {
       if (body.operation === "upgrade" && hcmUpdate() && plan.stage === "review")
