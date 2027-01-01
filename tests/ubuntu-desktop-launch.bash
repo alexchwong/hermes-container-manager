@@ -35,6 +35,9 @@ if [[ $mode == desktop-terminal ]]; then
     sudo bash tests/run-native-terminal.bash --disposable
     exit
 fi
+if [[ $mode == desktop-continuity ]]; then
+    sudo bash tests/prepare-native-continuity.bash --disposable "$(id -un)" "$root/backend"
+fi
 for role in local cloud; do
     if output=$(sudo flock -x "$guard/package.lock" runuser -u "$(id -un)" -- "$guard/hcm-desktop-role" "$role" 2>&1) ||
         [[ $output != 'HCM or Hermes Desktop is in use,'* ]]; then
@@ -45,6 +48,9 @@ done
 export XDG_CONFIG_HOME="$tmp/config" XDG_STATE_HOME="$tmp/state"
 export XDG_DATA_HOME="$tmp/data"
 mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME"
+if [[ $mode == desktop-continuity ]]; then
+    export XDG_STATE_HOME="$HOME/.local/state"
+fi
 node - "$tmp" <<'JS'
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
@@ -113,6 +119,8 @@ while (( SECONDS - start < 30 )); do
                 echo "PASS: fixed Ubuntu launcher displayed the manager with Chromium sandbox enabled"
                 echo "PASS: Ubuntu package removal refused a live manager without blocking the installed pair"
                 if [[ $mode == desktop-continuity ]]; then
+                    before=$(sudo python3 tests/native-continuity-snapshot.py "$(id -un)")
+                    browser_pid=$(DISPLAY="$display" XAUTHORITY="$auth" xdotool getwindowpid "$id")
                     DISPLAY="$display" XAUTHORITY="$auth" xdotool windowclose "$id"
                     sleep 185
                     DISPLAY="$display" XAUTHORITY="$auth" /usr/bin/hermes-container-manager >/dev/null 2>&1 &
@@ -120,7 +128,10 @@ while (( SECONDS - start < 30 )); do
                     while (( SECONDS - activation < 15 )); do
                         if DISPLAY="$display" XAUTHORITY="$auth" xdotool search --onlyvisible --name '^Hermes Container Manager$' |
                             grep -qx "$id"; then
-                            echo 'PASS: opening HCM again after 185 seconds revealed the same native window'
+                            test "$(DISPLAY="$display" XAUTHORITY="$auth" xdotool getwindowpid "$id")" = "$browser_pid"
+                            after=$(sudo python3 tests/native-continuity-snapshot.py "$(id -un)")
+                            test "$before" = "$after"
+                            echo 'PASS: HCM, backend, live gateway and protected service retained their identities after 185 seconds'
                             exit 0
                         fi
                         sleep .2

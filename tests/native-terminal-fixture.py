@@ -87,6 +87,17 @@ def main():
             assert wait_for("Cancelled administrator reservation", 15, result)["status"] == "cancelled"
             second = start()
             assert session.api("/api/native/attention", {"id": second["id"], "step": second["step"]})[0] == 200
+            cancelled = wait_for("xterm for rejected authentication", 25, observe)
+            time.sleep(2)
+            assert xdotool("windowfocus", cancelled).returncode == 0
+            assert xdotool("type", "--clearmodifiers", "--file", "-", input="incorrect-fixture-password").returncode == 0
+            assert xdotool("key", "Return").returncode == 0
+            time.sleep(2)
+            assert xdotool("key", "ctrl+c").returncode == 0
+            assert wait_for("Interrupted xterm authentication", 25, result)["status"] in {"failed", "refused", "cancelled"}
+            assert subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0
+            final = start()
+            assert session.api("/api/native/attention", {"id": final["id"], "step": final["step"]})[0] == 200
             popup = wait_for("Real xterm for desktop privilege", 25, observe)
             time.sleep(2)
             assert xdotool("windowfocus", popup).returncode == 0

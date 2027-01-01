@@ -25,8 +25,10 @@ namespace Hcm.Packaging
             if (args.Length > 1 || (args.Length == 1 && args[0] != "/uninstall" && args[0] != "/repair" &&
                 explicitRegistration.Length == 0))
                 return 1;
-            string operation = args.Length == 0 ? "install" : args[0] == "/repair" ? "repair" : "remove";
+            string operation = args.Length == 0 || explicitRegistration.Length != 0
+                ? "install" : args[0] == "/repair" ? "repair" : "remove";
             string staged = null;
+            string phase = "verify-package-guard";
             try
             {
                 string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -37,6 +39,8 @@ namespace Hcm.Packaging
                 {
                     staged = Path.Combine(state, "installer-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(staged);
+                    phase = "extract-payload";
+                    ReportPhase(state, explicitRegistration, phase);
                     Extract(staged);
                     string runtime = Path.Combine(staged, "runtime");
                     CopyRuntime(Path.Combine(staged, "host"), runtime);
@@ -54,6 +58,8 @@ namespace Hcm.Packaging
                     start.EnvironmentVariables["HCM_INSTALLER_EXECUTABLE"] = Assembly.GetExecutingAssembly().Location;
                     start.EnvironmentVariables["HCM_INSTALLER_PACKAGE_STATE"] = state;
                     start.EnvironmentVariables["HCM_INSTALLER_REGISTRATION"] = explicitRegistration;
+                    phase = "start-controller";
+                    ReportPhase(state, explicitRegistration, phase);
                     using (Process controller = Process.Start(start))
                     {
                         if (controller == null) throw new IOException("The verified installer could not open.");
@@ -64,6 +70,7 @@ namespace Hcm.Packaging
             }
             catch (IOException error)
             {
+                if (explicitRegistration.Length != 0) return BootstrapExitCode(phase);
                 MessageBox.Show(error.Message, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
@@ -71,6 +78,7 @@ namespace Hcm.Packaging
             {
                 if (!(error is UnauthorizedAccessException || error is InvalidDataException ||
                       error is System.ComponentModel.Win32Exception)) throw;
+                if (explicitRegistration.Length != 0) return BootstrapExitCode(phase);
                 MessageBox.Show("The package or its private installation location could not be verified. Use the matching verified Windows installer.", Title);
                 return 1;
             }
@@ -82,6 +90,36 @@ namespace Hcm.Packaging
                     catch (IOException) { }
                     catch (UnauthorizedAccessException) { }
                 }
+            }
+        }
+
+
+        private static int BootstrapExitCode(string phase)
+        {
+            switch (phase)
+            {
+                case "extract-payload": return 3;
+                case "start-controller": return 4;
+                default: return 2;
+            }
+        }
+
+        private static void ReportPhase(string state, string explicitRegistration, string phase)
+        {
+            if (explicitRegistration.Length == 0) return;
+            string file = Path.Combine(state, "last-deployment-check.json");
+            string temp = Path.Combine(state, "installer-check-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(stream))
+                    writer.Write("{\"status\":\"pending\",\"phase\":\"" + phase + "\"}");
+                if (File.Exists(file)) File.Replace(temp, file, null);
+                else File.Move(temp, file);
+            }
+            finally
+            {
+                if (File.Exists(temp)) File.Delete(temp);
             }
         }
 

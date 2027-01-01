@@ -1531,6 +1531,8 @@
         line("Service compatibility", data.serviceVersion) +
         actions(
           check(),
+          nativeSession && releases.hcm?.url ?
+            '<a class="hc-btn" data-hcm-external href="' + esc(releases.hcm.url) + '">HCM release notes</a>' : "",
           button("Compare Agent", () => discover("managed-agent")),
           ...agentVersionActions(),
         ) +

@@ -27,6 +27,15 @@ if ($Mode -eq 'desktop-shell') {
 }
 & $windowsPowerShell -NoProfile -NonInteractive -File "$PSScriptRoot/windows-native-install.ps1" -Installer $installer -InstallOnly
 $launcher = Join-Path $root 'hcm-desktop.exe'
+$distro = 'Ubuntu-24.04'
+if ($Mode -eq 'desktop-continuity') {
+    $wslConfig = Join-Path $env:USERPROFILE '.wslconfig'
+    if (Test-Path -LiteralPath $wslConfig) { throw 'The 60-second WSL idle fixture requires a disposable profile with no WSL configuration.' }
+    [IO.File]::WriteAllLines($wslConfig, @('[wsl2]', 'vmIdleTimeout=60000'))
+    wsl.exe --shutdown
+    $source = (wsl.exe -d $distro -u root --exec wslpath -a (Get-Location).Path).Trim()
+    wsl.exe -d $distro -u root --cd $source --exec bash tests/prepare-native-continuity.bash --disposable hcm-launch /home/hcm-launch/.local/share/hermes-container-manager/backend
+}
 
 $export = Join-Path $env:RUNNER_TEMP 'hcm-private-output'
 New-Item -ItemType Directory -Path $export | Out-Null
@@ -105,7 +114,6 @@ const { windowsOutput, windowsOutputParent, windowsReadBackupKey } = require('./
     Remove-Item Env:HCM_CI_OUTPUT_LAUNCHER,Env:HCM_CI_OUTPUT_FOLDER,Env:HCM_NATIVE_OUTPUT_DIAGNOSTICS
 }
 
-$distro = 'Ubuntu-24.04'
 $user = (wsl.exe -d $distro --exec id -un).Trim()
 if ($user -cne 'hcm-launch') { throw 'WSL did not start as the fixture owner.' }
 wsl.exe -d $distro --exec /home/hcm-launch/.local/state/hcm-package/hcm-package-guard --help | Out-Null
@@ -212,6 +220,9 @@ try {
     }
     Assert-BackendLock
     Write-Output 'PASS: guarded Windows launcher displayed HCM with the ordinary WSL backend holding the session lock'
+    if ($Mode -eq 'desktop-continuity') {
+        $before = (wsl.exe -d $distro -u root --cd $source --exec python3 tests/native-continuity-snapshot.py hcm-launch).Trim()
+    }
     if ([HcmWindowProbe]::Classify($window.Id, $true) -cne 'close-requested') {
         throw 'Could not close the native HCM manager to verify its resident session.'
     }
@@ -239,6 +250,11 @@ try {
     }
     Assert-BackendLock
     Write-Output 'PASS: closing and reopening HCM preserved the Windows manager and its WSL session lock'
+    if ($Mode -eq 'desktop-continuity') {
+        $after = (wsl.exe -d $distro -u root --cd $source --exec python3 tests/native-continuity-snapshot.py hcm-launch).Trim()
+        if ($before -cne $after) { throw 'A backend, protected service or gateway identity changed during the wait.' }
+        Write-Output 'PASS: Windows manager, WSL backend, real gateway and service survived the 185-second idle interval'
+    }
 } finally {
     Get-Process -Name electron -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -eq (Join-Path $root 'electron.exe') } |

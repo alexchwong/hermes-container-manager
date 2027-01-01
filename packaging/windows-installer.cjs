@@ -127,11 +127,14 @@ function wslLease(worker, registration) {
     return {
         async send(payload, archive) {
             const write = (buffer) => new Promise((resolve, reject) => process.stdin.write(buffer, error => error ? reject(error) : resolve()));
-            await write(JSON.stringify(payload) + '\n');
-            if (archive) await write(archive);
+            const exchange = async () => {
+                await write(JSON.stringify(payload) + '\n');
+                if (archive) await write(archive);
+                return lines.next();
+            };
             let deadline;
             try {
-                const line = await Promise.race([lines.next(), new Promise((_, reject) => {
+                const line = await Promise.race([exchange(), new Promise((_, reject) => {
                     deadline = setTimeout(() => reject(new Error(REPAIR)), 25000);
                 })]);
                 if (line.done || line.value.length > 8192) throw new Error(REPAIR);
@@ -197,6 +200,14 @@ if ($env:HCM_SETUP_REMOVE -eq '1') {
     }
 }
 
+`;
+    await run(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+        windowsHide: true, timeout: 10000, env: { ...process.env, HCM_SETUP_ROOT: root, HCM_SETUP_MAINTENANCE: maintenanceExe,
+            HCM_SETUP_REMOVE: operation === 'remove' ? '1' : '0', HCM_SETUP_REGISTRATION: preferred?.id || '' },
+    });
+}
+
+
 async function updateMaintenance(prior, pending) {
     await regular(sourceExe);
     const expected = await digest(sourceExe);
@@ -218,12 +229,6 @@ async function updateMaintenance(prior, pending) {
     }
     return expected;
 }
-`;
-    await run(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
-        windowsHide: true, timeout: 10000, env: { ...process.env, HCM_SETUP_ROOT: root, HCM_SETUP_MAINTENANCE: maintenanceExe,
-            HCM_SETUP_REMOVE: operation === 'remove' ? '1' : '0', HCM_SETUP_REGISTRATION: preferred?.id || '' },
-    });
-}
 
 async function install() {
     checkpoint = 'verify-candidate';
@@ -238,6 +243,7 @@ async function install() {
     if (!prior && !pending && await exists(root)) throw new Error('The Windows destination contains an unverified installation. Preserve it and repair using its matching installer.');
     if (pending && (pending.host !== packaged.host || pending.linux?.manifest !== packaged.linux.manifest)) throw new Error(REPAIR);
 
+    checkpoint = 'discover-registrations';
     const registrations = await discoverRegistrations(sid);
     checkpoint = 'select-registration';
     let chosen;
@@ -281,6 +287,7 @@ async function install() {
         await verifyTree(root, hostApplied ? packaged.host : pending?.previousHost ?? prior?.host);
     }
     await verifyTree(host, packaged.host);
+    if ((await fs.readFile(path.join(host, 'VERSION'), 'utf8')).trim() !== packaged.linux.version) throw new Error(REPAIR);
     const archive = operation === 'remove' ? null : await fs.readFile(path.join(stage, 'backend.tar'));
     if (archive && (archive.length > ARCHIVE_LIMIT || createHash('sha256').update(archive).digest('hex') !== packaged.archive)) {
         throw new Error(REPAIR);
@@ -292,6 +299,7 @@ async function install() {
         previousMaintenance: pending?.previousMaintenance ?? prior?.maintenance ?? null,
         affected: [],
         phase: pending?.phase ?? 'preflight' };
+    checkpoint = 'verify-wsl-guard';
     const leases = await guardInstallTargets(selected, async registration => {
         const lease = wslLease(worker, registration);
         try {
@@ -310,6 +318,7 @@ async function install() {
         }
     });
     try {
+        if (JSON.stringify(await discoverRegistrations(sid)) !== JSON.stringify(registrations)) throw new Error(REPAIR);
         checkpoint = 'open-transaction';
         await writeRecord(markerFile, marker);
         for (const lease of leases) if ((await lease.send({phase: 'arm'})).status !== 'armed') throw new Error(REPAIR);
@@ -330,6 +339,7 @@ async function install() {
             await verifyTree(previous, marker.previousHost);
             await fs.rm(previous, { recursive: true });
         }
+        checkpoint = 'update-registration';
         if (operation === 'remove') {
             await shortcuts(operation, null);
             await fs.rm(installedFile, { force: true });
@@ -348,6 +358,7 @@ async function install() {
 
 app.whenReady().then(async () => {
     try {
+        if (explicit) await writeRecord(outcomeFile, {status: 'pending', phase: checkpoint});
         await install();
         if (explicit) await writeRecord(outcomeFile, {status: 'complete', phase: checkpoint});
         app.exit(0);

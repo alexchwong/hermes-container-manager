@@ -108,7 +108,7 @@ def stage_package(root, arch, distribution):
     (control / "control").write_text(
         f"Package: hermes-container-manager\nVersion: {package_version}\nArchitecture: {arch}\n"
         "Maintainer: Hermes Container Manager maintainers\nSection: utils\nPriority: optional\n"
-        "Depends: python3 (>= 3.12), python3-yaml, apparmor, libgtk-3-0t64, libnss3, libasound2t64, libgbm1, xterm\n"
+        "Depends: python3 (>= 3.12), python3-yaml, openssl, apparmor, libgtk-3-0t64, libnss3, libasound2t64, libgbm1, xterm\n"
         "Description: Manage independent Local and Cloud Hermes environments\n"
         " Removing this application leaves Managed Hermes and its retained data.\n"
         " Use ~/.local/bin/hermes-managed-remove as the original Ubuntu owner.\n")

@@ -1,0 +1,98 @@
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import selectors
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipIf(os.getuid() == 0, "The WSL package worker runs as the original ordinary owner")
+class WslPackageTransactionTest(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=ROOT)))
+        self.guard = self.home / ".local/state/hcm-package"
+        self.backend = self.home / ".local/share/hermes-container-manager/backend"
+        self.os_release = self.home / "fixture-release"
+        self.os_release.write_text('ID=ubuntu\nVERSION_ID="24.04"\n')
+        guard = (ROOT / "packaging/hcm-package-guard").read_text().split("\ndef main():", 1)[0]
+        worker = (ROOT / "packaging/hcm-wsl-transaction.py").read_text()
+        script = """
+from pathlib import Path as ActualPath
+from types import SimpleNamespace
+import os
+import pwd
+import sys
+os.uname = lambda: SimpleNamespace(release="fixture-microsoft-standard-WSL2")
+pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir=sys.argv[1])
+def fixture_path(value, *parts):
+    return ActualPath(sys.argv[2] if value == "/etc/os-release" else value, *parts)
+scope = {"__name__": "fixture"}
+exec(compile(%r, "wsl-package-worker", "exec"), scope)
+scope["Path"] = fixture_path
+scope["worker"]()
+""" % (guard + "\n" + worker)
+        self.argv = [sys.executable, "-I", "-B", "-c", script, str(self.home), str(self.os_release)]
+        files = {"VERSION": b"1.2.3\n", "hcm/desktop_session.py": b"# native fixture\n"}
+        for name in ("hcm-package-guard", "hcm-desktop-role", "hcm-managed-tools"):
+            files[f"packaging/{name}"] = b"# guarded fixture\n"
+        manifest = json.dumps({name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}).encode()
+        files["backend-files.json"] = manifest
+        self.intended = {"version": "1.2.3", "manifest": hashlib.sha256(manifest).hexdigest()}
+        with io.BytesIO() as buffer:
+            with tarfile.open(fileobj=buffer, mode="w") as archive:
+                for name, raw in files.items():
+                    entry = tarfile.TarInfo(name)
+                    entry.size = len(raw)
+                    entry.mode = 0o644
+                    archive.addfile(entry, io.BytesIO(raw))
+            self.archive = buffer.getvalue()
+
+    def transaction(self, operation, serial, *, interrupt=False):
+        archive = self.archive if operation != "remove" else b""
+        with subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            def frame(value, extra=b""):
+                child.stdin.write(json.dumps(value).encode() + b"\n" + extra)
+                child.stdin.flush()
+                with selectors.DefaultSelector() as selector:
+                    selector.register(child.stdout, selectors.EVENT_READ)
+                    self.assertTrue(selector.select(5), f"WSL package phase {value.get('phase')!r} timed out (limit 5s).")
+                line = child.stdout.readline()
+                if not line:
+                    self.fail(child.stderr.read().decode("utf-8", errors="replace"))
+                return json.loads(line)
+
+            try:
+                ready = frame({"operation": operation, "serial": serial,
+                               "intended": None if operation == "remove" else self.intended})
+                self.assertEqual(ready["status"], "ready")
+                self.assertEqual(frame({"phase": "arm"})["status"], "armed")
+                apply = {"phase": "apply", "size": len(archive), "sha256": hashlib.sha256(archive).hexdigest()}
+                self.assertEqual(frame(apply, archive)["status"], "applied")
+                self.assertEqual(frame({"phase": "finish"})["status"], "finalized")
+                self.assertTrue((self.guard / "package-transaction.json").exists())
+                if not interrupt:
+                    self.assertEqual(frame({"phase": "release"})["status"], "complete")
+                    self.assertFalse((self.guard / "package-transaction.json").exists())
+            finally:
+                child.stdin.close()
+                self.assertEqual(child.wait(timeout=5), 1 if interrupt else 0,
+                                 child.stderr.read().decode("utf-8", errors="replace"))
+
+    def test_interrupted_pair_reuses_the_exact_marker_and_removal_retains_the_guard(self):
+        serial = "a" * 32
+        self.transaction("install", serial, interrupt=True)
+        self.assertTrue((self.guard / "package-transaction.json").exists())
+        self.transaction("install", serial)
+        self.assertEqual((self.backend / "VERSION").read_text(), "1.2.3\n")
+        self.transaction("remove", "b" * 32)
+        self.assertFalse(self.backend.exists())
+        self.assertTrue((self.guard / "package.lock").is_file())
+        self.assertTrue((self.guard / "hcm-managed-tools").is_file())

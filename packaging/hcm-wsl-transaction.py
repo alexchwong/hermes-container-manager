@@ -115,6 +115,8 @@ def verify_backend(path, receipt):
         with (path / name).open("rb") as file:
             if hashlib.file_digest(file, "sha256").hexdigest() != digest:
                 raise GuardRefused(REPAIR)
+    if (path / "VERSION").read_text(encoding="ascii").strip() != receipt["version"]:
+        raise GuardRefused(REPAIR)
 
 
 def receive_backend(destination, size, checksum, receipt):
@@ -158,6 +160,8 @@ def worker():
     backend = parent / "backend"
     command = request()
     operation, serial = command.get("operation"), command.get("serial")
+    if operation != "remove" and not os.access("/usr/bin/openssl", os.X_OK):
+        raise GuardRefused("Install OpenSSL in the selected Ubuntu distribution before deploying HCM.")
     intended = command.get("intended")
     if (operation not in {"install", "repair", "remove"} or not isinstance(serial, str)
             or not re.fullmatch(r"[a-f0-9]{32}", serial) or

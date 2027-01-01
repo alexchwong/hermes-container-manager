@@ -1,6 +1,6 @@
 'use strict';
 
-const { BrowserWindow, dialog, ipcMain, protocol, session } = require('electron');
+const { BrowserWindow, dialog, ipcMain, protocol, session, shell } = require('electron');
 const { randomBytes } = require('node:crypto');
 const { lstat, readFile, realpath, statfs } = require('node:fs/promises');
 const path = require('node:path');
@@ -25,6 +25,7 @@ const INPUT_DISCARD = 'hcm:discard-path-input';
 const BACKUP_REVIEW_DISCARD = 'hcm:discard-backup-review';
 const OUTPUT_PICK = 'hcm:pick-backup-output';
 const OUTPUT_DISCARD = 'hcm:discard-backup-output';
+const EXTERNAL_OPEN = 'hcm:open-official-link';
 const DESKTOP_OPERATIONS = ['install', 'update', 'repair', 'recover'];
 const ZIP_OPERATIONS = ['portable-inspect', 'portable-restore'];
 const ZIP_EXPORTS = ['portable-export', 'portable-create-export'];
@@ -60,6 +61,21 @@ const STATUS_ROUTES = new Set([
     'managed/desktop/local', 'agents/dispatch', 'agents/privacy', 'prerequisite/result', 'docker/result',
 ]);
 const APPROVAL_ROUTES = new Set(['workflow/apply', 'workflow/cancel', 'docker/apply', 'prerequisite/apply', 'desktop/apply', 'managed/apply']);
+
+function officialLink(value) {
+    if (typeof value !== 'string' || value.length > 256 || /[\\\p{C}]/u.test(value)) return null;
+    try {
+        const url = new URL(value);
+        if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash ||
+            url.href !== value) return null;
+        if (url.hostname === 'github.com' && /^\/alexchwong\/hermes-container-manager\/(?:releases\/tag\/v[0-9]+\.[0-9]+\.[0-9]+|blob\/main\/README\.md)$/.test(url.pathname)) return url.href;
+        if (url.hostname === 'lmstudio.ai' && url.pathname === '/docs/app') return url.href;
+        if (url.hostname === 'docs.ollama.com' && url.pathname === '/') return url.href;
+    } catch {
+        return null;
+    }
+    return null;
+}
 
 function allowedChange(route, body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
@@ -442,6 +458,16 @@ async function createDesktopWindow(assetsRoot, getSession, refreshStatus, startT
             // The transfer expires and is released with its private backend session.
         }
     });
+    ipcMain.handle(EXTERNAL_OPEN, async (event, value) => {
+        const target = officialLink(value);
+        if (!trustedFrame(event) || !window.isFocused() || !target) return false;
+        try {
+            await shell.openExternal(target);
+            return true;
+        } catch {
+            return false;
+        }
+    });
     ipcMain.handle(BACKUP_REVIEW_DISCARD, async (event, code) => {
         const current = getSession();
         if (!trustedFrame(event) || backupReview?.session !== current || backupReview?.code !== code) return;
@@ -629,4 +655,4 @@ function keepDesktopWindow(window, mayEnd, mayHide = () => true) {
     });
 }
 
-module.exports = { createDesktopWindow, keepDesktopWindow };
+module.exports = { createDesktopWindow, keepDesktopWindow, officialLink };

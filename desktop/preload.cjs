@@ -6,6 +6,14 @@ if (process.sandboxed !== true || process.contextIsolated !== true) {
 
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
+window.addEventListener('click', (event) => {
+    const link = event.target?.closest?.('a[data-hcm-external]');
+    if (!link) return;
+    event.preventDefault();
+    if (!event.isTrusted || event.button !== 0 || !link.href) return;
+    void ipcRenderer.invoke('hcm:open-official-link', link.href).catch(() => {});
+}, true);
+
 let dropped;
 window.addEventListener('drop', (event) => {
     dropped = undefined;

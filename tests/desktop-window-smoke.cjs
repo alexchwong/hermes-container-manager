@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { app, dialog } = require('electron');
-const { createDesktopWindow, keepDesktopWindow } = require('../desktop/native-window.cjs');
+const { createDesktopWindow, keepDesktopWindow, officialLink } = require('../desktop/native-window.cjs');
 const { startBackend } = require('../desktop/backend-process.cjs');
 const release = require('../desktop/electron-release.json');
 
@@ -16,6 +16,13 @@ app.setPath('userData', path.join(home, 'electron'));
 
 async function smoke() {
     assert.equal(process.versions.electron, release.version);
+    const notes = 'https://github.com/alexchwong/hermes-container-manager/releases/tag/v1.2.3';
+    assert.equal(officialLink(notes), notes);
+    for (const target of [
+        notes + '?token=not-allowed', notes + '#fragment', notes.replace('github.com', 'wrong.example'),
+        notes.replace('https://', 'https://user@'), notes.replace('https:', 'http:'), 'file:///tmp/canary',
+        'https://github.com/alexchwong/hermes-container-manager/releases/download/v1.2.3/candidate.exe',
+    ]) assert.equal(officialLink(target), null);
     const root = path.resolve(__dirname, '..');
     const state = path.join(home, 'state');
     fs.mkdirSync(state, { mode: 0o700 });
