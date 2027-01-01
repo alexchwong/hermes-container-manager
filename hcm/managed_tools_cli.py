@@ -13,14 +13,29 @@ from hcm.discovery import read_private_record
 from hcm.server import sudo_terminal
 
 
-RUNNER = (
-    "import runpy,sys; from pathlib import Path; "
-    "bootstrap,tools,state,code=sys.argv[1:]; "
-    "verification=runpy.run_path(bootstrap)['verified_tree']; "
-    "verify=lambda: verification(Path(tools),__import__('os').getuid()); verify(); "
-    "sys.dont_write_bytecode=True; sys.path.insert(0,tools); "
-    "from hcm.privilege import run; raise SystemExit(run(Path(state),code,verify_source=verify))"
-)
+RUNNER = """
+import os
+from pathlib import Path
+import pwd
+import runpy
+import sys
+
+bootstrap, tools, state, code, legacy = sys.argv[1:]
+checks = runpy.run_path(bootstrap)
+owner = os.getuid()
+
+def verify():
+    if legacy == "1":
+        checks["verify_no_package_guard"](Path(pwd.getpwuid(owner).pw_dir), owner)
+    return checks["verified_tree"](Path(tools), owner)
+
+verify()
+sys.dont_write_bytecode = True
+sys.path.insert(0, tools)
+from hcm.privilege import run
+
+raise SystemExit(run(Path(state), code, verify_source=verify))
+"""
 
 
 def confirmed(label, lines):
@@ -60,20 +75,21 @@ def service_review(state):
     return review, result.get("backupStop")
 
 
-def execute(state, tools, bootstrap, plan):
+def execute(state, tools, bootstrap, plan, *, legacy_extraction):
     code = privilege.code_for(plan)
     path = state / f"privilege-{code}.json"
     privilege.write_record(path, {"status": "pending", "plan": plan}, durable=True)
     terminal = sudo_terminal(fixed=True)
     subprocess.run([terminal, "-T", "Hermes Container Manager", "-e", "/usr/bin/python3", "-I", "-c",
-                    RUNNER, str(bootstrap), str(tools), str(state), code], check=False)
+                    RUNNER, str(bootstrap), str(tools), str(state), code,
+                    "1" if legacy_extraction else "0"], check=False)
     result, _ = read_private_record(path, 512 * 1024)
     if result.get("status") == "pending":
         raise ValueError("The terminal closed before the result could be verified. Run the command again to review recovery.")
     return result
 
 
-def remove(state, tools, bootstrap):
+def remove(state, tools, bootstrap, *, legacy_extraction=False):
     try:
         with locked_packages(state):
             pass
@@ -99,7 +115,7 @@ def remove(state, tools, bootstrap):
             if not confirmed("Check protected removal records", ["This review leaves the managed data and software in place."]):
                 return 0
             inspect = privilege.managed_plan(state, secrets.token_hex(16), "inspect-recovery")
-            result = execute(state, tools, bootstrap, inspect)
+            result = execute(state, tools, bootstrap, inspect, legacy_extraction=legacy_extraction)
             recovery = result.get("recovery") or {}
             if result["status"] != "verified":
                 print(result.get("message", "The protected recovery records could not be verified."))
@@ -120,7 +136,7 @@ def remove(state, tools, bootstrap):
             return 0
         if reviewed is not None and service_review(state)[0] != reviewed:
             raise ValueError("The installation or active work changed. Run the command again to review it.")
-        result = execute(state, tools, bootstrap, plan)
+        result = execute(state, tools, bootstrap, plan, legacy_extraction=legacy_extraction)
         print(result.get("message", "Check the protected removal result before retrying."))
         return 0 if result["status"] == "verified" else 1
     except (OSError, ValueError) as error:

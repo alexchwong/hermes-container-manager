@@ -44,6 +44,9 @@ def stage_windows(runtime, stage, architecture):
             if (relative.is_absolute() or ".." in relative.parts or "\\" in item.filename or ":" in item.filename
                     or stat.S_ISLNK(item.external_attr >> 16)):
                 raise ValueError("Unsupported entry in the pinned Windows distribution.")
+            # Electron's version note collides with HCM's VERSION on NTFS.
+            if relative.parts == ("version",):
+                continue
             archive.extract(item, host)
     linux_builder = runpy.run_path(str(ROOT / "tools/build-deb.py"))
     linux_builder["stage_backend"](stage / "linux")

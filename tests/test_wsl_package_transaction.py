@@ -24,6 +24,7 @@ class WslPackageTransactionTest(unittest.TestCase):
         self.os_release.write_text('ID=ubuntu\nVERSION_ID="24.04"\n')
         guard = (ROOT / "packaging/hcm-package-guard").read_text().split("\ndef main():", 1)[0]
         worker = (ROOT / "packaging/hcm-wsl-transaction.py").read_text()
+        body, entry = worker.split('if __name__ == "__main__":', 1)
         script = """
 from pathlib import Path as ActualPath
 from types import SimpleNamespace
@@ -37,8 +38,9 @@ def fixture_path(value, *parts):
 scope = {"__name__": "fixture"}
 exec(compile(%r, "wsl-package-worker", "exec"), scope)
 scope["Path"] = fixture_path
-scope["worker"]()
-""" % (guard + "\n" + worker)
+scope["__name__"] = "__main__"
+exec(%r, scope)
+""" % (guard + "\n" + body, 'if __name__ == "__main__":' + entry)
         self.argv = [sys.executable, "-I", "-B", "-c", script, str(self.home), str(self.os_release)]
         files = {"VERSION": b"1.2.3\n", "hcm/desktop_session.py": b"# native fixture\n"}
         for name in ("hcm-package-guard", "hcm-desktop-role", "hcm-managed-tools"):
@@ -55,8 +57,11 @@ scope["worker"]()
                     archive.addfile(entry, io.BytesIO(raw))
             self.archive = buffer.getvalue()
 
-    def transaction(self, operation, serial, *, interrupt=False):
+    def transaction(self, operation, serial, *, interrupt=False, previous=None, bad_archive=False):
         archive = self.archive if operation != "remove" else b""
+        if bad_archive:
+            # Checksummed archive missing entries after the first valid member.
+            archive = archive[:1024] + bytes(1024)
         with subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
             def frame(value, extra=b""):
                 child.stdin.write(json.dumps(value).encode() + b"\n" + extra)
@@ -73,8 +78,12 @@ scope["worker"]()
                 ready = frame({"operation": operation, "serial": serial,
                                "intended": None if operation == "remove" else self.intended})
                 self.assertEqual(ready["status"], "ready")
+                self.assertEqual(ready["receipt"], previous)
                 self.assertEqual(frame({"phase": "arm"})["status"], "armed")
                 apply = {"phase": "apply", "size": len(archive), "sha256": hashlib.sha256(archive).hexdigest()}
+                if bad_archive:
+                    self.assertEqual(frame(apply, archive)["status"], "refused")
+                    return
                 self.assertEqual(frame(apply, archive)["status"], "applied")
                 self.assertEqual(frame({"phase": "finish"})["status"], "finalized")
                 self.assertTrue((self.guard / "package-transaction.json").exists())
@@ -83,7 +92,7 @@ scope["worker"]()
                     self.assertFalse((self.guard / "package-transaction.json").exists())
             finally:
                 child.stdin.close()
-                self.assertEqual(child.wait(timeout=5), 1 if interrupt else 0,
+                self.assertEqual(child.wait(timeout=5), 1 if interrupt or bad_archive else 0,
                                  child.stderr.read().decode("utf-8", errors="replace"))
 
     def test_interrupted_pair_reuses_the_exact_marker_and_removal_retains_the_guard(self):
@@ -92,7 +101,19 @@ scope["worker"]()
         self.assertTrue((self.guard / "package-transaction.json").exists())
         self.transaction("install", serial)
         self.assertEqual((self.backend / "VERSION").read_text(), "1.2.3\n")
-        self.transaction("remove", "b" * 32)
+        self.transaction("remove", "b" * 32, previous=self.intended)
+        self.assertFalse(self.backend.exists())
+        self.assertFalse((self.guard / "wsl-pair.json").exists())
+        # The host may still hold its durable marker after the Linux release.
+        self.transaction("remove", "b" * 32, previous=self.intended)
         self.assertFalse(self.backend.exists())
         self.assertTrue((self.guard / "package.lock").is_file())
         self.assertTrue((self.guard / "hcm-managed-tools").is_file())
+
+    def test_refused_staged_payload_can_be_retried_with_the_verified_archive(self):
+        serial = "c" * 32
+        self.transaction("install", serial, bad_archive=True)
+        self.assertFalse(self.backend.exists())
+        self.assertFalse((self.backend.parent / f".incoming-{serial}").exists())
+        self.transaction("install", serial)
+        self.assertEqual((self.backend / "VERSION").read_text(), "1.2.3\n")

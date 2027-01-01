@@ -12,6 +12,7 @@ from contextlib import ExitStack
 MAX_ARCHIVE = 64 * 1024**2
 MARKER = TRANSACTION
 RECEIPT = "wsl-pair.json"
+REMOVAL = "wsl-pair-removal.json"
 REPAIR = "Restore access to the owning Ubuntu WSL2 distribution and use the matching verified Windows installer."
 
 
@@ -179,6 +180,11 @@ def worker():
                 raise GuardRefused(REPAIR)
             if pending is not None:
                 previous = pending["previous"]
+            elif previous is None and operation == "remove":
+                completed = read_private(guard, REMOVAL)
+                if completed is not None and completed.get("transition") == transition:
+                    pending = completed
+                    previous = pending["previous"]
         else:
             previous = None
             pending = None
@@ -223,7 +229,12 @@ def worker():
         elif operation != "remove":
             create_parents(home, parent)
             if not os.path.lexists(staged):
-                receive_backend(staged, apply.get("size"), apply.get("sha256"), intended)
+                with tempfile.TemporaryDirectory(dir=parent, prefix=".deploy-") as workspace:
+                    candidate = Path(workspace) / "backend"
+                    receive_backend(candidate, apply.get("size"), apply.get("sha256"), intended)
+                    os.rename(candidate, staged)
+                    with directory_handle(parent, owner) as directory:
+                        os.fsync(directory)
             else:
                 archive = sys.stdin.buffer.read(apply["size"])
                 if hashlib.sha256(archive).hexdigest() != apply.get("sha256"):
@@ -266,6 +277,7 @@ def worker():
             return
         with directory_handle(guard, owner) as directory:
             if operation == "remove":
+                write_private(guard, REMOVAL, marker)
                 try:
                     os.unlink(RECEIPT, dir_fd=directory)
                 except FileNotFoundError:

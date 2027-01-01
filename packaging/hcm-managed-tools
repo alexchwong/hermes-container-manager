@@ -252,12 +252,24 @@ def session_lock(state, owner, name="session.lock"):
             os.close(fd)
 
 
+def verify_no_package_guard(home, owner):
+    private = "wsl2" in os.uname().release.lower()
+    guard = home / ".local/state/hcm-package" if private else PROOF_DIR
+    with directory(guard.parent, owner if private else 0) as parent:
+        try:
+            os.stat(guard.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+    raise ValueError("Use the extracted command again through the existing HCM package guard.")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=("remove", "role"))
     parser.add_argument("role", nargs="?", choices=("local", "cloud"))
     parser.add_argument("--action-reference")
     parser.add_argument("--switch-reference")
+    parser.add_argument("--legacy-extraction", action="store_true")
     args = parser.parse_args()
     owner = os.getuid()
     home = Path(pwd.getpwuid(owner).pw_dir)
@@ -268,15 +280,19 @@ def main():
         wrapper = Path(__file__).resolve()
         extracted = wrapper.parent.parent / "managed-tools"
         from_package = wrapper.parent.name == "packaging" and wrapper.parent.parent.name == "backend" and extracted.is_dir()
+        if args.legacy_extraction and (not from_package or args.operation != "remove"):
+            raise ValueError(REPAIR)
         lock = "session.lock" if args.operation == "remove" else f"desktop-{args.role}.lock"
         with session_lock(state, owner, lock):
+            if args.legacy_extraction:
+                verify_no_package_guard(home, owner)
             tools = extracted if from_package and args.operation == "remove" else active_tree(home, owner)
             verified_tree(tools, owner)
             sys.dont_write_bytecode = True
             sys.path.insert(0, str(tools))
             if args.operation == "remove":
                 from hcm.managed_tools_cli import remove
-                return remove(state, tools, Path(__file__).resolve())
+                return remove(state, tools, wrapper, legacy_extraction=args.legacy_extraction)
             flags = []
             for name in ("action_reference", "switch_reference"):
                 value = getattr(args, name)
@@ -288,7 +304,7 @@ def main():
             from hcm.desktop_client import entry
             return entry(role_lock_held=True)
     except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException) as error:
-        print(str(error) if isinstance(error, ValueError) and str(error).startswith(("Use Quit", "The selected Desktop")) else REPAIR,
+        print(str(error) if isinstance(error, ValueError) and str(error).startswith(("Use Quit", "The selected Desktop", "Use the extracted command")) else REPAIR,
               file=sys.stderr)
         return 1
     return 0

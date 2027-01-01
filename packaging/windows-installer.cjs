@@ -3,8 +3,8 @@
 const { app, dialog } = require('electron');
 const { spawn, execFile } = require('node:child_process');
 const { createHash, randomBytes } = require('node:crypto');
-const fs = require('node:fs/promises');
-const { createReadStream } = require('node:fs');
+// Verify the archive bytes in the install tree, outside Electron's ASAR filesystem view.
+const { constants, createReadStream, promises: fs } = require('original-fs');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
 const { promisify } = require('node:util');
@@ -84,34 +84,43 @@ async function digest(file) {
     return hash.digest('hex');
 }
 
+class HostTreeRefused extends Error {
+    constructor(phase) {
+        super(REPAIR);
+        this.phase = phase;
+    }
+}
+
 async function verifyTree(directory, expected) {
     if (!DIGEST.test(expected) || path.resolve(await fs.realpath(directory)).toUpperCase() !== directory.toUpperCase()) {
-        throw new Error(REPAIR);
+        throw new HostTreeRefused('host-tree-location');
     }
     const manifestName = 'host-files.json';
     const manifest = path.join(directory, manifestName);
-    const files = await readRecord(manifest, true);
-    if (await digest(manifest) !== expected) throw new Error(REPAIR);
+    const files = await readRecord(manifest, true).catch(() => { throw new HostTreeRefused('host-tree-manifest'); });
+    if (await digest(manifest) !== expected) throw new HostTreeRefused('host-tree-manifest');
     const observed = new Set();
     async function list(folder, prefix) {
         for (const item of await fs.readdir(folder, { withFileTypes: true })) {
             if (!/^[A-Za-z0-9_. -]{1,128}$/.test(item.name) || item.name === '.' || item.name === '..' ||
-                item.name !== item.name.trim() || item.name.endsWith('.')) throw new Error(REPAIR);
+                item.name !== item.name.trim() || item.name.endsWith('.')) throw new HostTreeRefused('host-tree-filename');
             const relative = prefix + item.name;
             const filename = path.join(folder, item.name);
             if (item.isDirectory()) {
-                if (item.isSymbolicLink() || (await fs.realpath(filename)).toUpperCase() !== filename.toUpperCase()) throw new Error(REPAIR);
+                if (item.isSymbolicLink() || (await fs.realpath(filename)).toUpperCase() !== filename.toUpperCase()) {
+                    throw new HostTreeRefused('host-tree-subdirectory');
+                }
                 await list(filename, relative + '/');
             } else if (relative !== manifestName) {
-                await regular(filename);
+                await regular(filename).catch(() => { throw new HostTreeRefused('host-tree-file-type'); });
                 if (!Object.hasOwn(files, relative) || !DIGEST.test(files[relative]) ||
-                    await digest(filename) !== files[relative]) throw new Error(REPAIR);
+                    await digest(filename) !== files[relative]) throw new HostTreeRefused('host-tree-file-digest');
                 observed.add(relative);
             }
         }
     }
     await list(directory, '');
-    if (observed.size !== Object.keys(files).length) throw new Error(REPAIR);
+    if (observed.size !== Object.keys(files).length) throw new HostTreeRefused('host-tree-inventory');
 }
 
 function wslLease(worker, registration) {
@@ -219,7 +228,7 @@ async function updateMaintenance(prior, pending) {
     }
     const temporary = maintenanceExe + '.' + randomBytes(16).toString('hex');
     try {
-        await fs.copyFile(sourceExe, temporary, require('node:fs').constants.COPYFILE_EXCL);
+        await fs.copyFile(sourceExe, temporary, constants.COPYFILE_EXCL);
         const file = await fs.open(temporary, 'r+');
         try { await file.sync(); } finally { await file.close(); }
         if (await digest(temporary) !== expected) throw new Error(REPAIR);
@@ -271,10 +280,11 @@ async function install() {
         buttons: [operation === 'remove' ? 'Remove HCM' : 'Continue', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true,
     });
     if (confirmed.response !== 0) return;
-    checkpoint = 'preflight';
+    checkpoint = 'recheck-registrations';
     const current = await discoverRegistrations(sid);
     if (JSON.stringify(current) !== JSON.stringify(registrations)) throw new Error(REPAIR);
 
+    checkpoint = 'verify-transaction';
     const serial = pending?.serial ?? randomBytes(16).toString('hex');
     if (!/^[a-f0-9]{32}$/.test(serial)) throw new Error(REPAIR);
     const previous = path.join(path.dirname(root), '.hcm-previous-' + serial);
@@ -286,8 +296,11 @@ async function install() {
         hostApplied = Boolean(pending && observed === packaged.host);
         await verifyTree(root, hostApplied ? packaged.host : pending?.previousHost ?? prior?.host);
     }
+    checkpoint = 'verify-candidate-tree';
     await verifyTree(host, packaged.host);
+    checkpoint = 'verify-pair-version';
     if ((await fs.readFile(path.join(host, 'VERSION'), 'utf8')).trim() !== packaged.linux.version) throw new Error(REPAIR);
+    checkpoint = 'verify-backend-archive';
     const archive = operation === 'remove' ? null : await fs.readFile(path.join(stage, 'backend.tar'));
     if (archive && (archive.length > ARCHIVE_LIMIT || createHash('sha256').update(archive).digest('hex') !== packaged.archive)) {
         throw new Error(REPAIR);
@@ -364,7 +377,8 @@ app.whenReady().then(async () => {
         app.exit(0);
     } catch (error) {
         if (explicit) {
-            await writeRecord(outcomeFile, {status: 'refused', phase: checkpoint}).catch(() => {});
+            const reason = error instanceof HostTreeRefused ? error.phase : undefined;
+            await writeRecord(outcomeFile, {status: 'refused', phase: checkpoint, reason}).catch(() => {});
         } else {
             dialog.showErrorBox(TITLE, error?.message?.includes('verified') || error?.message?.startsWith('Install a supported') ?
                 error.message : REPAIR);

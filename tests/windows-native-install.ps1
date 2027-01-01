@@ -37,31 +37,62 @@ function Complete-Setup($Process, [string]$Label, [int]$Expected) {
     if ($Process.ExitCode -ne $Expected) { throw "$Label returned $($Process.ExitCode), expected $Expected." }
 }
 
-wsl.exe -d $distro -u root --exec sh -ec 'useradd -m -s /bin/bash hcm-launch; printf "\n[user]\ndefault=hcm-launch\n" >> /etc/wsl.conf'
-wsl.exe --terminate $distro
-if (Test-Path -LiteralPath $root) { throw 'The native Windows installer check needs a fresh user installation.' }
-$registrations = @(Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss |
-    Where-Object { (Get-ItemProperty -LiteralPath $_.PSPath).DistributionName -ceq $distro })
-if ($registrations.Count -ne 1) { throw 'Expected exactly one Ubuntu registration fixture.' }
-$registration = ([guid]$registrations[0].PSChildName).ToString('D')
-$fresh = Start-Process -FilePath $Installer -ArgumentList "/deploy=$registration" -PassThru
-try {
-    Complete-Setup $fresh 'Initial paired Windows installation' 0
-} catch {
-    $result = Join-Path $state 'last-deployment-check.json'
-    if (Test-Path -LiteralPath $result) {
-        $evidence = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json
-        if ($evidence.phase -cmatch '^[a-z-]{1,32}$') { Write-Output "Windows installer stopped at $($evidence.phase)." }
-    }
-    throw
+function Invoke-FixtureWsl {
+    & wsl.exe @args
+    if ($LASTEXITCODE -ne 0) { throw "A disposable WSL fixture command failed ($LASTEXITCODE)." }
 }
-if (Test-Path -LiteralPath (Join-Path $state 'package-transaction.json')) { throw 'The Windows transaction marker remained after a verified installation.' }
-$receipt = Get-Content -LiteralPath (Join-Path $state 'installed-pair.json') -Raw | ConvertFrom-Json
-if ($receipt.affected.Count -ne 1 -or $receipt.affected[0].name -cne $distro) { throw 'The receipt did not identify the reviewed Ubuntu registration.' }
+function RegistrationId([string]$Name) {
+    $matches = @(Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss |
+        Where-Object { (Get-ItemProperty -LiteralPath $_.PSPath).DistributionName -ceq $Name })
+    if ($matches.Count -ne 1) { throw "Expected exactly one $Name registration fixture." }
+    return ([guid]$matches[0].PSChildName).ToString('D')
+}
+function Install-Pair([string]$Registration, [string]$Label) {
+    $process = Start-Process -FilePath $Installer -ArgumentList "/deploy=$Registration" -PassThru
+    try {
+        Complete-Setup $process $Label 0
+    } catch {
+        $result = Join-Path $state 'last-deployment-check.json'
+        if (Test-Path -LiteralPath $result) {
+            $evidence = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json
+            if ($evidence.phase -cmatch '^[a-z-]{1,32}$') { Write-Output "Windows installer stopped at $($evidence.phase)." }
+            if ($evidence.reason -cmatch '^host-tree-[a-z-]{1,20}$') { Write-Output "Package check refused at $($evidence.reason)." }
+        }
+        throw
+    }
+    if (Test-Path -LiteralPath (Join-Path $state 'package-transaction.json')) {
+        throw 'The Windows transaction marker remained after a verified installation.'
+    }
+    $receipt = Get-Content -LiteralPath (Join-Path $state 'installed-pair.json') -Raw | ConvertFrom-Json
+    if ($receipt.affected.Count -ne 1 -or $receipt.affected[0].id -cne $Registration) {
+        throw 'The receipt did not identify the reviewed Ubuntu registration.'
+    }
+}
+
+Invoke-FixtureWsl -d $distro -u root --exec sh -ec 'useradd -m -s /bin/bash hcm-launch; printf "\n[user]\ndefault=hcm-launch\n" >> /etc/wsl.conf'
+Invoke-FixtureWsl --terminate $distro
+if (Test-Path -LiteralPath $root) { throw 'The native Windows installer check needs a fresh user installation.' }
+$registration = RegistrationId $distro
+if (!$InstallOnly) {
+    $replacement = 'Hcm-Replacement-Ubuntu'
+    $rootfs = Join-Path $env:RUNNER_TEMP 'hcm-clean-fixture.tar'
+    $replacementPath = Join-Path $env:RUNNER_TEMP $replacement
+    Invoke-FixtureWsl --export $distro $rootfs
+    New-Item -ItemType Directory -Path $replacementPath | Out-Null
+    Invoke-FixtureWsl --import $replacement $replacementPath $rootfs --version 2
+    Remove-Item -LiteralPath $rootfs
+    Invoke-FixtureWsl -d $replacement -u hcm-launch --exec touch /home/hcm-launch/fixture-retained
+    Invoke-FixtureWsl --terminate $replacement
+}
+Install-Pair $registration 'Initial paired Windows installation'
 if ($InstallOnly) {
     Write-Output 'PASS: verified the installed Windows and WSL2 pair from the native EXE'
     return
 }
+Invoke-FixtureWsl --terminate $distro
+$repair = Start-Process -FilePath $Installer -ArgumentList '/repair' -PassThru
+Click-SetupButton 'Continue'
+Complete-Setup $repair 'Windows repair of a registered, stopped Ubuntu copy' 0
 $link = Join-Path ([Environment]::GetFolderPath('Programs')) "$title.lnk"
 Start-Process -FilePath $link
 $manager = Wait-DesktopCondition 'Windows Start menu launched the verified paired manager' 45 {
@@ -94,7 +125,7 @@ Wait-DesktopCondition 'Voluntary quit of the paired Windows manager' 25 {
     if ($manager.HasExited) { $true }
 } | Out-Null
 # This is the freshly created, disposable CI registration, with fixture files only.
-wsl.exe --unregister $distro
+Invoke-FixtureWsl --unregister $distro
 $remove = Start-Process -FilePath $Installer -ArgumentList '/uninstall' -PassThru
 Click-SetupButton 'Remove HCM'
 Complete-Setup $remove 'Windows uninstall after proven registration absence' 0
@@ -102,3 +133,10 @@ if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath (Join-Path $state
     throw 'The verified Windows-only removal left an application or transaction marker.'
 }
 Write-Output 'PASS: actual EXE paired installation, Start menu launch, busy refusal and removal after proven WSL absence'
+
+Invoke-FixtureWsl -d $replacement -u hcm-launch --exec sh -ec 'test -f ~/fixture-retained; test ! -e ~/.local/share/hermes-container-manager'
+$replacementId = RegistrationId $replacement
+if ($replacementId -ceq $registration) { throw 'The replacement registration did not have a distinct GUID.' }
+Install-Pair $replacementId 'Explicitly selected replacement Ubuntu installation'
+Invoke-FixtureWsl -d $replacement -u hcm-launch --exec sh -ec 'test -f ~/fixture-retained; test -f ~/.local/share/hermes-container-manager/backend/VERSION'
+Write-Output 'PASS: stopped registration repaired and explicitly selected replacement installed while preserving its existing files'

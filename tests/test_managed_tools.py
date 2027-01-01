@@ -76,3 +76,18 @@ class ManagedToolsTest(unittest.TestCase):
             register_managed_entries(self.home, tools)
         self.assertEqual(foreign.read_text(), original)
         self.assertIn('hcm-desktop-role" local', legacy.read_text())
+
+    def test_legacy_extraction_refuses_to_bypass_a_present_or_redirected_guard(self):
+        check = self.bootstrap["verify_no_package_guard"]
+        guard = self.home / ".local/state/hcm-package"
+        guard.parent.mkdir(parents=True, mode=0o700)
+        with patch("os.uname") as machine:
+            machine.return_value.release = "fixture-standard-WSL2"
+            check(self.home, self.owner)
+            guard.mkdir(mode=0o700)
+            with self.assertRaises(ValueError):
+                check(self.home, self.owner)
+            guard.rmdir()
+            guard.symlink_to(self.home / "missing-guard")
+            with self.assertRaises(ValueError):
+                check(self.home, self.owner)

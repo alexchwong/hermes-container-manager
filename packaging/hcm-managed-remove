@@ -9,6 +9,9 @@ esac
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 if [ -d "$here/../managed-tools" ] && [ -f "$here/hcm-managed-tools" ]; then
     bootstrap=$here/hcm-managed-tools
+    if [ ! -e "$root" ] && [ ! -L "$root" ]; then
+        exec /usr/bin/python3 -I "$bootstrap" remove --legacy-extraction
+    fi
 else
     bootstrap=$root/hcm-managed-tools
 fi
