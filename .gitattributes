@@ -3,3 +3,4 @@
 /packaging/hcm-package-guard text eol=lf
 /packaging/hcm-managed-remove text eol=lf
 /packaging/hcm-managed-tools text eol=lf
+/tests/run-native-terminal.bash text eol=lf

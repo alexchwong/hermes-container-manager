@@ -1,6 +1,6 @@
 # Test guide
 
-Run commands from the checkout root. Use Python 3.12 or later and python3-yaml on Ubuntu. Run focused checks while editing; before committing or pushing run `./tests/offline.sh` with PowerShell 7 on `PATH` as `pwsh` or set `HCM_TEST_PWSH`. The offline tests use disposable directories and loopback listeners. They do not need a real model or credentials.
+Run commands from the checkout root. Use Python 3.12 or later and python3-yaml on Ubuntu. Before each push, run the focused tests for the changed paths. At the short delivery gate use `./tests/offline.sh` with PowerShell 7 on `PATH` as `pwsh` or set `HCM_TEST_PWSH`, and record CI for the exact pushed head. Offline tests use disposable directories and loopback listeners with synthetic credentials.
 
 ## Operations and recovery
 
@@ -10,7 +10,7 @@ Run `PYTHONPATH=tests:. python3 -m unittest test_desktop_session test_server` on
 
 With the verified Electron version from `desktop/electron-release.json`, run `electron --ozone-platform=headless tests/desktop-window-smoke.cjs` on Linux to exercise the sandboxed window, the existing manager assets and a scoped read from the real private backend.
 
-The short Ubuntu push check runs `bash tests/ubuntu-desktop-launch.bash` on a disposable native Ubuntu 24.04 runner. It stages the fixed entry, the executable-specific AppArmor profile, and the checksum-verified Electron distribution. The short Windows push check reuses the Ubuntu WSL2 boot fixture and runs `tests/windows-desktop-launch.ps1` to launch the ordinary Ubuntu owner's backend through the guarded Windows entry. Both fixtures require disposable runners.
+The Ubuntu push check builds and installs the actual DEB on a disposable Ubuntu 24.04 runner. It verifies the fixed entry with Chromium sandboxing, private publication and a refused removal while HCM holds the guard. The Windows push check builds the EXE from the pinned distribution, pairs it with the ordinary Ubuntu owner and exercises the fixed launcher, NTFS publication and private key ACL checks. Both fixtures require disposable runners.
 
 Run `node tests/wsl-registration.cjs` to check complete WSL registration snapshots, owner and identity mismatches and proven absence. The native Windows job also reads the current user's registration store.
 
@@ -96,6 +96,8 @@ Only the six short checks above run by default. Installer, privilege and integra
 | `worker` | `./tests/qualify-vendor-installer.sh` traces ordinary requests for sudo. `./tests/run-contained-kanban.sh` verifies dispatch and handoff in the managed containers. | Ubuntu, Docker and the reviewed Agent image |
 | `installed-ubuntu` | `tests/run-installed-browser.sh --disposable <part>` for each part below, each on its own host | Fresh Ubuntu, rootful Docker, systemd and Xephyr |
 | `installed-wsl` | The same parts under WSLg. `files` adds `--after-reboot`; `windows-relay` adds `tests/wsl_windows_foundation.py`: before installation, which servers are recognised at Windows' own addresses and what Cloud then reaches, opening the helper from Ubuntu, and the transfer pattern through WSL NAT. Then the paired helper with the installed service | Windows Server with real Ubuntu WSL2 |
+
+After the audit, use `installed-ubuntu:desktop-shell` or `installed-wsl:desktop-shell` for the native installation and maintenance paths. Use `desktop-terminal` for graphical xterm and disposable sudo, and `desktop-continuity` for the 185-second hide and reactivation scenario on either host. Record the installed gateway and Desktop continuity evidence separately if the job verified only the manager and backend. Use the existing installed role, storage and recovery parts for real protected effects.
 
 ### Installed parts (long)
 

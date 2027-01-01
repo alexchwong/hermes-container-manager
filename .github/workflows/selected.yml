@@ -61,9 +61,15 @@ jobs:
       - id: current
         run: python .github/selection.py --check-head
       - id: ubuntu-installed
+        if: "!startsWith(matrix.part, 'desktop-')"
         uses: ./.github/actions/ubuntu-installed
         with:
           part: ${{ matrix.part }}
+      - name: Run native Ubuntu desktop qualification part
+        if: startsWith(matrix.part, 'desktop-')
+        env:
+          HCM_DESKTOP_PART: ${{ matrix.part }}
+        run: bash tests/ubuntu-desktop-launch.bash "$HCM_DESKTOP_PART"
       - name: Retain the disposable Desktop chat image
         id: screenshot
         if: ${{ !cancelled() && matrix.part == 'desktop' }}
@@ -108,6 +114,7 @@ jobs:
         timeout-minutes: 6
         uses: ./.github/actions/boot-wsl
       - id: wsl-browser-setup
+        if: "!startsWith(matrix.part, 'desktop-')"
         uses: ./.github/actions/wsl-browser-setup
         with:
           part: ${{ matrix.part }}
@@ -116,9 +123,15 @@ jobs:
         if: matrix.part == 'windows-relay'
         timeout-minutes: 12
       - id: wsl-installed
+        if: "!startsWith(matrix.part, 'desktop-')"
         uses: ./.github/actions/wsl-installed
         with:
           part: ${{ matrix.part }}
+      - name: Run native Windows desktop qualification part
+        if: startsWith(matrix.part, 'desktop-')
+        env:
+          HCM_DESKTOP_PART: ${{ matrix.part }}
+        run: ./tests/windows-desktop-launch.ps1 -Mode $env:HCM_DESKTOP_PART
       - id: wsl-shutdown
         uses: ./.github/actions/wsl-shutdown
         if: matrix.part == 'files'

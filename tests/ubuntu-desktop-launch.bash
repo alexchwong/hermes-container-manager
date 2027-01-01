@@ -2,6 +2,8 @@
 # Run on a disposable, native Ubuntu 24.04 runner as an ordinary user.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+mode=${1:-short}
+case "$mode" in short|desktop-shell|desktop-terminal|desktop-continuity) ;; *) exit 2 ;; esac
 root=/usr/lib/hermes-container-manager
 guard=/var/lib/hcm-package
 [[ $(id -u) != 0 && ! -e $root && ! -e $guard ]]
@@ -25,9 +27,14 @@ curl --fail --silent --show-error --location --retry 2 --max-time 90 "$url" -o "
 printf '%s  %s\n' "$digest" "$tmp/electron.zip" | sha256sum --check
 sudo apt-get update -qq
 sudo apt-get install -y -qq apparmor xvfb xauth xdotool libgtk-3-0t64 libnss3 libasound2t64 libgbm1 xterm
+if [[ $mode != short && $mode != desktop-terminal ]]; then sudo apt-get install -y -qq openbox; fi
 python3 tools/build-deb.py --electron "$tmp/electron.zip" "$tmp/hermes-container-manager.deb"
 sudo dpkg -i "$tmp/hermes-container-manager.deb"
 test ! -e "$guard/package-transaction.json"
+if [[ $mode == desktop-terminal ]]; then
+    sudo bash tests/run-native-terminal.bash --disposable
+    exit
+fi
 for role in local cloud; do
     if output=$(sudo flock -x "$guard/package.lock" runuser -u "$(id -un)" -- "$guard/hcm-desktop-role" "$role" 2>&1) ||
         [[ $output != 'HCM or Hermes Desktop is in use,'* ]]; then
@@ -71,8 +78,12 @@ const { linuxOutput } = require('./desktop/native-output.cjs');
     process.exitCode = 1;
 });
 JS
-ELECTRON_RUN_AS_NODE=1 NODE_OPTIONS=--invalid-hcm-launch-fixture-flag \
-    xvfb-run -a /usr/bin/hermes-container-manager >"$tmp/launcher.log" 2>&1 &
+if [[ $mode == short ]]; then
+    ELECTRON_RUN_AS_NODE=1 NODE_OPTIONS=--invalid-hcm-launch-fixture-flag \
+        xvfb-run -a /usr/bin/hermes-container-manager >"$tmp/launcher.log" 2>&1 &
+else
+    xvfb-run -a bash -c 'openbox --sm-disable >/dev/null 2>&1 & exec /usr/bin/hermes-container-manager' >"$tmp/launcher.log" 2>&1 &
+fi
 pid=$!
 # Locate the X display created by xvfb-run from its child environment.
 start=$SECONDS
@@ -101,6 +112,41 @@ while (( SECONDS - start < 30 )); do
                 test ! -e "$guard/package-transaction.json"
                 echo "PASS: fixed Ubuntu launcher displayed the manager with Chromium sandbox enabled"
                 echo "PASS: Ubuntu package removal refused a live manager without blocking the installed pair"
+                if [[ $mode == desktop-continuity ]]; then
+                    DISPLAY="$display" XAUTHORITY="$auth" xdotool windowclose "$id"
+                    sleep 185
+                    DISPLAY="$display" XAUTHORITY="$auth" /usr/bin/hermes-container-manager >/dev/null 2>&1 &
+                    activation=$SECONDS
+                    while (( SECONDS - activation < 15 )); do
+                        if DISPLAY="$display" XAUTHORITY="$auth" xdotool search --onlyvisible --name '^Hermes Container Manager$' |
+                            grep -qx "$id"; then
+                            echo 'PASS: opening HCM again after 185 seconds revealed the same native window'
+                            exit 0
+                        fi
+                        sleep .2
+                    done
+                    echo "Ubuntu reactivation timed out after $((SECONDS - activation))s (limit 15s)." >&2
+                    exit 1
+                fi
+                if [[ $mode == desktop-shell ]]; then
+                    if sudo dpkg -i "$tmp/hermes-container-manager.deb" >"$tmp/replace.log" 2>&1; then
+                        echo "The package replaced HCM during a live application session." >&2
+                        exit 1
+                    fi
+                    test ! -e "$guard/package-transaction.json"
+                    DISPLAY="$display" XAUTHORITY="$auth" xdotool windowfocus "$id" key ctrl+q
+                    idle=$SECONDS
+                    while kill -0 "$pid" 2>/dev/null && (( SECONDS - idle < 20 )); do sleep .2; done
+                    if kill -0 "$pid" 2>/dev/null; then
+                        echo "Ubuntu voluntary Quit timed out after $((SECONDS - idle))s (limit 20s)." >&2
+                        exit 1
+                    fi
+                    sudo dpkg -i "$tmp/hermes-container-manager.deb"
+                    sudo dpkg -r hermes-container-manager
+                    test -x "$guard/hcm-package-guard" && test -x "$guard/hcm-managed-tools"
+                    test ! -e "$guard/package-transaction.json"
+                    echo 'PASS: idle replacement and removal retained the stable managed tools guard'
+                fi
                 exit 0
             fi
         done

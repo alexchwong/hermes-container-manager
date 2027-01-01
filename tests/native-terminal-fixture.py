@@ -1,0 +1,106 @@
+"""Exercise the installed backend's graphical xterm and disposable sudo policy."""
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import selectors
+import ssl
+import subprocess
+import time
+
+
+def wait_for(label, seconds, callback):
+    started = time.monotonic()
+    while time.monotonic() - started < seconds:
+        result = callback()
+        if result is not None:
+            return result
+        time.sleep(0.2)
+    raise RuntimeError(f"{label} timed out after {time.monotonic() - started:.1f}s (limit {seconds}s).")
+
+
+class NativeSession:
+    def __init__(self, ready):
+        self.ready = ready
+
+    def api(self, url, body=None):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        with http.client.HTTPSConnection("127.0.0.1", self.ready["port"], context=context, timeout=12) as connection:
+            connection._http_vsn = 10
+            connection._http_vsn_str = "HTTP/1.0"
+            connection.connect()
+            assert hashlib.sha256(connection.sock.getpeercert(binary_form=True)).hexdigest() == self.ready["certificateSha256"]
+            connection.request("GET" if body is None else "POST", url, None if body is None else json.dumps(body),
+                               {"Host": f"127.0.0.1:{self.ready['port']}", "Origin": "hcm://desktop",
+                                "X-HCM-Token": self.ready["token"], "Content-Type": "application/json"})
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+
+
+def xdotool(*args, input=None):
+    return subprocess.run(["xdotool", *args], input=input, capture_output=True, text=True, timeout=10)
+
+
+def main():
+    home = Path.home()
+    wsl = "wsl2" in os.uname().release.lower()
+    if wsl:
+        guard = home / ".local/state/hcm-package/hcm-package-guard"
+        backend = home / ".local/share/hermes-container-manager/backend"
+    else:
+        guard = Path("/var/lib/hcm-package/hcm-package-guard")
+        backend = Path("/usr/lib/hermes-container-manager/backend")
+    command = [str(guard), *(["--private"] if wsl else []), "--", "/usr/bin/python3", "-I", "-B", "-c",
+               "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module('hcm.desktop_session',run_name='__main__')",
+               str(backend)]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                wait_for("Installed native backend readiness", 20, lambda: True if selector.select(0.1) else None)
+                session = NativeSession(json.loads(process.stdout.readline(2048)))
+
+            def start():
+                status, plan = session.api("/api/prerequisite/plan", {"kind": "xephyr"})
+                assert status == 200 and plan["actions"] == [["/usr/bin/apt-get", "install", "-y", "--no-remove", "xserver-xephyr"]]
+                assert session.api("/api/prerequisite/apply", {"code": plan["code"]})[0] == 202
+                status, attention = session.api("/api/native/attention")
+                assert status == 200 and attention["status"] == "pending"
+                assert session.api("/api/native/attention", {"id": "0" * 32, "step": 1})[0] == 409
+                return attention
+
+            def observe():
+                result = xdotool("search", "--onlyvisible", "--name", "^Hermes Container Manager$")
+                return result.stdout.splitlines()[0] if result.returncode == 0 and result.stdout.strip() else None
+
+            def result():
+                status, value = session.api("/api/prerequisite/result")
+                assert status == 200
+                return value if value["status"] != "pending" else None
+
+            first = start()
+            assert observe() is None
+            assert session.api("/api/native/attention/cancel", {"id": first["id"], "step": first["step"]})[0] == 200
+            assert wait_for("Cancelled administrator reservation", 15, result)["status"] == "cancelled"
+            second = start()
+            assert session.api("/api/native/attention", {"id": second["id"], "step": second["step"]})[0] == 200
+            popup = wait_for("Real xterm for desktop privilege", 25, observe)
+            time.sleep(2)
+            assert xdotool("windowfocus", popup).returncode == 0
+            assert xdotool("type", "--clearmodifiers", "--file", "-", input=os.environ["HCM_FIXTURE_PASSWORD"]).returncode == 0
+            assert xdotool("key", "Return").returncode == 0
+            assert wait_for("Reviewed xserver-xephyr installation", 420, result)["status"] == "verified"
+            installed = subprocess.check_output(["dpkg-query", "-W", "-f=${db:Status-Status}", "xserver-xephyr"], text=True)
+            assert installed == "installed"
+            assert subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0
+            print("PASS installed native terminal cancellation, real password authentication and ticket cleanup")
+        finally:
+            process.stdin.close()
+            process.wait(timeout=20)
+
+
+if __name__ == "__main__":
+    main()

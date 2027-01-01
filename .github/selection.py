@@ -10,7 +10,8 @@ REPOSITORY = "alexchwong/hermes-container-manager"
 BRANCH = "refs/heads/devel"
 UPGRADE = ("service-maintenance", "lifecycle-switch")
 PARTS = ("files", "lifecycle-fresh", "upgrade-maintenance", *UPGRADE,
-         "restore-reinstall", "deletion-recovery", "desktop", "recovery")
+         "restore-reinstall", "deletion-recovery", "desktop", "recovery",
+         "desktop-shell", "desktop-terminal", "desktop-continuity")
 RECOVERY = ("writer-recovery", "cloud-recovery", "model-routing", "server-moves", "cloud-routing", "assignment-recovery")
 RECOVERY_PARTS = {"installed-ubuntu": RECOVERY, "installed-wsl": RECOVERY + ("windows-relay", "windows-servers")}
 MATRICES = {job: PARTS + parts for job, parts in RECOVERY_PARTS.items()}

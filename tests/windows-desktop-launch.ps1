@@ -1,4 +1,5 @@
 # Short fixed-entry check for the disposable WSL runner.
+param([ValidateSet('short','desktop-shell','desktop-terminal','desktop-continuity')][string]$Mode = 'short')
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $root = Join-Path $env:LOCALAPPDATA 'Programs\Hermes Container Manager'
@@ -19,27 +20,13 @@ $installer = Join-Path $env:RUNNER_TEMP 'hermes-container-manager-candidate.exe'
 python tools/build-windows-exe.py --electron $zip $installer
 if ((Get-Item -LiteralPath $installer).Length -le 0) { throw 'The Windows executable candidate is empty.' }
 Write-Output 'PASS: built the fixed-entry Windows EXE candidate from the pinned Electron distribution'
-New-Item -ItemType Directory -Path $root,$guard | Out-Null
-tar.exe -xf $zip -C $root
-Copy-Item desktop,hcm -Destination $root -Recurse
-Copy-Item VERSION -Destination $root
-Copy-Item hermes-config-manager-windows.ps1 -Destination $root
-$lock = Join-Path $guard 'package.lock'
-[IO.File]::WriteAllBytes($lock, [byte[]]@())
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-try {
-    foreach ($path in $guard,$lock) {
-        $acl = Get-Acl -LiteralPath $path
-        $acl.SetOwner($identity.User)
-        Set-Acl -LiteralPath $path -AclObject $acl
-    }
-} finally { $identity.Dispose() }
+$windowsPowerShell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+if ($Mode -eq 'desktop-shell') {
+    & $windowsPowerShell -NoProfile -NonInteractive -File "$PSScriptRoot/windows-native-install.ps1" -Installer $installer
+    return
+}
+& $windowsPowerShell -NoProfile -NonInteractive -File "$PSScriptRoot/windows-native-install.ps1" -Installer $installer -InstallOnly
 $launcher = Join-Path $root 'hcm-desktop.exe'
-# Windows PowerShell 5 supports compiling the windowed entry executable.
-& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command '
-    $ErrorActionPreference = "Stop"
-    Add-Type -Path @("packaging/WindowsPackageGuard.cs","packaging/WindowsDesktopEntry.cs","packaging/WindowsNativeOutput.cs") -OutputAssembly (Join-Path $env:LOCALAPPDATA "Programs\Hermes Container Manager\hcm-desktop.exe") -OutputType WindowsApplication
-'
 
 $export = Join-Path $env:RUNNER_TEMP 'hcm-private-output'
 New-Item -ItemType Directory -Path $export | Out-Null
@@ -119,27 +106,6 @@ const { windowsOutput, windowsOutputParent, windowsReadBackupKey } = require('./
 }
 
 $distro = 'Ubuntu-24.04'
-$archive = Join-Path $env:RUNNER_TEMP 'hcm-desktop-backend.tar'
-git archive -o $archive HEAD hcm VERSION hermes-config-manager-windows.ps1 packaging/hcm-package-guard packaging/hcm-desktop-role
-$linuxArchive = (wsl.exe -d $distro -u root --exec wslpath -a $archive).Trim()
-$prepare = @'
-set -eu
-/usr/sbin/useradd -m -s /bin/bash hcm-launch
-home=/home/hcm-launch
-backend=$home/.local/share/hermes-container-manager/backend
-guard=$home/.local/state/hcm-package
-install -d "$backend"
-tar -xf "$1" -C "$backend"
-install -d "$home/.local/state"
-chown -R hcm-launch:hcm-launch "$home/.local"
-/usr/sbin/runuser -u hcm-launch -- python3 "$backend/packaging/hcm-package-guard" --private --provision
-install -m 700 -o hcm-launch -g hcm-launch "$backend/packaging/hcm-package-guard" "$guard/hcm-package-guard"
-install -m 700 -o hcm-launch -g hcm-launch "$backend/packaging/hcm-desktop-role" "$guard/hcm-desktop-role"
-printf "\n[user]\ndefault=hcm-launch\n" >> /etc/wsl.conf
-'@
-wsl.exe -d $distro -u root --exec bash -ec ($prepare.Replace("`r", '')) bash $linuxArchive
-wsl.exe --terminate $distro
-Start-Sleep -Seconds 3
 $user = (wsl.exe -d $distro --exec id -un).Trim()
 if ($user -cne 'hcm-launch') { throw 'WSL did not start as the fixture owner.' }
 wsl.exe -d $distro --exec /home/hcm-launch/.local/state/hcm-package/hcm-package-guard --help | Out-Null
@@ -258,6 +224,11 @@ try {
     }
     if ($start.HasExited -or $window.HasExited) { throw 'Closing the manager ended its guarded Windows process.' }
     Assert-BackendLock
+    if ($Mode -eq 'desktop-continuity') {
+        Start-Sleep -Seconds 185
+        $running = @(wsl.exe --list --running --quiet | ForEach-Object { ($_ -replace '\x00','').Trim() })
+        if ($running -cnotcontains $distro) { throw 'The selected WSL registration stopped during the 185-second idle interval.' }
+    }
     $activation = Start-Process -FilePath $launcher -ArgumentList "--wsl-registration=$id" -PassThru
     $watch.Restart()
     while ([HcmWindowProbe]::Classify($window.Id) -cne 'manager' -and $watch.Elapsed.TotalSeconds -lt 10) {
@@ -276,3 +247,7 @@ try {
     if ($activation -and !$activation.HasExited) { Stop-Process -Id $activation.Id -ErrorAction SilentlyContinue }
 }
 if ($saveFailure) { throw $saveFailure }
+if ($Mode -eq 'desktop-terminal') {
+    $source = (wsl.exe -d $distro -u root --exec wslpath -a (Get-Location).Path).Trim()
+    wsl.exe -d $distro -u root --cd $source --exec bash tests/run-native-terminal.bash --disposable
+}
