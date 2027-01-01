@@ -145,6 +145,9 @@ const { linuxOutput } = require('./desktop/native-output.cjs');
     process.exitCode = 1;
 });
 JS
+if [[ $mode == desktop-shell ]]; then
+    node tests/native-large-output.cjs "$tmp"
+fi
 if [[ $mode == short ]]; then
     ELECTRON_RUN_AS_NODE=1 NODE_OPTIONS=--invalid-hcm-launch-fixture-flag \
         xvfb-run -a /usr/bin/hermes-container-manager >"$tmp/launcher.log" 2>&1 &

@@ -81,6 +81,66 @@ function Install-Pair([string]$Registration, [string]$Label) {
     }
 }
 
+function Confirm-SurvivingBackendRefusesReplacement([string]$Registration) {
+    $backend = '/home/hcm-launch/.local/share/hermes-container-manager/backend'
+    $guard = '/home/hcm-launch/.local/state/hcm-package/hcm-package-guard'
+    $source = "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module('hcm.desktop_session',run_name='__main__')"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($source))
+    $info = [Diagnostics.ProcessStartInfo]::new('wsl.exe',
+        ('-d {0} --exec {1} --private -- /usr/bin/python3 -I -B -c "import base64,sys;exec(base64.b64decode(sys.argv.pop(1)))" {2} {3}' -f $distro, $guard, $backend, $encoded))
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $pairPath = Join-Path $state 'installed-pair.json'
+    $hostManifest = Join-Path $root 'host-files.json'
+    $beforePair = (Get-FileHash -LiteralPath $pairPath).Hash
+    $beforeHost = (Get-FileHash -LiteralPath $hostManifest).Hash
+    $beforeLinux = Invoke-FixtureWsl -d $distro --exec sha256sum "$backend/backend-files.json"
+
+    $worker = [Diagnostics.Process]::Start($info)
+    try {
+        # The backend writes its private readiness frame after taking both locks.
+        $null = $worker.StandardError.ReadToEndAsync()
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $line = $worker.StandardOutput.ReadLineAsync()
+        if (!$line.Wait(20000)) {
+            throw "Guarded WSL backend readiness timed out after $($clock.Elapsed.TotalSeconds)s (limit 20s)."
+        }
+        try { $ready = $line.Result | ConvertFrom-Json -ErrorAction Stop }
+        catch { throw 'The guarded WSL backend did not provide a valid readiness frame.' }
+        if ($ready.schema -ne 1 -or $ready.distribution -cne $distro -or $ready.pid -le 0 -or $worker.HasExited) {
+            throw 'The independent backend did not remain active in the paired WSL registration.'
+        }
+
+        $attempt = Start-Process -FilePath $Installer -ArgumentList "/deploy=$Registration" -PassThru
+        Complete-Setup $attempt 'Replacement while only the guarded WSL backend is active' 1
+        $outcome = Get-Content -LiteralPath (Join-Path $state 'last-deployment-check.json') -Raw | ConvertFrom-Json
+        if ($outcome.status -cne 'refused' -or $outcome.phase -cne 'verify-wsl-guard' -or $outcome.reason -cne 'worker-busy') {
+            throw 'The replacement did not refuse specifically at the active WSL package guard.'
+        }
+        $afterLinux = Invoke-FixtureWsl -d $distro --exec sha256sum "$backend/backend-files.json"
+        if ($worker.HasExited -or $beforeLinux -cne $afterLinux -or
+            (Get-FileHash -LiteralPath $pairPath).Hash -ne $beforePair -or
+            (Get-FileHash -LiteralPath $hostManifest).Hash -ne $beforeHost -or
+            (Test-Path -LiteralPath (Join-Path $state 'package-transaction.json'))) {
+            throw 'The WSL guard refusal changed the installed pair or interrupted the surviving backend.'
+        }
+    } finally {
+        $worker.StandardInput.Close()
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        if (!$worker.WaitForExit(20000)) {
+            $worker.Kill()
+            throw "Guarded WSL backend shutdown timed out after $($clock.Elapsed.TotalSeconds)s (limit 20s)."
+        }
+        if ($worker.ExitCode -ne 0) { throw 'The guarded WSL backend did not stop cleanly after pipe closure.' }
+        $worker.Dispose()
+    }
+    Install-Pair $Registration 'Replacement after the surviving WSL backend released its guard'
+    Write-Output 'PASS: surviving WSL backend refused replacement without mutation, then allowed an idle retry'
+}
+
 Invoke-FixtureWsl -d $distro -u root --exec sh -ec "useradd -m -s /bin/bash hcm-launch; printf '\n[user]\ndefault=hcm-launch\n' >> /etc/wsl.conf"
 Invoke-FixtureWsl --terminate $distro
 $owner = (Invoke-FixtureWsl -d $distro --exec id -un | Out-String).Trim()
@@ -140,6 +200,12 @@ Click-SetupButton 'Quit'
 Wait-DesktopCondition 'Voluntary quit of the paired Windows manager' 25 {
     if ($manager.HasExited) { $true }
 } | Out-Null
+Wait-DesktopCondition 'Windows launcher exited after voluntary quit' 10 {
+    $launchers = @(Get-Process -Name 'hcm-desktop' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -ieq (Join-Path $root 'hcm-desktop.exe') })
+    if (!$launchers.Count) { $true }
+} | Out-Null
+Confirm-SurvivingBackendRefusesReplacement $registration
 # This is the freshly created, disposable CI registration, with fixture files only.
 Invoke-FixtureWsl --unregister $distro
 $remove = Start-Process -FilePath $Installer -ArgumentList '/uninstall' -PassThru
@@ -206,6 +272,8 @@ const { windowsOutputParent } = require('./desktop/native-output.cjs');
         throw 'The native output helper did not safely refuse the exFAT volume.'
     }
     Write-Output 'PASS: native Windows output refused a real exFAT destination without writing'
+    node tests/native-large-output.cjs $storageFixture $env:HCM_STORAGE_FIXTURE_LAUNCHER
+    if ($LASTEXITCODE -ne 0) { throw 'The installed Windows launcher failed the large NTFS publication fixture.' }
 } finally {
     Remove-Item Env:HCM_STORAGE_FIXTURE_DESTINATION,Env:HCM_STORAGE_FIXTURE_LAUNCHER,Env:HCM_STORAGE_FIXTURE_CONTROL -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $image) {
