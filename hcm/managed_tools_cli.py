@@ -21,7 +21,6 @@ import runpy
 import sys
 
 bootstrap, tools, state, code, legacy = sys.argv[1:]
-checks = runpy.run_path(bootstrap)
 owner = os.getuid()
 
 def verify():
@@ -29,7 +28,14 @@ def verify():
         checks["verify_no_package_guard"](Path(pwd.getpwuid(owner).pw_dir), owner)
     return checks["verified_tree"](Path(tools), owner)
 
-verify()
+try:
+    checks = runpy.run_path(bootstrap)
+    verify()
+except (OSError, ValueError, TypeError, KeyError):
+    print("Use the matching verified HCM release to repair or extract the managed tools. "
+          "Run the extracted command through the existing HCM package guard when present.", file=sys.stderr)
+    raise SystemExit(1) from None
+
 sys.dont_write_bytecode = True
 sys.path.insert(0, tools)
 from hcm.privilege import run
@@ -44,7 +50,14 @@ def confirmed(label, lines):
     print(label)
     for line in lines:
         print(line)
-    return input("Continue with this reviewed action? [y/N] ").strip().lower() == "y"
+    try:
+        approved = input("Continue with this reviewed action? [y/N] ").strip().lower() == "y"
+    except (EOFError, KeyboardInterrupt):
+        print()
+        approved = False
+    if not approved:
+        print("Cancelled.")
+    return approved
 
 
 def verify_installed_service():
@@ -134,7 +147,6 @@ def remove(state, tools, bootstrap, *, legacy_extraction=False):
         lines.extend(["Both Hermes homes, Imports, Library, Safe, assignments, private archives and backups are kept.",
                       "Managed Desktop launch entries are removed. Local approval and dispatch are reset."])
         if not confirmed("Remove Managed Hermes", lines):
-            print("Cancelled.")
             return 0
         if reviewed is not None and service_review(state)[0] != reviewed:
             raise ValueError("The installation or active work changed. Run the command again to review it.")

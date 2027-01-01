@@ -1,5 +1,7 @@
 # Development
 
+- Interrupted removal reviews cancel cleanly. Invalid managed tools now show repair guidance.
+
 - If a ZIP save loses confirmation, check the destination and rescan before quitting. An older cleanup request now leaves your latest package review open.
 
 - Cancel a review before quitting or switching Ubuntu distributions. Check Activity for interrupted operations.

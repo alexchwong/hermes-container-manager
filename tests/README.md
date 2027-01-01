@@ -6,6 +6,8 @@ Run commands from the checkout root. Use Python 3.12 or later and python3-yaml o
 
 The short package guard checks run shared and exclusive opens, interrupted marker refusal and retry after release. Use `PYTHONPATH=tests:. python3 -m unittest test_package_guard` for the Linux executable, including a reader that outlives its launcher. The native Windows guard cases run in `tests/windows-offline.ps1` on Windows. On Linux that script compiles the Windows guard source.
 
+Run `PYTHONPATH=tests:. python3 -m unittest test_managed_tools` for retained inventory, desktop adoption and independent removal checks. The short offline job covers terminal cancellation via a pseudo-terminal, staged commands, private launch refusals and the isolated runner before import.
+
 Run `PYTHONPATH=tests:. python3 -m unittest test_desktop_session test_server` on Ubuntu for the private desktop backend and existing API regressions. The desktop cases use OpenSSL and Node to check the inherited readiness pipe, pinned TLS, request framing, browser refusal, session contention and refusal of a previous backend's token and approval over loopback. Run `node tests/desktop-readiness.cjs` for the main process's readiness frame validation.
 
 With the verified Electron version from `desktop/electron-release.json`, run `electron --ozone-platform=headless tests/desktop-window-smoke.cjs` on Linux. The smoke test opens the sandboxed manager and verifies that one scoped backend reply completes while the window is hidden.

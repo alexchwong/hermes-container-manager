@@ -1,13 +1,23 @@
+import errno
+import fcntl
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import pty
 import runpy
+import select
+import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
+import termios
+import threading
+import time
 import unittest
 from contextlib import nullcontext, redirect_stdout
 from types import SimpleNamespace
@@ -15,9 +25,27 @@ from unittest.mock import patch
 
 from hcm import managed_tools_cli, server
 from hcm.desktop_client import DesktopBusy, desktop_lock, locked_packages, menu_entry, register_managed_entries
+from hcm.desktop_session import session_tls
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def run_removal_prompt(state, pending_recovery):
+    # Give the ordinary subprocess its own controlling terminal for Ctrl-C.
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    reference = "a" * 64
+    review = FileNotFoundError if pending_recovery else lambda _: ({"reference": reference, "running": []}, None)
+    inspection = {"status": "verified", "recovery": {"state": "removing", "mode": "keep", "reference": reference}}
+
+    def dispatch(_state, _tools, _bootstrap, plan, **_options):
+        (state / plan).write_text(json.dumps(inspection) if plan == "inspect-recovery" else "removed")
+        return inspection if plan == "inspect-recovery" else {"status": "verified"}
+
+    with (patch.object(managed_tools_cli, "service_review", side_effect=review),
+          patch.object(managed_tools_cli.privilege, "managed_plan", side_effect=lambda _s, _n, op, *_a, **_kw: op),
+          patch.object(managed_tools_cli, "execute", side_effect=dispatch)):
+        return managed_tools_cli.remove(state, state / "tools", state / "verifier")
 
 
 class ManagedToolsTest(unittest.TestCase):
@@ -41,6 +69,252 @@ class ManagedToolsTest(unittest.TestCase):
             member.write_bytes(data)
         self.evidence = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
         self.enterContext(patch.dict(self.publish.__globals__, {"official_manifest": lambda _: self.evidence}))
+
+    def run_command(self, operation, arguments, **kwargs):
+        started = time.monotonic()
+        try:
+            return subprocess.run(arguments, stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, timeout=10, **kwargs)
+        except subprocess.TimeoutExpired:
+            self.fail(f"{operation} timed out after {time.monotonic() - started:.1f}s (limit 10s)")
+
+    def staged_backend(self):
+        stage = self.root / "stage"
+        runpy.run_path(str(ROOT / "tools/build-deb.py"))["stage_backend"](stage)
+        return stage / "backend"
+
+    def retained_tools(self):
+        backend = self.staged_backend()
+        guard = self.home / ".local/state/hcm-package"
+        guard.mkdir(mode=0o700, parents=True)
+        wrapper = guard / "hcm-managed-tools"
+        shutil.copyfile(backend / "packaging/hcm-managed-tools", wrapper)
+        location = self.home / ".local/share/hermes-managed-tools"
+        location.mkdir(mode=0o700, parents=True)
+        pointer = location / "current"
+        pointer.write_text("1.2.3\n")
+        active = location / "releases/1.2.3"
+        active.parent.mkdir(mode=0o700)
+        shutil.copytree(self.source, active)
+        # Safe controls for the actual independent entry points.
+        for name, contents in {
+            "desktop_client.py": "def entry(*, role_lock_held): print('Role entry')\n",
+            "managed_tools_cli.py": "def remove(*args, **kwargs): print('Removal entry')\n",
+            "privilege.py": "print('Runner entry')\ndef run(state, code, *, verify_source):\n"
+                            "    verify_source()\n    return 0\n",
+        }.items():
+            (active / "hcm" / name).write_text(contents)
+        manifest = dict(runpy.run_path(str(wrapper))["CANDIDATE"], version="1.2.3",
+                        service=self.evidence["hcm/managed_service.py"],
+                        files={file.relative_to(active).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest()
+                               for file in active.rglob("*") if file.is_file()})
+        proof = guard / "managed-tools-v1.2.3.json"
+        proof.write_text(json.dumps(manifest))
+        return backend, wrapper, active, pointer, proof, manifest
+
+    def test_malformed_retained_inventory_refuses_commands_adoption_and_launch(self):
+        backend, wrapper, active, pointer, proof, manifest = self.retained_tools()
+        before = pointer.stat()
+        # Replace only the account location. Execute the staged command as shipped.
+        command = ("import pwd, runpy, sys, types; account = sys.argv[1]; del sys.argv[:2]; "
+                   "pwd.getpwuid = lambda _: types.SimpleNamespace(pw_dir=account); "
+                   "runpy.run_path(sys.argv[0], run_name='__main__')")
+        state = self.state / "hermes-config-manager"
+        state.mkdir(mode=0o700)
+        shapes = (("null", dict(manifest, files=None)), ("array", dict(manifest, files=[])),
+                  ("missing", {key: value for key, value in manifest.items() if key != "files"}),
+                  ("service mismatch", dict(manifest, service="f" * 64)), ("valid", manifest))
+        context, pin = session_tls()
+        with (patch.object(server, "__file__", str(backend / "hcm/server.py")),
+              patch.object(server.inventory, "managed_installation", return_value="Installed"),
+              patch("hcm.desktop_client.display_problem", return_value=None),
+              server.LocalServer(self.home, state, "WSL2 fixture", desktop=self.root / "desktop",
+                                 desktop_tls=context) as app):
+            app.adoption_pending = False
+            listener = threading.Thread(target=app.serve_forever)
+            listener.start()
+            try:
+                for label, inventory in shapes:
+                    with self.subTest(inventory=label):
+                        valid = label == "valid"
+                        proof.write_text(json.dumps(inventory))
+                        for args, output in ((("role", "cloud"), "Role entry\n"), (("role", "local"), "Role entry\n"),
+                                             (("remove",), "Removal entry\n")):
+                            result = self.run_command("Retained tools command",
+                                [sys.executable, "-I", "-c", command, str(self.home), str(wrapper), *args],
+                                env={"XDG_STATE_HOME": str(state.parent), "PATH": "/usr/bin:/bin"})
+                            self.assertFalse(str(self.root) in result.stderr or "Traceback" in result.stderr)
+                            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                             (0, output, "") if valid else (1, "", self.bootstrap["REPAIR"] + "\n"))
+                        app.initial_adoption()
+                        self.assertEqual(app.tools_status, "ready" if valid else "unavailable")
+                        for tools_status in ("unavailable", "ready"):
+                            for role in ("cloud", "local"):
+                                app.tools_status = tools_status
+                                with patch.object(server.subprocess, "Popen") as launch:
+                                    status, reply = self.request_desktop_launch(app, pin, role)
+                                self.assertEqual(status, 202 if valid else 409)
+                                if valid:
+                                    launch.assert_called_once()
+                                    self.assertEqual(reply, {"status": "launching"})
+                                else:
+                                    launch.assert_not_called()
+                                    self.assertIn("review managed tools repair", reply["error"])
+                                    self.assertEqual(app.tools_status, "unavailable")
+                                app.desktop_processes.clear()
+                        self.assertTrue(os.path.samestat(before, pointer.stat()))
+                        self.assertEqual(list(active.parent.iterdir()), [active])
+                        self.assertFalse(list(state.glob("*.json")))
+                        self.assertFalse((self.home / ".local/bin").exists())
+            finally:
+                app.shutdown()
+                listener.join()
+
+    def request_desktop_launch(self, app, pin, role):
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.check_hostname = False
+        tls.verify_mode = ssl.CERT_NONE
+        body = json.dumps({"environment": role})
+        request = (f"POST /api/managed/desktop HTTP/1.0\r\nHost: {app.authority}\r\n"
+                   f"Origin: hcm://desktop\r\nX-HCM-Token: {app.token}\r\n"
+                   f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n{body}")
+        started = time.monotonic()
+        try:
+            with socket.create_connection(app.server_address, timeout=5) as connection, tls.wrap_socket(connection) as peer:
+                self.assertEqual(hashlib.sha256(peer.getpeercert(binary_form=True)).hexdigest(), pin)
+                peer.sendall(request.encode("ascii"))
+                with peer.makefile("rb") as response:
+                    status = int(response.readline().split()[1])
+                    while response.readline() not in (b"\r\n", b""):
+                        pass
+                    return status, json.load(response)
+        except TimeoutError:
+            self.fail(f"Desktop launch timed out after {time.monotonic() - started:.1f}s (limit 5s per socket operation)")
+
+    def removal_prompt(self, state, pending_recovery, inputs):
+        receipt = state / "inspect-recovery"
+        script = ("from pathlib import Path; from sys import argv; "
+                  "from test_managed_tools import run_removal_prompt; "
+                  "raise SystemExit(run_removal_prompt(Path(argv[1]), argv[2] == '1'))")
+        terminal, child_terminal = pty.openpty()
+        prompt = b"Continue with this reviewed action? [y/N] "
+        output = bytearray()
+        submitted = 0
+        earlier = None
+        started = time.monotonic()
+        try:
+            try:
+                child = subprocess.Popen([sys.executable, "-c", script, str(state), str(int(pending_recovery))],
+                    stdin=child_terminal, stdout=child_terminal, stderr=child_terminal, start_new_session=True,
+                    env={**os.environ, "PYTHONPATH": os.pathsep.join((str(ROOT / "tests"), str(ROOT)))})
+            finally:
+                os.close(child_terminal)
+            with child:
+                try:
+                    while True:
+                        remaining = started + 10 - time.monotonic()
+                        if remaining <= 0 or not select.select([terminal], [], [], remaining)[0]:
+                            self.fail(f"Removal prompt timed out after {time.monotonic() - started:.1f}s (limit 10s)")
+                        try:
+                            chunk = os.read(terminal, 4096)
+                        except OSError as error:
+                            if error.errno != errno.EIO:
+                                raise
+                            break
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                        if output.endswith(prompt):
+                            self.assertLess(submitted, len(inputs))
+                            if submitted == 1:
+                                earlier = receipt.read_bytes()
+                            os.write(terminal, inputs[submitted])
+                            submitted += 1
+                    status = child.wait(timeout=max(0, started + 10 - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    self.fail(f"Removal command timed out after {time.monotonic() - started:.1f}s (limit 10s)")
+                except BaseException:
+                    child.kill()
+                    raise
+        finally:
+            os.close(terminal)
+        self.assertEqual(submitted, len(inputs))
+        self.assertEqual(status, 0)
+        self.assertFalse(str(self.root).encode() in output or b"Traceback" in output)
+        if earlier is not None:
+            self.assertEqual(receipt.read_bytes(), earlier)
+        return output
+
+    def test_independent_removal_prompt_handles_eof_and_ctrl_c_as_cancellation(self):
+        for phase, prefix, operation in (("inspect", [], None), ("remove", [], "remove-managed"),
+                                         ("resume", [b"y\n"], "resume-removal")):
+            for label, answer in (("no", b"n\n"), ("EOF", b"\x04"), ("Ctrl-C", b"\x03"), ("yes", b"y\n")):
+                # The affirmative inspection control continues to the resume prompt.
+                if phase == "inspect" and label == "yes":
+                    continue
+                with self.subTest(phase=phase, answer=label):
+                    state = self.state / f"{phase}-{label}"
+                    state.mkdir(mode=0o700)
+                    output = self.removal_prompt(state, phase != "remove", [*prefix, answer])
+                    expected = {"inspect-recovery"} if prefix else set()
+                    if label == "yes":
+                        expected.add(operation)
+                    self.assertEqual(output.count(b"Cancelled."), int(label != "yes"))
+                    self.assertEqual({path.name for path in state.iterdir() if not path.name.endswith(".lock")}, expected)
+
+    def test_terminal_runner_refuses_before_import_and_preserves_pending_review(self):
+        _, wrapper, active, _, proof, manifest = self.retained_tools()
+        module = active / "hcm/privilege.py"
+        original = module.read_bytes()
+        plan = {"operation": "inspect-recovery"}
+        code = managed_tools_cli.privilege.code_for(plan)
+        pending = self.state / f"privilege-{code}.json"
+        record = {"status": "pending", "plan": plan}
+        managed_tools_cli.privilege.write_record(pending, record)
+        previous = pending.read_bytes()
+
+        def run(entry, runner=managed_tools_cli.RUNNER, legacy="0", *args):
+            return self.run_command("Independent terminal runner",
+                [sys.executable, "-I", "-c", runner, str(entry), str(active), str(self.state), code, legacy, *args])
+
+        def refuse(result):
+            self.assertFalse(str(self.root) in result.stderr or "Traceback" in result.stderr)
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertTrue(result.stderr.startswith(self.bootstrap["REPAIR"]))
+            self.assertEqual(list(self.state.iterdir()), [pending])
+            self.assertEqual(pending.read_bytes(), previous)
+
+        allowed = run(wrapper)
+        self.assertEqual((allowed.returncode, allowed.stdout, allowed.stderr), (0, "Runner entry\n", ""))
+        refuse(run(wrapper.with_name("missing-verifier")))
+        for files in ([], None, {}):
+            with self.subTest(files=files):
+                proof.write_text(json.dumps(dict(manifest, files=files)))
+                refuse(run(wrapper))
+        proof.write_text(json.dumps(manifest))
+        # Select the real WSL guard check with a disposable account location.
+        legacy = ("import os, pwd, sys, types\n"
+                  "account = sys.argv.pop()\n"
+                  "pwd.getpwuid = lambda _: types.SimpleNamespace(pw_dir=account)\n"
+                  "os.uname = lambda: types.SimpleNamespace(release='fixture-WSL2')\n"
+                  + managed_tools_cli.RUNNER)
+        guarded = run(wrapper, legacy, "1", str(self.home))
+        refuse(guarded)
+        self.assertIn("existing HCM package guard", guarded.stderr)
+        module.unlink()
+        refuse(run(wrapper))
+        module.write_bytes(original + b"print('Rejected module loaded')\n")
+
+        def terminal(arguments, *, check):
+            self.assertFalse(check)
+            refuse(self.run_command("Launched terminal runner", [sys.executable, *arguments[5:]]))
+
+        with (patch.dict(os.environ, DISPLAY=":fixture"), patch.object(managed_tools_cli, "sudo_terminal"),
+              patch.object(managed_tools_cli, "subprocess", SimpleNamespace(run=terminal)),
+              self.assertRaisesRegex(ValueError, "Run the command again to review recovery")):
+            managed_tools_cli.execute(self.state, active, wrapper, plan, legacy_extraction=False)
+        self.assertEqual(json.loads(pending.read_bytes()), record)
 
     def test_standalone_preflight_leaves_no_pending_record(self):
         for display in ("", ":99"):

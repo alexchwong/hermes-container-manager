@@ -72,7 +72,8 @@ def authenticate(raw, expected_version, revision=None):
     if (not isinstance(manifest, dict) or manifest.get("project") != PROJECT or manifest.get("version") != expected_version
             or not re.fullmatch("[a-f0-9]{40}", manifest.get("revision", ""))
             or revision is not None and manifest["revision"] != revision
-            or manifest.get("service") != manifest["files"].get("hcm/managed_service.py")):
+            or not isinstance(files := manifest.get("files"), dict)
+            or manifest.get("service") != files.get("hcm/managed_service.py")):
         raise ValueError(REPAIR)
     return manifest
 
@@ -87,8 +88,8 @@ def official_manifest(version):
         with read_member(root, f"managed-tools-v{version}.json", root.stat().st_uid) as proof:
             raw = proof.read(MAX_MANIFEST + 1)
     manifest = authenticate(raw, version)
-    files = manifest.get("files")
-    if (manifest.get("version") != version or not isinstance(files, dict) or not 1 <= len(files) <= 256
+    files = manifest["files"]
+    if (manifest.get("version") != version or not 1 <= len(files) <= 256
             or not {"VERSION", "hcm/desktop_client.py", "hcm/managed_service.py", "hcm/managed_tools_cli.py",
                     "hcm/privilege.py", "hcm/icons/hermes-cloud-blue-256.png",
                     "hcm/icons/hermes-local-red-256.png"}.issubset(files)
