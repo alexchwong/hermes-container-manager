@@ -97,6 +97,9 @@ class DesktopSessionTest(unittest.TestCase):
         request = (f"POST /api/native/quit HTTP/1.0\r\nHost: {self.authority}\r\n"
                    f"Origin: hcm://desktop\r\nX-HCM-Token: {self.ready['token']}\r\n"
                    "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+        check = request.replace("/api/native/quit ", "/api/native/quit-check ")
+        self.assertEqual(self.request(check, with_body=True), (200, {"status": "idle"}))
+        self.assertIsNone(self.backend.poll())
         for role in ("local", "cloud"):
             lock = self.state / f"desktop-{role}.lock"
             lock.touch(mode=0o600, exist_ok=True)
@@ -105,6 +108,7 @@ class DesktopSessionTest(unittest.TestCase):
                 status, body = self.request(request, with_body=True)
                 self.assertEqual(status, 409)
                 self.assertIn(role.title(), body["error"])
+                self.assertEqual(self.request(check, with_body=True), (status, body))
                 self.assertIsNone(self.backend.poll())
         self.assertEqual(self.request(request), 200)
         started = time.monotonic()

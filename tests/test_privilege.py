@@ -253,10 +253,16 @@ class CombinedBackupTest(unittest.TestCase):
                 export.mkdir(mode=0o700)
                 path = export / "private.zip"
                 original = os.fsync
+                state_syncs = 0
 
                 def sync(fd):
-                    target = export if failure == "export" else root
-                    if failure != "ticket" and os.path.samestat(os.fstat(fd), target.stat()):
+                    nonlocal state_syncs
+                    info = os.fstat(fd)
+                    if os.path.samestat(info, root.stat()):
+                        state_syncs += 1
+                    if failure == "export" and os.path.samestat(info, export.stat()):
+                        raise OSError("synthetic failure")
+                    if failure == "record" and state_syncs > 1 and os.path.samestat(info, root.stat()):
                         raise OSError("synthetic failure")
                     original(fd)
 
@@ -268,6 +274,37 @@ class CombinedBackupTest(unittest.TestCase):
                 self.assertEqual(saved["portable"]["id"], self.receipt["id"])
                 if failure != "record":
                     self.assertIn(self.receipt["name"], saved["message"])
+
+    def test_changed_review_only_records_zero_steps_on_the_claimed_record(self):
+        plan = {"kind": "managed", "operation": privilege.COMBINED_BACKUP}
+        code = privilege.code_for(plan)
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory)
+                record = state / f"privilege-{code}.json"
+                review = {"status": "pending", "plan": plan}
+                privilege.write_record(record, review)
+
+                def revalidate(*_):
+                    if replaced:
+                        privilege.write_record(record, review)
+                    raise ValueError("The reviewed backup changed. Rescan before continuing.")
+
+                with (patch.object(privilege, "open", mock_open(), create=True),
+                      patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+                      patch.object(privilege, "current_plan", side_effect=revalidate) as current,
+                      patch.object(privilege, "verify_policy") as authenticate):
+                    self.assertEqual(privilege.run(state, code), 1)
+                    self.assertEqual(privilege.run(state, code), 1)
+                current.assert_called_once_with(state, plan)
+                authenticate.assert_not_called()
+                self.assertTrue((state / f"claim-{code}").is_file())
+                result = json.loads(record.read_text())
+                if replaced:
+                    self.assertEqual(result, review)
+                else:
+                    self.assertEqual(result["status"], "refused")
+                    self.assertEqual(result["completed"], [])
 
     def test_force_killing_launcher_leaves_no_named_partial(self):
         with tempfile.TemporaryDirectory() as directory:

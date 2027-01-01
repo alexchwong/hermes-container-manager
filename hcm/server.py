@@ -599,7 +599,7 @@ class LocalServer(ThreadingHTTPServer):
             with self.native_admission:
                 self.native_connections -= 1
 
-    def prepare_native_quit(self):
+    def prepare_native_quit(self, *, commit=True):
         """Called by the authenticated host while holding the mutation lock."""
         from hcm.desktop_client import locked_packages
         state = self.workspace.state
@@ -622,8 +622,9 @@ class LocalServer(ThreadingHTTPServer):
                 held.enter_context(locked_packages(state))
                 if not verify_idle_operations(state):
                     raise ValueError("Saved operation evidence could not verify idle state. Check Activity and resolve pending operations before quitting.")
-                self.native_exit_locks.enter_context(held.pop_all())
-            self.native_stopping = True
+                if commit:
+                    self.native_exit_locks.enter_context(held.pop_all())
+                    self.native_stopping = True
 
     def open_recovery_details(self, record, code=None):
         if self.recovery_details:
@@ -1110,14 +1111,18 @@ class Handler(BaseHTTPRequestHandler):
             request = json.loads(body)
             if not isinstance(request, dict):
                 raise ValueError("Expected a JSON object. Reload HCM and submit the form again.")
-            if self.path == "/api/native/quit" and self.server.desktop_tls is not None:
+            if self.path in ("/api/native/quit", "/api/native/quit-check") and self.server.desktop_tls is not None:
                 if request:
                     raise ValueError("Quit does not accept operation parameters.")
-                self.server.prepare_native_quit()
-                try:
-                    self.reply(200, {"status": "stopping"})
-                finally:
-                    self.server.shutdown()
+                if self.path.endswith("-check"):
+                    self.server.prepare_native_quit(commit=False)
+                    self.reply(200, {"status": "idle"})
+                else:
+                    self.server.prepare_native_quit()
+                    try:
+                        self.reply(200, {"status": "stopping"})
+                    finally:
+                        self.server.shutdown()
             elif self.path == "/api/workflow/plan":
                 if set(request) != {"operation"} or request["operation"] not in ("setup", "upgrade"):
                     raise ValueError("Choose setup or upgrade.")

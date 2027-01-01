@@ -140,7 +140,12 @@ function startup() {
         if (!current) {
             throw new Error('The private backend is unavailable. Check that HCM and its operations have stopped before reopening.');
         }
+        const isCurrent = () => backend?.current() === current;
         if (process.platform === 'win32') {
+            const idle = await sessionRequest(current, '/api/native/quit-check', {}, isCurrent);
+            if (idle.status !== 200 || idle.payload.status !== 'idle') {
+                throw new Error(idle.payload.error || 'HCM could not verify that it is safe to stop the session.');
+            }
             const verb = switching ? 'Switch' : 'Quit';
             const { response } = await dialog.showMessageBox(window, {
                 type: 'warning', title: TITLE,
@@ -150,7 +155,7 @@ function startup() {
             });
             if (response !== 1) return false;
         }
-        const result = await sessionRequest(current, '/api/native/quit', {}, () => backend?.current() === current);
+        const result = await sessionRequest(current, '/api/native/quit', {}, isCurrent);
         if (result.status !== 200 || result.payload.status !== 'stopping') {
             throw new Error(result.payload.error || 'HCM could not verify that it is safe to stop the session.');
         }

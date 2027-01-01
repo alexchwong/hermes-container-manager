@@ -588,8 +588,8 @@ def windows_payload(state):
         recorded = payload.get("recordedAt")
         if type(recorded) not in (int, float):
             return "Unknown. No valid Windows helper status."
-        age = time.time() - recorded
-        if not 0 <= age <= 3600:
+        now = time.time()
+        if not now - 3600 <= recorded <= now:
             return "Unknown. Windows helper status is stale."
         return payload
     except (OSError, ValueError, KeyError, TypeError):

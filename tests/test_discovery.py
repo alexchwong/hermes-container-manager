@@ -19,7 +19,7 @@ class DiscoveryTest(unittest.TestCase):
         record.write_text(json.dumps(fixture))
         self.assertEqual(windows_payload(state), fixture)
         for change in ({"distro": "Ubuntu-26.04"}, {"schema": True}, {"apps": []},
-                       {"recordedAt": True}, {"recordedAt": fixture["recordedAt"] - 3601}):
+                       {"recordedAt": True}, {"recordedAt": 10**500}, {"recordedAt": fixture["recordedAt"] - 3601}):
             record.write_text(json.dumps({**fixture, **change}))
             self.assertTrue(windows_payload(state).startswith("Unknown."))
         record.write_text(json.dumps(fixture))

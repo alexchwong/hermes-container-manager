@@ -52,6 +52,14 @@ class PasswordlessPolicy(ValueError):
     """A sudo invocation succeeded immediately after clearing the ticket."""
 
 
+def sync_record_directory(path):
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def write_record(path, value, *, durable=False):
     staged = None
     try:
@@ -63,11 +71,7 @@ def write_record(path, value, *, durable=False):
         os.replace(staged, path)
         staged = None
         if durable:
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            sync_record_directory(path.parent)
     finally:
         if staged is not None:
             staged.unlink(missing_ok=True)
@@ -1165,6 +1169,21 @@ class ProviderOutcome(Exception):
     """The private picker returned a fixed non-success outcome."""
 
 
+def read_privilege_review(record):
+    limit = 512 * 1024
+    descriptor = os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > limit):
+            raise ValueError("The private review record could not be verified.")
+        raw = stream.read(limit + 1)
+    saved = json.loads(raw)
+    if not isinstance(saved, dict) or len(raw) > limit:
+        raise ValueError("The private review record could not be verified.")
+    return info, saved
+
+
 def run(state, code):
     if os.getuid() == 0 or not sys.stdin.isatty() or not sys.stdout.isatty():
         return 1
@@ -1172,12 +1191,13 @@ def run(state, code):
     with open("/dev/tty", "w", encoding="utf-8"):
         pass
     record = state / f"privilege-{code}.json"
-    info = record.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+    try:
+        identity, saved = read_privilege_review(record)
+    except (OSError, ValueError):
         return 1
-    saved = json.loads(record.read_text())
     reviewed = saved.get("plan", {})
-    if saved != {"status": "pending", "plan": reviewed} or code_for(reviewed) != code:
+    if (not isinstance(reviewed, dict) or saved != {"status": "pending", "plan": reviewed}
+            or code_for(reviewed) != code):
         return 1
     if reviewed.get("kind") == "docker-remove":
         print(DOCKER_REMOVAL_RETIRED, flush=True)
@@ -1186,11 +1206,34 @@ def run(state, code):
         except (EOFError, OSError, KeyboardInterrupt):
             pass
         return 1
+    # Persist the claim before revalidating. A rejected plan cannot be replayed,
+    # and only this runner can record that the reviewed action never started.
+    try:
+        descriptor = os.open(state / f"claim-{code}", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return 1
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    sync_record_directory(state)
+
+    def matches_review():
+        current_identity, current_saved = read_privilege_review(record)
+        return os.path.samestat(identity, current_identity) and current_saved == saved
+
+    if not matches_review():
+        return 1
     try:
         plan = current_plan(state, reviewed)
         if plan != reviewed:
             raise ValueError(plan_change(reviewed, plan))
     except ValueError as error:
+        if matches_review():
+            write_record(record, {"status": "refused", "plan": reviewed, "completed": [],
+                                  "message": str(error)}, durable=True)
+        return 1
+    if not matches_review():
         return 1
     result = {"status": "failed", "completed": [], "remaining": list(plan["actions"]),
               "commands": plan["diagnostics"] + plan["argv"],
@@ -1201,12 +1244,6 @@ def run(state, code):
         result["plan"] = {"kind": "managed", "operation": "assign-servers"}
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, stop_for_signal)
-    # The explicit claim is written before any sudo call. A second runner cannot reuse it.
-    try:
-        descriptor = os.open(state / f"claim-{code}", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        return 1
-    os.close(descriptor)
     backup_key_selection = None
     operation = plan.get("operation")
     combined_outcome = {}
