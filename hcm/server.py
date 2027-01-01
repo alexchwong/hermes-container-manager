@@ -539,7 +539,7 @@ def public_providers(rows):
 
 
 class LocalServer(ThreadingHTTPServer):
-    def __init__(self, home, state, platform, desktop=None, *, desktop_tls=None):
+    def __init__(self, home, state, platform, desktop=None, *, desktop_tls=None, request_handler=None):
         self.token = secrets.token_urlsafe(32)
         self.workspace = Workspace(home, state)
         self.platform = platform
@@ -568,23 +568,13 @@ class LocalServer(ThreadingHTTPServer):
             self.app_version = (source.parent / "VERSION").read_text().strip()
         except OSError:
             self.app_version = "Unknown"
-        self.assets = {}
-        if desktop_tls is None:
-            preserved = ("index.html", "app.js", "style.css", "assignments.js")
-            manager = os.environ.get("HCM_UI") != "preserved" or not all((source / name).is_file() for name in preserved)
-            page, script = ("manager.html", "manager.js") if manager else ("index.html", "app.js")
-            scripts = (script, "manager_assignments.js" if manager else "assignments.js")
-            styles = ("manager.css", "manager_base.css") if manager else ("style.css",)
-            self.assets = {"/": ((source / page).read_bytes(), "text/html")}
-            for names, mime in ((scripts, "text/javascript"), (styles, "text/css")):
-                self.assets.update({"/" + name: ((source / name).read_bytes(), mime) for name in names})
         self.windows_helper = None
         if "WSL2" in platform:
             try:
                 self.windows_helper = (source.parent / "hermes-config-manager-windows.ps1").read_bytes()
             except FileNotFoundError:
                 pass
-        super().__init__(("127.0.0.1", 0), Handler)
+        super().__init__(("127.0.0.1", 0), request_handler or Handler)
         self.authority = f"127.0.0.1:{self.server_port}"
 
     def process_request_thread(self, request, address):
@@ -773,15 +763,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if not self.allowed(self.path.startswith("/api/")):
-            self.reply(403, {"error": "Request refused. Reopen the private launch URL from the running HCM terminal."})
+            self.reply(403, {"error": "Request refused. Reopen HCM from its installed desktop entry."})
             return
         if self.path.startswith("/api/files/"):
             self.file_browser()
             return
-        if self.path in self.server.assets:
-            data, mime = self.server.assets[self.path]
-            self.reply(200, data, mime + "; charset=utf-8")
-        elif self.path == "/hermes-config-manager-windows.ps1" and self.server.windows_helper is not None:
+        if self.path == "/hermes-config-manager-windows.ps1" and self.server.windows_helper is not None:
             self.reply(200, self.server.windows_helper, "application/octet-stream")
         elif self.path in ("/api/managed/result", "/api/docker/result", "/api/prerequisite/result"):
             job = self.server.popup
@@ -1086,7 +1073,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self.allowed(api=True):
-            self.reply(403, {"error": "Request refused. Reopen the private launch URL from the running HCM terminal."})
+            self.reply(403, {"error": "Request refused. Reopen HCM from its installed desktop entry."})
             return
         if self.path in {"/api/docker-remove/plan", "/api/docker-remove/apply"}:
             self.reply(409, {"error": DOCKER_REMOVAL_RETIRED})
@@ -1808,7 +1795,7 @@ def main():
     try:
         if not (args.report or args.desktop):
             raise ValueError("Open HCM from the installed desktop application menu.")
-        platform(require_display=bool(args.desktop))
+        label = platform(require_display=bool(args.desktop))
         home = Path.home()
         state = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "hermes-config-manager"
         private_directory(state)

@@ -2476,7 +2476,7 @@
       desc(
         "Missing or stale evidence means unknown. WSL must use its default NAT networking.",
       ) +
-      '<a href="/hermes-config-manager-windows.ps1" download>Download Windows helper</a>' +
+      desc("The Windows helper is included with the installed HCM desktop package.") +
       desc(
         "In Windows PowerShell from the helper folder, replace Ubuntu with the exact name from wsl --list --quiet. Preview .\\hermes-config-manager-windows.ps1 -Setup -Distro Ubuntu -WhatIf",
       ) +

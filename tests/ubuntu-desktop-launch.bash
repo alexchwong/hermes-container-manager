@@ -54,6 +54,12 @@ while (( SECONDS - start < 30 )); do
         for id in $(DISPLAY="$display" XAUTHORITY="$auth" xdotool search --onlyvisible --name '^Hermes Container Manager$' 2>/dev/null || true); do
             geometry=$(DISPLAY="$display" XAUTHORITY="$auth" xdotool getwindowgeometry --shell "$id" 2>/dev/null || true)
             if grep -qx WIDTH=1200 <<<"$geometry" && grep -qx HEIGHT=820 <<<"$geometry"; then
+                lock_status=0
+                sudo flock -x -n -E 42 "$guard/package.lock" true || lock_status=$?
+                if [[ $lock_status != 42 ]]; then
+                    echo "The visible HCM session did not hold the package guard." >&2
+                    exit 1
+                fi
                 echo "PASS: fixed Ubuntu launcher displayed the manager with Chromium sandbox enabled"
                 exit 0
             fi

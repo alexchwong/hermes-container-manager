@@ -60,6 +60,7 @@ wsl.exe --terminate $distro
 Start-Sleep -Seconds 3
 $user = (wsl.exe -d $distro --exec id -un).Trim()
 if ($user -cne 'hcm-launch') { throw 'WSL did not start as the fixture owner.' }
+wsl.exe -d $distro --exec /home/hcm-launch/.local/state/hcm-package/hcm-package-guard --help | Out-Null
 
 @'
 const { spawnSync } = require('node:child_process');

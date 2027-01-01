@@ -1,7 +1,7 @@
 """Disposable browser contracts for the three-tab entry. No privileged execution."""
 
 from contextlib import ExitStack
-from browser_fixture import goto_browser
+from browser_fixture import browser_server, goto_browser
 
 import os
 import json
@@ -440,7 +440,7 @@ def main():
     with tempfile.TemporaryDirectory() as d, sync_playwright() as pw:
         home = Path(d)
         browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
-        with server.LocalServer(home, home / "state", "Ubuntu test") as app:
+        with browser_server(home, home / "state", "Ubuntu test") as app:
             threading.Thread(target=app.serve_forever, daemon=True).start()
             for n in names:
                 t = Screen(browser, app)
@@ -1076,7 +1076,7 @@ def handoff(t):
     t.click("Update HCM")
     t.see("Unconfirmed result")
     expect(t.page.locator("#outcome")).to_contain_text("Start menu")
-    with server.LocalServer(t.app.workspace.home, t.app.workspace.state, "Ubuntu test") as app:
+    with browser_server(t.app.workspace.home, t.app.workspace.state, "Ubuntu test") as app:
         threading.Thread(target=app.serve_forever, daemon=True).start()
         try:
             assert app.authority != t.app.authority
@@ -1584,7 +1584,7 @@ def backup_key_reminder(t):
 
     with tempfile.TemporaryDirectory() as temporary:
         home = Path(temporary)
-        with server.LocalServer(home, home / "state", "Ubuntu WSL2") as app:
+        with browser_server(home, home / "state", "Ubuntu WSL2") as app:
             threading.Thread(target=app.serve_forever, daemon=True).start()
             screen = Screen(t.page.context.browser, app)
             screen.overview["platform"] = "Ubuntu WSL2"

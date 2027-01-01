@@ -15,6 +15,30 @@ SESSION_SOCKET = "session.sock"
 SESSION_URL = re.compile(r"http://127\.0\.0\.1:[0-9]{1,5}/#[A-Za-z0-9_-]{43}")
 
 
+def browser_server(home, state, label):
+    from hcm import server
+
+    source = Path(server.__file__).resolve().parent
+    preserved = ("index.html", "app.js", "style.css", "assignments.js")
+    manager = os.environ.get("HCM_UI") != "preserved" or not all((source / name).is_file() for name in preserved)
+    page, script = ("manager.html", "manager.js") if manager else ("index.html", "app.js")
+    scripts = (script, "manager_assignments.js" if manager else "assignments.js")
+    styles = ("manager.css", "manager_base.css") if manager else ("style.css",)
+    assets = {"/": ((source / page).read_bytes(), "text/html")}
+    for names, mime in ((scripts, "text/javascript"), (styles, "text/css")):
+        assets.update({"/" + name: ((source / name).read_bytes(), mime) for name in names})
+
+    class BrowserHandler(server.Handler):
+        def do_GET(self):
+            if self.path in assets and self.allowed():
+                data, mime = assets[self.path]
+                self.reply(200, data, mime + "; charset=utf-8")
+            else:
+                super().do_GET()
+
+    return server.LocalServer(home, state, label, request_handler=BrowserHandler)
+
+
 @contextmanager
 def session_address(state):
     """Reach the private state directory by descriptor. Socket paths have a short length limit."""
@@ -93,7 +117,7 @@ def serve(home, state, label):
 
     for name in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(name, end)
-    with server.LocalServer(home, state, label) as app:
+    with browser_server(home, state, label) as app:
         try:
             if application_update.resume_upgrade(home, state, app.app_version):
                 app.workflow = server.review_workflow(app, "upgrade")

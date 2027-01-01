@@ -839,6 +839,26 @@ class LocalSessionTest(unittest.TestCase):
             server.main()
         self.assertEqual(error.exception.code, 2)
 
+    def test_cli_report_does_not_start_a_server(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from hcm import server
+
+        source = self.home / "app" / "hcm" / "server.py"
+        source.parent.mkdir(parents=True)
+        state = self.home / "state" / "hermes-config-manager"
+        with patch.object(server, "__file__", str(source)), patch.object(server, "LocalServer") as listener, \
+                patch.object(server, "platform", return_value="Native Ubuntu") as label, \
+                patch.object(server, "diagnostic_report", return_value={"platform": "Native Ubuntu"}) as report, \
+                patch.object(Path, "home", return_value=self.home), patch.dict(os.environ, XDG_STATE_HOME=str(state.parent)), \
+                patch("sys.argv", ["hermes-config-manager", "--report"]), redirect_stdout(StringIO()):
+            self.assertEqual(server.main(), 0)
+        listener.assert_not_called()
+        label.assert_called_once_with(require_display=False)
+        report.assert_called_once_with(state, "Native Ubuntu")
+        self.assertEqual(json.loads((source.parent.parent / "report" / "diagnostics.json").read_text()),
+                         {"platform": "Native Ubuntu"})
+
     def test_docker_group_membership_changes_are_not_offered(self):
         for kind in ("group", "remove-group"):
             with self.subTest(kind=kind):

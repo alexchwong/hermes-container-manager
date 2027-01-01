@@ -71,7 +71,7 @@ for selector in (None, "preserved"):
     os.environ.pop("HCM_UI", None)
     if selector:
         os.environ["HCM_UI"] = selector
-    with server.LocalServer(Path.cwd(), state, "Ubuntu WSL2") as app:
+    with fixture["browser_server"](Path.cwd(), state, "Ubuntu WSL2") as app:
         threading.Thread(target=app.serve_forever, daemon=True).start()
         base = "http://" + app.authority
         url = base + "/#" + app.token

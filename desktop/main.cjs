@@ -268,10 +268,16 @@ function startup() {
                 }
             },
         });
-        if (!backend.current()) {
+        const session = backend.current();
+        if (!session) {
             throw new Error('The private HCM backend closed during startup. Reopen HCM before continuing.');
         }
         startupCheckpoint('private backend ready');
+        const response = await sessionRequest(session, '/api/workflow/result');
+        if (response.status !== 200 || backend.current() !== session) {
+            throw new Error('The private HCM session could not be verified. Reopen HCM before continuing.');
+        }
+        startupCheckpoint('private session verified');
         if (selection) await refreshWindows(selection, true);
         if (reuseWindow) {
             window.webContents.reload();
