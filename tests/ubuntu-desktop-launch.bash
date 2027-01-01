@@ -10,10 +10,8 @@ guard=/var/lib/hcm-package
 
 tmp=$(mktemp -d)
 pid=
-role_display=
 cleanup() {
     if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi
-    if [[ -n $role_display ]]; then kill "$role_display" 2>/dev/null || true; fi
     rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -238,24 +236,24 @@ while (( SECONDS - start < 30 )); do
                         exit 1
                     fi
                     sudo dpkg -i "$tmp/hermes-container-manager.deb"
+                    assets=()
+                    for role in local cloud; do
+                        entry="$XDG_DATA_HOME/applications/hcm-hermes-$role.desktop"
+                        grep -Fqx "Exec=\"$guard/hcm-desktop-role\" $role" "$entry"
+                        icon=$(sed -n 's/^Icon=//p' "$entry")
+                        [[ $icon == "$HOME/.local/share/hermes-managed-tools/releases/"*/hcm/icons/*.png ]]
+                        assets+=("$entry" "$icon")
+                    done
+                    sha256sum -- "${assets[@]}" >"$tmp/retained-desktop.sha256"
                     sudo dpkg -r hermes-container-manager
                     test -x "$guard/hcm-package-guard" && test -x "$guard/hcm-managed-tools"
                     test ! -e "$guard/package-transaction.json"
+                    sha256sum --check --status "$tmp/retained-desktop.sha256"
                     echo 'PASS: idle replacement and removal retained the stable managed tools guard'
-                    menu="$XDG_DATA_HOME/applications/hcm-hermes-cloud.desktop"
                     test ! -e "$root" && test -x "$HOME/.local/bin/hermes-managed-remove"
-                    test -f "$XDG_DATA_HOME/applications/hcm-hermes-local.desktop"
-                    timeout 210s xvfb-run -a bash -ec 'gio launch "$1"; sleep 200' bash "$menu" &
-                    role_display=$!
                     sudo python3 tests/native-continuity-snapshot.py "$(id -un)" "$root/backend" \
-                        --after-uninstall --desktop --wait >/dev/null
-                    if sudo dpkg -i "$tmp/hermes-container-manager.deb" >"$tmp/role-replace.log" 2>&1; then
-                        echo 'The package installed while independent Cloud Desktop held the stable guard.' >&2
-                        exit 1
-                    fi
-                    grep -q 'HCM or Hermes Desktop is in use' "$tmp/role-replace.log"
-                    test ! -e "$root" && test ! -e "$guard/package-transaction.json"
-                    echo 'PASS: standalone Cloud Desktop opened from its menu after HCM removal and blocked reinstall'
+                        --after-uninstall "$XDG_DATA_HOME" "$tmp/hermes-container-manager.deb"
+                    sha256sum --check --status "$tmp/retained-desktop.sha256"
                 fi
                 exit 0
             fi

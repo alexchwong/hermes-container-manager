@@ -1,13 +1,15 @@
 """Capture live protected service, gateway and HCM backend identities."""
 import argparse
 import json
+import os
 from pathlib import Path
 import pwd
+import signal
 import subprocess
 import time
 
 
-def identities(uid, *, backend=False):
+def identities(uid, *, backend=False, role="cloud"):
     found = []
     for proc in Path("/proc").iterdir():
         if not proc.name.isdecimal():
@@ -17,7 +19,8 @@ def identities(uid, *, backend=False):
                 continue
             argv = (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
             matched = (any(b'run_module("hcm.desktop_session"' in arg for arg in argv) if backend else
-                       len(argv) == 5 and argv[2].endswith(b"/hcm-managed-tools") and argv[3:] == [b"role", b"cloud"])
+                       len(argv) == 5 and argv[2].endswith(b"/hcm-managed-tools")
+                       and argv[3:] == [b"role", role.encode("ascii")])
             if matched:
                 start = (proc / "stat").read_text().rsplit(") ", 1)[1].split()[19]
                 found.append([proc.name, start])
@@ -26,15 +29,15 @@ def identities(uid, *, backend=False):
     return found
 
 
-def observe_role(owner, source, expect_open):
+def observe_role(owner, source, expect_open, *, role="cloud"):
     account = pwd.getpwnam(owner)
-    workers = identities(account.pw_uid)
+    workers = identities(account.pw_uid, role=role)
     if not expect_open:
         if workers:
             raise RuntimeError("The continuity control expected the independent Desktop to be closed.")
         return None
     if len(workers) != 1:
-        raise RuntimeError("Could not verify exactly one independent Cloud Desktop client.")
+        raise RuntimeError(f"Could not verify exactly one independent {role.title()} Desktop client.")
     probe = """
 import sys
 from pathlib import Path
@@ -42,16 +45,16 @@ sys.path.insert(0, sys.argv[1])
 from hcm.desktop_client import open_gateway
 from hcm.managed_files import owner_token
 
-connection, result = open_gateway("cloud", "status", owner_token(Path.home() / ".local/state/hermes-config-manager"))
+connection, result = open_gateway(sys.argv[2], "status", owner_token(Path.home() / ".local/state/hermes-config-manager"))
 connection.close()
 raise SystemExit(0 if result["status"] == "connected" else 1)
 """
-    subprocess.run(["runuser", "-u", owner, "--", "/usr/bin/python3", "-I", "-B", "-c", probe, source],
+    subprocess.run(["runuser", "-u", owner, "--", "/usr/bin/python3", "-I", "-B", "-c", probe, source, role],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
     return workers[0]
 
 
-def snapshot(owner, source, expect_open, *, package_removed):
+def snapshot(owner, source, expect_open, *, package_removed, role="cloud"):
     uid = pwd.getpwnam(owner).pw_uid
     service = subprocess.check_output([
         "systemctl", "show", "hermes-config-manager.service",
@@ -61,18 +64,99 @@ def snapshot(owner, source, expect_open, *, package_removed):
     fields = dict(line.split("=", 1) for line in service.splitlines())
     if fields.get("ActiveState") != "active" or not fields.get("InvocationID") or fields.get("MainPID") == "0":
         raise RuntimeError("The protected service is not active.")
-    records = json.loads(subprocess.check_output(["docker", "inspect", "hcm-cloud-hermes"], text=True, timeout=12))
+    records = json.loads(subprocess.check_output(["docker", "inspect", f"hcm-{role}-hermes"], text=True, timeout=12))
     container, = records
     state = container["State"]
     health = state.get("Health", {}).get("Status")
     if not state["Running"] or not state["Pid"] or health in {"unhealthy", "starting"}:
-        raise RuntimeError("The real Cloud gateway is not running and healthy enough for the continuity check.")
+        raise RuntimeError(f"The {role.title()} gateway is not running and healthy enough for the continuity check.")
     workers = identities(uid, backend=True)
     if len(workers) != int(not package_removed):
         raise RuntimeError("The number of ordinary HCM backends did not match the package state.")
     return {"boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(), "service": fields,
             "gateway": [container["Id"], state["StartedAt"], container["RestartCount"], health],
-            "backend": workers[0] if workers else None, "desktop": observe_role(owner, source, expect_open)}
+            "backend": workers[0] if workers else None, "desktop": observe_role(owner, source, expect_open, role=role)}
+
+
+def retained_backend(owner):
+    account = pwd.getpwnam(owner)
+    tools = Path(account.pw_dir) / ".local/share/hermes-managed-tools"
+    version = (tools / "current").read_text().strip()
+    if not version or Path(version).name != version or version in {".", ".."}:
+        raise RuntimeError("The local managed tools pointer is invalid.")
+    return str(tools / "releases" / version)
+
+
+def wait_role(owner, source, *, role, expect_open, limit=140):
+    started = time.monotonic()
+    state = "connect" if expect_open else "exit"
+    while time.monotonic() - started < limit:
+        try:
+            return observe_role(owner, source, expect_open, role=role)
+        except (RuntimeError, subprocess.SubprocessError):
+            time.sleep(0.5)
+    raise RuntimeError(f"{role.title()} Desktop did not {state} after {time.monotonic() - started:.1f}s (limit {limit}s).")
+
+
+def check_removed_desktop(owner, application_data, package, role):
+    source = retained_backend(owner)
+    menu = application_data / "applications" / f"hcm-hermes-{role}.desktop"
+    if not menu.is_file():
+        raise RuntimeError(f"The {role.title()} menu entry did not survive HCM removal.")
+    guard_marker = Path("/var/lib/hcm-package/package-transaction.json")
+    package_root = Path("/usr/lib/hermes-container-manager")
+    if os.path.lexists(package_root) or os.path.lexists(guard_marker):
+        raise RuntimeError("The Ubuntu removal did not leave a stable independent launcher state.")
+    observe_role(owner, source, False, role=role)
+    command = ["runuser", "-u", owner, "--", "env", f"XDG_DATA_HOME={application_data}",
+               "xvfb-run", "-a", "bash", "-ec", 'gio launch "$1"; exec sleep infinity', "bash", str(menu)]
+    with subprocess.Popen(command, start_new_session=True) as display:
+        try:
+            worker = wait_role(owner, source, role=role, expect_open=True)
+            started = time.monotonic()
+            try:
+                attempt = subprocess.run(["dpkg", "-i", str(package)], stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, timeout=20)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f"{role.title()} reinstall refusal took {time.monotonic() - started:.1f}s (limit 20s).") from None
+            if (attempt.returncode == 0 or b"HCM or Hermes Desktop is in use" not in attempt.stdout
+                    or os.path.lexists(package_root) or os.path.lexists(guard_marker)):
+                raise RuntimeError(f"Ubuntu did not refuse reinstall while independent {role.title()} Desktop was open.")
+            current = snapshot(owner, source, True, package_removed=True, role=role)
+            if current["desktop"] != worker:
+                raise RuntimeError(f"The refused reinstall interrupted the independent {role.title()} Desktop.")
+        finally:
+            try:
+                os.killpg(display.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            started = time.monotonic()
+            try:
+                display.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(display.pid, signal.SIGKILL)
+                raise RuntimeError(f"Disposable {role.title()} display exit took {time.monotonic() - started:.1f}s (limit 10s).") from None
+    wait_role(owner, source, role=role, expect_open=False, limit=20)
+    print(f"PASS: standalone {role.title()} Desktop connected from its menu after HCM removal and blocked reinstall", flush=True)
+
+
+def check_removed_desktops(owner, application_data, package):
+    # Reuse the installed service's reviewed setup and its disposable model
+    # process. Each menu is then opened with the chosen role already ready.
+    from installed_model_route import activate_role, installed_assign, ollama_fixture
+
+    check_removed_desktop(owner.pw_name, application_data, package, "cloud")
+    activate_role(owner, "cloud", endpoint="stop")
+    key, _port, _root, serving = ollama_fixture(owner, "native-removal-ollama")
+    with serving():
+        installed_assign(owner, {key: "local"})
+    with serving():
+        installed_assign(owner, {key: "local"})
+        activate_role(owner, "local")
+        try:
+            check_removed_desktop(owner.pw_name, application_data, package, "local")
+        finally:
+            activate_role(owner, "local", endpoint="stop")
 
 
 if __name__ == "__main__":
@@ -81,23 +165,11 @@ if __name__ == "__main__":
     parser.add_argument("backend")
     parser.add_argument("--desktop", action="store_true")
     parser.add_argument("--wait", action="store_true")
-    parser.add_argument("--after-uninstall", action="store_true")
+    parser.add_argument("--after-uninstall", nargs=2, type=Path, metavar=("XDG_DATA_HOME", "DEB"))
     args = parser.parse_args()
     if args.after_uninstall:
-        account = pwd.getpwnam(args.owner)
-        version = (Path(account.pw_dir) / ".local/share/hermes-managed-tools/current").read_text().strip()
-        if not version or Path(version).name != version or version in {".", ".."}:
-            raise RuntimeError("The local managed tools pointer is invalid.")
-        args.backend = str(Path(account.pw_dir) / ".local/share/hermes-managed-tools/releases" / version)
-    if args.wait:
-        started = time.monotonic()
-        while time.monotonic() - started < 140:
-            try:
-                observe_role(args.owner, args.backend, expect_open=args.desktop)
-                break
-            except (RuntimeError, subprocess.SubprocessError):
-                time.sleep(0.5)
-        else:
-            raise RuntimeError(f"Independent Desktop did not connect after {time.monotonic() - started:.1f}s (limit 140s).")
-    print(json.dumps(snapshot(args.owner, args.backend, args.desktop, package_removed=args.after_uninstall),
-                     sort_keys=True))
+        check_removed_desktops(pwd.getpwnam(args.owner), *args.after_uninstall)
+    else:
+        if args.wait:
+            wait_role(args.owner, args.backend, role="cloud", expect_open=args.desktop)
+        print(json.dumps(snapshot(args.owner, args.backend, args.desktop, package_removed=False), sort_keys=True))

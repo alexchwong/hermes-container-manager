@@ -99,6 +99,8 @@ Only the six short checks above run by default. Installer, privilege and integra
 
 After the audit, use `installed-ubuntu:desktop-shell` or `installed-wsl:desktop-shell` for the native installation and maintenance paths. The native Ubuntu shell part runs on both Ubuntu 24.04 and 26.04. Use `desktop-terminal` for graphical xterm and disposable sudo. The `desktop-continuity` part compares the installed gateway, service and backend across two 185-second hide and reactivation intervals on each host. The first interval leaves independent Desktop closed. The second launches the verified official Cloud Desktop from its menu and checks that the same client stays connected. Use the existing installed role, storage and recovery parts for real protected effects.
 
+After native Ubuntu package removal, `desktop-shell` launches each role from its retained menu entry and checks that reinstall refuses while that Desktop remains connected. The Local gateway uses the installed service's reviewed synthetic Ollama assignment.
+
 The Windows shell part starts the packaged backend independently after the manager exits and holds its private pipes open. The installer must refuse replacement at the WSL guard, preserve both installed manifests and succeed once the backend's input pipe closes.
 
 Both native shell parts publish a 257 MiB fixture through the installed output helper and check the saved length and SHA-256. The `restore-reinstall` part exercises the portable ZIP export and reimport.
