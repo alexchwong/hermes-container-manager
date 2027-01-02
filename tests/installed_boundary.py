@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import subprocess
@@ -113,6 +114,67 @@ def protection_loss(owner, cloud, port, command, activate, status):
     print("PASS protection loss during exposure required verified stop and reviewed recovery", flush=True)
 
 
+def cloud_run(cloud):
+    record = managed_runtime.inspect("container", cloud)
+    state = record["State"]
+    if (record["Id"] != cloud or not state["Running"] or state["Paused"] or state["Restarting"]
+            or not state["StartedAt"] or not state["Pid"]):
+        raise AssertionError("Expected the reviewed Cloud instance to be running.")
+    return state["StartedAt"], record["RestartCount"]
+
+
+def relay_failure(cloud, since):
+    """Only fixed fields from this attempt. A supervision message can follow an exit."""
+    details = {}
+    try:
+        state = managed_runtime.inspect("container", cloud)["State"]
+        for key in ("Running", "Paused", "Restarting", "OOMKilled"):
+            if type(state.get(key)) is bool:
+                details[key] = state[key]
+        if state.get("Running") is False:
+            if type(state.get("ExitCode")) is int:
+                details["ExitCode"] = state["ExitCode"]
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,18}Z", state.get("FinishedAt", "")):
+                details["FinishedAt"] = state["FinishedAt"]
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError):
+        details["inspection"] = "unavailable"
+    details["supervision"] = "unknown"
+    try:
+        message = subprocess.check_output(
+            ["journalctl", "--no-pager", "-u", SERVICE, "--since", f"@{since:.6f}", "-n", "1",
+             "--grep=^Cloud supervision stopped the runtime", "-o", "cat"],
+            stderr=subprocess.DEVNULL, timeout=3)
+        match = re.fullmatch(rb"Cloud supervision stopped the runtime \((role-inspection|settings-review|permit-renewal), [A-Za-z]{1,64}\)\.\n?", message)
+        if match:
+            details["supervision"] = match[1].decode("ascii")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    print("Cloud relay check:", json.dumps(details), flush=True)
+
+
+@contextmanager
+def paired_denial(cloud, remote):
+    since = time.time()
+    try:
+        initial = cloud_run(cloud)
+        yield
+        if cloud_run(cloud) != initial or remote.child.poll() is not None:
+            raise AssertionError("Cloud changed or the receiver exited before the probe.")
+        # The private-address drop rule silently discards packets. No other
+        # output (including an empty successful exec) proves this denial.
+        result = reach(cloud, proof.SERVER, proof.PORT, "unapproved")
+        if cloud_run(cloud) != initial or remote.child.poll() is not None:
+            raise AssertionError("Cloud changed or the receiver exited during the probe.")
+        if result != "TimeoutError" or remote.got("unapproved"):
+            raise AssertionError("The live Cloud denial was not established.")
+    except Exception:
+        try:
+            relay_failure(cloud, since)
+        except Exception:
+            print("Cloud relay diagnostics unavailable.", flush=True)
+        raise
+
+
 def exercise(owner, cloud, command, activate, status, image, *, paired=False, routing=False):
     """Block, approval, use, withdrawal, service loss and a killed setup terminal."""
     operation = lambda name: command(owner, name, status(owner)["providerReference"])
@@ -152,12 +214,14 @@ def exercise(owner, cloud, command, activate, status, image, *, paired=False, ro
             assert reach(cloud, "9.9.9.9", 53, "public") == "connected", "Cloud lost public internet access."
             print("PASS the installed Cloud role reaches public addresses only, while an ordinary container reaches the rest", flush=True)
 
-        replace_private(config, json.dumps({"model": {"provider": "custom", "default": "m", "base_url":
-                                                      f"http://{proof.SERVER}:{proof.PORT}/v1"}}).encode(), 0o600, managed_runtime.AGENT)
-        proof_until(lambda: status(owner)["privateServers"]["needApproval"] == 1, "The new private server was not noticed.")
-        assert any(row["address"] == proof.SERVER and row["port"] == proof.PORT and row["reference"]
-                   for row in status(owner)["privateServers"]["entries"])
-        assert reach(cloud, proof.SERVER, proof.PORT, "unapproved") != "connected"
+        with paired_denial(cloud, remote) if paired else nullcontext():
+            replace_private(config, json.dumps({"model": {"provider": "custom", "default": "m", "base_url":
+                                                          f"http://{proof.SERVER}:{proof.PORT}/v1"}}).encode(), 0o600, managed_runtime.AGENT)
+            proof_until(lambda: status(owner)["privateServers"]["needApproval"] == 1, "The new private server was not noticed.")
+            assert any(row["address"] == proof.SERVER and row["port"] == proof.PORT and row["reference"]
+                       for row in status(owner)["privateServers"]["entries"])
+        if not paired:
+            assert reach(cloud, proof.SERVER, proof.PORT, "unapproved") != "connected"
         activate(owner, "cloud", endpoint="unreachable")
         code, text = terminal(server_action("cloud-approve-servers", False), [])
         assert code == 0 and "The approved server answered as llama.cpp" in text, (code, text[-600:])

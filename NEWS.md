@@ -1,5 +1,6 @@
 # Development
 
+- Quitting HCM or switching Ubuntu distributions now lets routine status refreshes finish.
 - Managed tools install privately even when your session normally allows group writes.
 - During removal, cancel in xterm. The original terminal waits for the result.
 

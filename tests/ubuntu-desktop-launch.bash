@@ -248,22 +248,11 @@ while (( SECONDS - start < 30 )); do
                         exit 1
                     fi
                     test ! -e "$guard/package-transaction.json"
-                    # Quit refuses while a request is active, such as the first status check.
-                    # Dismiss that explanation and ask again, as the owner would. Returning
-                    # to the window starts another status check, so let it finish first.
                     idle=$SECONDS
-                    while kill -0 "$pid" 2>/dev/null && (( SECONDS - idle < 90 )); do
-                        refused=$(DISPLAY="$display" XAUTHORITY="$auth" xdotool search --onlyvisible --name '^Error$' 2>/dev/null | head -1 || true)
-                        if [[ -n $refused ]]; then
-                            DISPLAY="$display" XAUTHORITY="$auth" xdotool windowactivate --sync "$refused" key Return || true
-                            sleep 8
-                        fi
-                        DISPLAY="$display" XAUTHORITY="$auth" xdotool windowactivate --sync "$id" key ctrl+q || true
-                        attempt=$SECONDS
-                        while kill -0 "$pid" 2>/dev/null && (( SECONDS - attempt < 5 )); do sleep .2; done
-                    done
+                    DISPLAY="$display" XAUTHORITY="$auth" xdotool windowactivate --sync "$id" key ctrl+q
+                    while kill -0 "$pid" 2>/dev/null && (( SECONDS - idle < 20 )); do sleep .2; done
                     if kill -0 "$pid" 2>/dev/null; then
-                        echo "Ubuntu voluntary Quit timed out after $((SECONDS - idle))s (limit 90s)." >&2
+                        echo "Ubuntu voluntary Quit timed out after $((SECONDS - idle))s (limit 20s)." >&2
                         exit 1
                     fi
                     sudo dpkg -i "$tmp/hermes-container-manager.deb"

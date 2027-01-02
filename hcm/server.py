@@ -684,6 +684,14 @@ def public_providers(rows):
     return rows
 
 
+REFRESH_DRAIN_SECONDS = 5
+FOCUS_READS = frozenset({
+    "/api/overview", "/api/inventory", "/api/models/rescan",
+    "/api/managed/desktop/local", "/api/managed/desktop/cloud",
+    "/api/files/status?store=library&path=",
+})
+
+
 class LocalServer(ThreadingHTTPServer):
     def __init__(self, home, state, platform, desktop=None, *, desktop_tls=None, request_handler=None):
         self.token = secrets.token_urlsafe(32)
@@ -703,7 +711,9 @@ class LocalServer(ThreadingHTTPServer):
         self.vendor_job = None
         self.desktop = desktop
         self.desktop_tls = desktop_tls
-        self.native_admission = threading.Lock()
+        self.native_admission = threading.Condition()
+        self.native_pending = {}
+        self.native_refreshes = set()
         self.native_connections = 0
         self.native_stopping = False
         self.native_exit_locks = ExitStack()
@@ -819,6 +829,9 @@ class LocalServer(ThreadingHTTPServer):
                 request.close()
                 return
             self.native_connections += 1
+            worker = threading.current_thread()
+            self.native_pending[worker] = time.monotonic() + .2
+            self.native_admission.notify_all()
         try:
             # A peer that never completes TLS must not block the accept loop.
             request.settimeout(10)
@@ -831,6 +844,30 @@ class LocalServer(ThreadingHTTPServer):
         finally:
             with self.native_admission:
                 self.native_connections -= 1
+                self.native_pending.pop(worker, None)
+                self.native_refreshes.discard(worker)
+                self.native_admission.notify_all()
+
+    def classify_native_request(self, refresh=False):
+        worker = threading.current_thread()
+        with self.native_admission:
+            self.native_pending.pop(worker, None)
+            if refresh:
+                self.native_refreshes.add(worker)
+            self.native_admission.notify_all()
+
+    def drain_focus_reads(self):
+        # Caller holds admission and the mutation lock. The six focus reads
+        # finish without the mutation lock. Never wait for a transfer.
+        deadline = time.monotonic() + REFRESH_DRAIN_SECONDS
+        while self.native_connections > 1 and not self.native_stopping:
+            if self.native_connections != 1 + len(self.native_refreshes) + len(self.native_pending):
+                return
+            # Connections still in TLS/header parsing get only a short grace.
+            remaining = min([deadline, *self.native_pending.values()]) - time.monotonic()
+            if remaining <= 0:
+                return
+            self.native_admission.wait(remaining)
 
     def reconcile_interruptions(self):
         """Only an explicit rescan may settle a stranded private record."""
@@ -967,8 +1004,6 @@ class LocalServer(ThreadingHTTPServer):
         from hcm.desktop_client import locked_packages
         state = self.workspace.state
         with self.native_admission:
-            if self.native_connections != 1 or self.native_stopping:
-                raise ValueError("Another HCM request is active. Wait for it to finish before quitting.")
             for role, process in self.desktop_processes.items():
                 if process.poll() is None:
                     raise ValueError(f"Close {role.title()} Hermes Desktop before quitting HCM.")
@@ -982,6 +1017,9 @@ class LocalServer(ThreadingHTTPServer):
             if (self.plans or self.native_export or any(item.expires > time.monotonic() for _, item in self.native_inputs.values()) or
                     not isinstance(current, dict) or current.get("status") in {"pending", "uncertain"}):
                 raise ValueError("A review or unverified operation is still open. Check Activity and resolve it before quitting.")
+            self.drain_focus_reads()
+            if self.native_connections != 1 or self.native_stopping:
+                raise ValueError("Another HCM request is active. Wait for it to finish before quitting.")
             with ExitStack() as held:
                 held.enter_context(locked_packages(state))
                 if not verify_idle_operations(state):
@@ -1156,6 +1194,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed(self.path.startswith("/api/")):
             self.reply(403, {"error": "Request refused. Reopen HCM from its installed desktop entry."})
             return
+        if self.server.desktop_tls is not None:
+            self.server.classify_native_request(self.path in FOCUS_READS)
         if self.path == "/api/native/attention" and self.server.desktop_tls is not None:
             self.reply(200, self.server.native_attention_status())
             return
@@ -1715,6 +1755,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed(api=True):
             self.reply(403, {"error": "Request refused. Reopen HCM from its installed desktop entry."})
             return
+        if self.server.desktop_tls is not None:
+            self.server.classify_native_request()
         if self.path in ("/api/native/attention", "/api/native/attention/cancel") and self.server.desktop_tls is not None:
             self.update_terminal_attention()
             return
@@ -2425,6 +2467,7 @@ def stop_with_window(server):
         if server.desktop_tls is not None:
             with server.native_admission:
                 server.native_stopping = True
+                server.native_admission.notify_all()
                 server.terminal_attention.stop()
             while True:
                 with server.native_admission:

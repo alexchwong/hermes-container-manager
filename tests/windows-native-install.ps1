@@ -129,28 +129,17 @@ function Find-QuitBusyButton($Manager) {
 
 function Close-InstalledManager($Manager) {
     $keys = New-Object -ComObject WScript.Shell
-    # A check can start before the Quit confirmation or as focus returns
-    # after it. Accept only the explicit active-request refusal for a retry.
-    for ($attempt = 1; $attempt -le 4 -and !$Manager.HasExited; $attempt++) {
-        if (!$keys.AppActivate($Manager.Id)) { throw 'Could not focus the installed HCM manager.' }
-        Start-Sleep -Seconds 10
-        $keys.SendKeys('^q')
-        try {
-            Click-SetupButton 'Quit' 10
-        } catch {
-            $retryButton = Find-QuitBusyButton $Manager
-            if (!$retryButton) { throw }
-            $retryButton.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-            continue
-        }
-        $quitResult = Wait-DesktopCondition 'Voluntary quit of the paired Windows manager' 25 {
-            if ($Manager.HasExited) { $true } else { Find-QuitBusyButton $Manager }
-        }
-        if ($quitResult -is [Windows.Automation.AutomationElement]) {
-            $quitResult.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-        }
+    # Allow startup checks to settle before testing one focus and Quit.
+    Start-Sleep -Seconds 10
+    if (!$keys.AppActivate($Manager.Id)) { throw 'Could not focus the installed HCM manager.' }
+    $keys.SendKeys('^q')
+    Click-SetupButton 'Quit' 10
+    $quitResult = Wait-DesktopCondition 'Voluntary quit of the paired Windows manager' 25 {
+        if ($Manager.HasExited) { $true } else { Find-QuitBusyButton $Manager }
     }
-    if (!$Manager.HasExited) { throw 'HCM refused four voluntary Quit attempts because a request was active.' }
+    if ($quitResult -is [Windows.Automation.AutomationElement]) {
+        throw 'HCM refused voluntary Quit because a request was active.'
+    }
     Wait-DesktopCondition 'Windows launcher exited after voluntary quit' 10 {
         $launchers = @(Get-Process -Name 'hcm-desktop' -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -ieq (Join-Path $root 'hcm-desktop.exe') })
