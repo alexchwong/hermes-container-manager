@@ -47,6 +47,16 @@ function Invoke-FixtureWsl {
     & wsl.exe @quoted
     if ($LASTEXITCODE -ne 0) { throw "A disposable WSL fixture command failed ($LASTEXITCODE)." }
 }
+function Invoke-IsolatedWslRoleCheck([string]$RoleDistro, [string]$RoleSource) {
+    # WSLg's X11 socket directory is read-only. The disposable Xvfb checks
+    # need a filesystem socket that HCM can see and bind into the role sandbox.
+    $roleCheck = @'
+test "$WSL_DISTRO_NAME" = Hcm-Replacement-Ubuntu
+mount -t tmpfs -o mode=1777,nodev,nosuid,noexec tmpfs /tmp/.X11-unix
+exec python3 tests/native-continuity-snapshot.py "$@"
+'@
+    Invoke-FixtureWsl -d $RoleDistro -u root --cd $RoleSource --exec unshare --mount --propagation private bash -ec ($roleCheck.Replace("`r", "")) bash @args
+}
 function RegistrationId([string]$Name) {
     $matches = @(Get-ChildItem HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss |
         Where-Object { (Get-ItemProperty -LiteralPath $_.PSPath).DistributionName -ceq $Name })
@@ -97,26 +107,50 @@ function Open-InstalledManager {
     }
 }
 
+function Find-QuitBusyButton($Manager) {
+    $process = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$Manager.Id)
+    $busyMessage = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty,
+        'Another HCM request is active. Wait for it to finish before quitting.')
+    $okay = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty, 'OK')
+    $desktop = [Windows.Automation.AutomationElement]::RootElement
+    foreach ($nativeWindow in $desktop.FindAll([Windows.Automation.TreeScope]::Children, $process)) {
+        try {
+            if ($nativeWindow.FindFirst([Windows.Automation.TreeScope]::Descendants, $busyMessage)) {
+                return $nativeWindow.FindFirst([Windows.Automation.TreeScope]::Descendants, $okay)
+            }
+        } catch [Windows.Automation.ElementNotAvailableException] {
+            # The window closed while it was being inspected.
+        }
+    }
+}
+
 function Close-InstalledManager($Manager) {
     $keys = New-Object -ComObject WScript.Shell
-    # Quit refuses while a status check runs, and returning to the window starts
-    # one. Let it finish, then ask again after dismissing any refusal.
-    $asked = $false
-    for ($attempt = 1; $attempt -le 4 -and !$asked; $attempt++) {
+    # A check can start before the Quit confirmation or as focus returns
+    # after it. Accept only the explicit active-request refusal for a retry.
+    for ($attempt = 1; $attempt -le 4 -and !$Manager.HasExited; $attempt++) {
         if (!$keys.AppActivate($Manager.Id)) { throw 'Could not focus the installed HCM manager.' }
         Start-Sleep -Seconds 10
         $keys.SendKeys('^q')
         try {
             Click-SetupButton 'Quit' 10
-            $asked = $true
         } catch {
-            $keys.SendKeys('{ESC}')
+            $retryButton = Find-QuitBusyButton $Manager
+            if (!$retryButton) { throw }
+            $retryButton.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+            continue
+        }
+        $quitResult = Wait-DesktopCondition 'Voluntary quit of the paired Windows manager' 25 {
+            if ($Manager.HasExited) { $true } else { Find-QuitBusyButton $Manager }
+        }
+        if ($quitResult -is [Windows.Automation.AutomationElement]) {
+            $quitResult.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
         }
     }
-    if (!$asked) { throw 'HCM did not offer Quit after four attempts of 20 seconds.' }
-    Wait-DesktopCondition 'Voluntary quit of the paired Windows manager' 25 {
-        if ($Manager.HasExited) { $true }
-    } | Out-Null
+    if (!$Manager.HasExited) { throw 'HCM refused four voluntary Quit attempts because a request was active.' }
     Wait-DesktopCondition 'Windows launcher exited after voluntary quit' 10 {
         $launchers = @(Get-Process -Name 'hcm-desktop' -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -ieq (Join-Path $root 'hcm-desktop.exe') })
@@ -331,13 +365,13 @@ $manager = Open-InstalledManager
 $before = Get-FileHash -LiteralPath (Join-Path $root 'host-files.json')
 $busy = Start-Process -FilePath $Installer -ArgumentList '/uninstall' -PassThru
 # The stable guard refuses before opening the setup controller.
-$error = Wait-DesktopCondition 'Busy Windows package refusal' 20 {
+$refusalWindow = Wait-DesktopCondition 'Busy Windows package refusal' 20 {
     $busy.Refresh()
     if ($busy.MainWindowHandle -ne 0) {
         [Windows.Automation.AutomationElement]::FromHandle($busy.MainWindowHandle)
     }
 }
-$okay = $error.FindFirst([Windows.Automation.TreeScope]::Descendants,
+$okay = $refusalWindow.FindFirst([Windows.Automation.TreeScope]::Descendants,
     [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, 'OK'))
 if (!$okay) { throw 'The package guard refusal could not be dismissed.' }
 $okay.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
@@ -443,7 +477,7 @@ Wait-DesktopCondition 'Publication of independent WSL removal and role entries' 
     if (($published | Out-String).Trim() -ceq 'ready') { $true }
 } | Out-Null
 Close-InstalledManager $manager
-Invoke-FixtureWsl -d $replacement -u root --cd $source --exec python3 tests/native-continuity-snapshot.py hcm-launch $backend --installed-roles /home/hcm-launch/.local/share
+Invoke-IsolatedWslRoleCheck $replacement $source hcm-launch $backend --installed-roles /home/hcm-launch/.local/share
 $guardPath = '/home/hcm-launch/.local/state/hcm-package/hcm-package-guard'
 Invoke-FixtureWsl -d $replacement --cd $source --exec $guardPath --private -- /usr/bin/python3 -I -B tests/native-settlement.py $backend before
 Invoke-FixtureWsl --shutdown
@@ -471,7 +505,7 @@ Wait-DesktopCondition 'Protected service restarted in retained Ubuntu' 60 {
 } | Out-Null
 $afterReview = (Invoke-FixtureWsl -d $replacement --cd $source --exec bash tests/wsl-retained-tools.bash --disposable review | Out-String).Trim()
 if ($afterReview -cne $retained) { throw 'Reboot or cancelled removal review changed the independent files.' }
-Invoke-FixtureWsl -d $replacement -u root --cd $source --exec python3 tests/native-continuity-snapshot.py hcm-launch $backend --after-wsl-reboot $bootAfter
+Invoke-IsolatedWslRoleCheck $replacement $source hcm-launch $backend --after-wsl-reboot $bootAfter
 $afterRoles = (Invoke-FixtureWsl -d $replacement --cd $source --exec bash tests/wsl-retained-tools.bash --disposable removed | Out-String).Trim()
 if ($afterRoles -cne $retained) { throw 'Launching the two roles changed the retained entry and tools inventory.' }
 Invoke-FixtureWsl -d $replacement -u root --cd $source --exec python3 tests/native-removal-recovery.py interrupt

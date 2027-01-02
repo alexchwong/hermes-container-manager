@@ -744,9 +744,13 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                             return
 
         screen, display = virtual_display.start(owner)
+        # WSLg can leave Xvfb with only an abstract X11 socket. Keep it for
+        # xterm, and give the packaged manager the real Wayland socket.
+        wayland = (["WAYLAND_DISPLAY=wayland-0", "XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir"]
+                   if os.environ.get("HCM_TEST_DESKTOP_WSLG") == "1" else [])
         launcher = None
         try:
-            launcher = subprocess.Popen([*owner, "env", "HCM_UI=manager", "DISPLAY=" + display, "/usr/bin/python3",
+            launcher = subprocess.Popen([*owner, "env", "HCM_UI=manager", "DISPLAY=" + display, *wayland, "/usr/bin/python3",
                                          str(self.package.parent / "browser_fixture.py"), str(self.package)],
                                         stdout=subprocess.PIPE, text=True, start_new_session=True)
             threading.Thread(target=publish, args=(launcher.stdout,), daemon=True).start()
@@ -846,10 +850,32 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
         activate_role(self.owner, "cloud")
         assert any(row["running"] for row in self.status()["environments"])
         with self.approved_page() as page:
-            page.get_by_role("button", name="Storage & Backups", exact=True).click()
-            self.refresh_retained_review(page)
-            page.get_by_role("button", name="Review closing Hermes", exact=True).click()
-            page.get_by_role("button", name="Close Hermes", exact=True).click()
+            review = page.get_by_role("button", name="Review closing Hermes", exact=True)
+            dialog = page.locator("dialog[open]")
+            confirm = dialog.get_by_role("button", name="Close Hermes", exact=True).and_(
+                dialog.locator("button:enabled"))
+            changed = page.locator("#outcome, dialog[open] [role=alert]").filter(
+                has_text="Evidence changed or expired. Cancel, check again and open a fresh review.").first
+            for attempt in range(3):
+                if attempt:
+                    page.reload(wait_until="domcontentloaded")
+                page.get_by_role("button", name="Storage & Backups", exact=True).click()
+                self.refresh_retained_review(page)
+                review.click()
+                started = time.monotonic()
+                try:
+                    expect(confirm.or_(changed).first).to_be_visible(timeout=60000)
+                except AssertionError as error:
+                    raise AssertionError(f"Close Hermes review unavailable after "
+                                         f"{time.monotonic() - started:.1f}s (limit 60s)") from error
+                if not changed.is_visible():
+                    confirm.click()
+                    break
+                if dialog.is_visible():
+                    dialog.get_by_role("button", name="Cancel", exact=True).click()
+                print(f"Close Hermes review changed before approval (attempt {attempt + 1}).", flush=True)
+            else:
+                raise AssertionError("Cloud did not provide a current Close Hermes review in three attempts.")
             expect(page.locator("#outcome")).to_contain_text("Cloud Hermes stopped.", timeout=90000)
         assert not any(row["running"] for row in self.status()["environments"])
 
@@ -1008,7 +1034,9 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                 prefix = ["-c", self.trace, *prefix]
             os.execve(PYTHON, [PYTHON, "-I", *prefix, str(self.package / "hcm/managed_service.py"), *map(str, args)], self.env)
         buffer = b""
-        deadline = time.monotonic() + 1200
+        started = time.monotonic()
+        limit = 1200
+        deadline = started + limit
         try:
             while time.monotonic() < deadline:
                 if not select.select([fd], [], [], 2)[0]:
@@ -1031,7 +1059,8 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                     os.write(fd, b"2\n" if answers.pop(0) == "CONTROLS" else b"1\n")
                     buffer = b""
             else:
-                raise TimeoutError("Private terminal did not finish " + args[0])
+                raise TimeoutError(f"Private terminal {args[0]} timed out after "
+                                   f"{time.monotonic() - started:.1f}s (limit {limit}s)")
             _, code = os.waitpid(pid, 0)
             pid = None
             # Emit only the public failure code, never the terminal or private review.
@@ -1040,6 +1069,13 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                 assert result == 1 and not answers and b"HCM-FAILURE:" + failure.encode() + b"\r\n" in buffer, (args[0], failure, result)
             elif result != (73 if cut else 0) or answers:
                 failures = re.findall(rb"(?m)^HCM-FAILURE:([a-z-]{1,48})\r?$", buffer)
+                if b"agent-unavailable" in failures:
+                    for line in buffer.splitlines():
+                        if re.fullmatch(
+                            rb"Agent verification \((release|tag|registry manifest|registry authentication)\): "
+                            rb"(HTTP [0-9]{3}|transport error|response too large|5s socket timeout after [0-9.]+s)", line,
+                        ):
+                            print(line.decode("ascii"), flush=True)
                 journal = PROTECTED / self.service.DATA_JOURNAL
                 phase = self.guard.private_record(journal).get("phase") if journal.exists() else None
                 raise AssertionError((args[0], result, len(answers), failures, phase))

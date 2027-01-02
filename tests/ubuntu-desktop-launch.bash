@@ -216,7 +216,8 @@ while (( SECONDS - start < 30 )); do
                         else
                             before=$("${snapshot[@]}")
                         fi
-                        DISPLAY="$display" XAUTHORITY="$auth" xdotool windowclose "$id"
+                        # Openbox sends a normal close request with Alt+F4.
+                        DISPLAY="$display" XAUTHORITY="$auth" xdotool windowactivate --sync "$id" key alt+F4
                         hiding=$SECONDS
                         while manager_visible && (( SECONDS - hiding < 5 )); do sleep .2; done
                         if manager_visible; then
