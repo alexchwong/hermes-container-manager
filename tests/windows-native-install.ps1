@@ -20,12 +20,16 @@ function Wait-DesktopCondition([string]$Label, [int]$Limit, [ScriptBlock]$Condit
     } while ($clock.Elapsed.TotalSeconds -lt $Limit)
     throw "$Label timed out after $($clock.Elapsed.TotalSeconds)s (limit ${Limit}s)."
 }
-function Click-SetupButton([string]$Label) {
-    $button = Wait-DesktopCondition "HCM installer button $Label" 45 {
-        $names = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $title)
+function Click-SetupButton([string]$Caption, [int]$Seconds = 45) {
+    # The condition runs inside Wait-DesktopCondition and sees that function's
+    # variables first, so never reuse its parameter names here.
+    $button = Wait-DesktopCondition "HCM installer button $Caption" $Seconds {
+        # Electron names a question after HCM and an error box Error.
+        $names = [Windows.Automation.OrCondition]::new([Windows.Automation.Condition[]]@($title, 'Error' | ForEach-Object {
+            [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $_) }))
         $windows = [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $names)
         foreach ($window in $windows) {
-            $name = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Label)
+            $name = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Caption)
             $candidate = $window.FindFirst([Windows.Automation.TreeScope]::Descendants, $name)
             if ($candidate -and $candidate.Current.ControlType -eq [Windows.Automation.ControlType]::Button) { return $candidate }
         }
@@ -38,7 +42,9 @@ function Complete-Setup($Process, [string]$Label, [int]$Expected) {
 }
 
 function Invoke-FixtureWsl {
-    & wsl.exe @args
+    # Windows PowerShell drops the double quotes inside a native argument.
+    $quoted = @($args | ForEach-Object { ([string]$_) -replace '"', '\"' })
+    & wsl.exe @quoted
     if ($LASTEXITCODE -ne 0) { throw "A disposable WSL fixture command failed ($LASTEXITCODE)." }
 }
 function RegistrationId([string]$Name) {
@@ -93,9 +99,21 @@ function Open-InstalledManager {
 
 function Close-InstalledManager($Manager) {
     $keys = New-Object -ComObject WScript.Shell
-    if (!$keys.AppActivate($Manager.Id)) { throw 'Could not focus the installed HCM manager.' }
-    $keys.SendKeys('^q')
-    Click-SetupButton 'Quit'
+    # Quit refuses while a status check runs, and returning to the window starts
+    # one. Let it finish, then ask again after dismissing any refusal.
+    $asked = $false
+    for ($attempt = 1; $attempt -le 4 -and !$asked; $attempt++) {
+        if (!$keys.AppActivate($Manager.Id)) { throw 'Could not focus the installed HCM manager.' }
+        Start-Sleep -Seconds 10
+        $keys.SendKeys('^q')
+        try {
+            Click-SetupButton 'Quit' 10
+            $asked = $true
+        } catch {
+            $keys.SendKeys('{ESC}')
+        }
+    }
+    if (!$asked) { throw 'HCM did not offer Quit after four attempts of 20 seconds.' }
     Wait-DesktopCondition 'Voluntary quit of the paired Windows manager' 25 {
         if ($Manager.HasExited) { $true }
     } | Out-Null

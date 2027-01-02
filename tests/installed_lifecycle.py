@@ -3,6 +3,7 @@
 Every scenario uses synthetic data, real Docker volumes and the packaged entry point.
 """
 from browser_fixture import goto_browser
+import virtual_display
 
 import argparse
 from contextlib import contextmanager
@@ -742,12 +743,9 @@ with FileClient(Path(sys.argv[2])).request("GET", "/restore-review?store=safe&pa
                         if len(failures) > 20:
                             return
 
-        screen = subprocess.Popen([*owner, "Xvfb", "-displayfd", "1", "-screen", "0", "1280x900x24", "-nolisten", "tcp"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        screen, display = virtual_display.start(owner)
         launcher = None
         try:
-            display = ":" + screen.stdout.readline().strip()
-            assert re.fullmatch(r":[0-9]+", display), "The disposable X display did not start"
             launcher = subprocess.Popen([*owner, "env", "HCM_UI=manager", "DISPLAY=" + display, "/usr/bin/python3",
                                          str(self.package.parent / "browser_fixture.py"), str(self.package)],
                                         stdout=subprocess.PIPE, text=True, start_new_session=True)

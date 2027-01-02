@@ -201,7 +201,6 @@ def exercise(server, pin, checks):
 
 def exercise_role(server, pin, checks, role):
     """Run with the disposable real account, installed service and gateway."""
-    import select
     import subprocess
     from unittest.mock import patch
     from hcm.desktop_client import open_gateway
@@ -231,14 +230,10 @@ def exercise_role(server, pin, checks, role):
     def post(route, body=None):
         return request(server, pin, route, body or {})
 
-    with subprocess.Popen(["Xvfb", "-displayfd", "1", "-nolisten", "tcp"], stdout=subprocess.PIPE) as display:
+    from virtual_display import start
+    display, os.environ["DISPLAY"] = start()
+    with display:
         try:
-            started = time.monotonic()
-            if not select.select([display.stdout], [], [], 15)[0]:
-                raise RuntimeError(f"Xvfb readiness took {time.monotonic()-started:.1f}s (limit 15s)")
-            number = display.stdout.readline().decode().strip()
-            assert number.isdecimal()
-            os.environ["DISPLAY"] = ":" + number
             os.environ.pop("WAYLAND_DISPLAY", None)
             body = {"environment": role}
             with desktop_lock(state, role) as acquired:

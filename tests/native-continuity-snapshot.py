@@ -18,7 +18,9 @@ def identities(uid, *, backend=False, role="cloud"):
             if proc.stat().st_uid != uid:
                 continue
             argv = (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
-            matched = (any(b'run_module("hcm.desktop_session"' in arg for arg in argv) if backend else
+            # The package guard's own command line repeats the backend's. Count only the backend.
+            matched = (any(b'run_module("hcm.desktop_session"' in arg for arg in argv)
+                       and not any(arg.endswith(b"/hcm-package-guard") for arg in argv) if backend else
                        len(argv) == 5 and argv[2].endswith(b"/hcm-managed-tools")
                        and argv[3:] == [b"role", role.encode("ascii")])
             if matched:
