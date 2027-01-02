@@ -22,6 +22,9 @@ class QuitRefreshTest(unittest.TestCase):
         state = home / "state"
         state.mkdir(mode=0o700)
         context, _ = session_tls()
+        # Hold the authenticated response at a known point, independent of
+        # host package discovery time and the runner's installed programs.
+        self.enterContext(patch("hcm.server.inventory.scan", return_value={}))
         self.release = threading.Event()
         self.started = threading.Event()
         self.quitting = threading.Event()
